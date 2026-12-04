@@ -18,7 +18,7 @@ pub const BlobData = struct {
 
     comptime {
         std.debug.assert(@sizeOf(PoolSlice) == 8);
-        std.debug.assert(@sizeOf(BlobData) == 40);
+        std.debug.assert(@sizeOf(BlobData) == @sizeOf(std.ArrayList(u8)) + 2 * @sizeOf(PoolSlice));
         std.debug.assert(@alignOf(BlobData) >= 8);
     }
 

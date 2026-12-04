@@ -32,7 +32,7 @@ pub const FormData = struct {
     entries: std.ArrayList(Entry),
 
     comptime {
-        std.debug.assert(@sizeOf(FormData) == 48);
+        std.debug.assert(@sizeOf(FormData) == @sizeOf(std.ArrayList(u8)) + @sizeOf(std.ArrayList(Entry)));
         std.debug.assert(@alignOf(FormData) >= 8);
     }
 

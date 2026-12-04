@@ -231,7 +231,7 @@ pub fn acquire() ?*HeadersData {
     hdrPoolLock();
     if (hdr_pool_n > 0) {
         hdr_pool_n -= 1;
-        if (builtin.is_test or builtin.mode == .Debug) {
+        if (builtin.is_test or builtin.mode == .debug) {
             _ = stat_pool_hit.fetchAdd(1, .monotonic);
         }
         const h = hdr_pool[hdr_pool_n];
@@ -240,7 +240,7 @@ pub fn acquire() ?*HeadersData {
         return h;
     }
     hdrPoolUnlock();
-    if (builtin.is_test or builtin.mode == .Debug) {
+    if (builtin.is_test or builtin.mode == .debug) {
         _ = stat_pool_miss.fetchAdd(1, .monotonic);
     }
     const h = gpa.create(HeadersData) catch return null;
@@ -291,7 +291,7 @@ pub const HeadersData = struct {
         // the old comment was stale since Zig 0.15 (5×24 + atomic = 128B).
         // Small GC object, not a hot array element — size guard documents
         // cold-bridge intent and catches future std layout drift.
-        std.debug.assert(@sizeOf(HeadersData) <= 128);
+        std.debug.assert(@sizeOf(HeadersData) <= 5 * @sizeOf(std.ArrayList(u8)) + @sizeOf(std.atomic.Value(usize)));
         std.debug.assert(@alignOf(HeadersData) >= @alignOf(usize));
     }
 

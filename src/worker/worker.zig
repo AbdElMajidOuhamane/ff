@@ -32,7 +32,7 @@ const Slot = struct {
     port: ?port_mod.MessagePort = null, // parent end
     js_obj: ?qjs.Value = null, // dup'd Worker instance (for onmessage lookup)
 };
-var slots: [MAX_WORKERS]Slot = [_]Slot{.{}} ** MAX_WORKERS;
+var slots: [MAX_WORKERS]Slot = @splat(.{});
 
 // ── Worker-thread thread-locals (one worker per thread, set by workerMain) ──
 
@@ -341,10 +341,10 @@ pub fn deinit() void {
 fn resolveWorkerPath(path: []const u8) ![:0]u8 {
     // access() handles absolute and relative paths alike; the process
     // never chdirs, so returning the path as-given is stable.
-    if (fileExists(path)) return gpa.dupeZ(u8, path);
+    if (fileExists(path)) return gpa.dupeSentinel(u8, path, 0);
     const with_js = try std.fmt.allocPrint(gpa, "{s}.js", .{path});
     defer gpa.free(with_js);
-    if (fileExists(with_js)) return gpa.dupeZ(u8, with_js);
+    if (fileExists(with_js)) return gpa.dupeSentinel(u8, with_js, 0);
     return error.FileNotFound;
 }
 
@@ -452,7 +452,7 @@ fn workerMain(data: *WorkerData) void {
         return;
     };
     defer gpa.free(src);
-    const src_z = gpa.dupeZ(u8, src) catch {
+    const src_z = gpa.dupeSentinel(u8, src, 0) catch {
         sendErrorToParent("out of memory");
         return;
     };

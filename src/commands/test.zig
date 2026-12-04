@@ -52,7 +52,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             continue;
         };
         defer allocator.free(content);
-        const source: [:0]const u8 = allocator.dupeZ(u8, content) catch continue;
+        const source: [:0]const u8 = allocator.dupeSentinel(u8, content, 0) catch continue;
         defer allocator.free(source);
 
         var path_buf = allocator.alloc(u8, sub.len + 1) catch continue;

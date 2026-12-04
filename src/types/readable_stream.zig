@@ -20,10 +20,10 @@ pub const SourceType = enum(u8) {
 };
 
 // Hot columns (accessed per chunk push/pull)
-pub var st_state: [MAX_STREAMS]StreamState = [_]StreamState{.free} ** MAX_STREAMS;
-pub var st_gen: [MAX_STREAMS]u16 = [_]u16{0} ** MAX_STREAMS;
-pub var st_head: [MAX_STREAMS]u8 = [_]u8{0} ** MAX_STREAMS;
-pub var st_len: [MAX_STREAMS]u8 = [_]u8{0} ** MAX_STREAMS;
+pub var st_state: [MAX_STREAMS]StreamState = @splat(.free);
+pub var st_gen: [MAX_STREAMS]u16 = @splat(0);
+pub var st_head: [MAX_STREAMS]u8 = @splat(0);
+pub var st_len: [MAX_STREAMS]u8 = @splat(0);
 pub var st_queue: [MAX_STREAMS][QCAP]c.Value = undefined;
 
 // Reader FIFO per stream
@@ -33,16 +33,16 @@ pub const PendingReader = struct {
 };
 
 pub var st_readers: [MAX_STREAMS][MAX_PENDING_READERS]PendingReader = undefined;
-pub var st_r_head: [MAX_STREAMS]u8 = [_]u8{0} ** MAX_STREAMS;
-pub var st_r_len: [MAX_STREAMS]u8 = [_]u8{0} ** MAX_STREAMS;
-pub var st_error: [MAX_STREAMS]c.Value = [_]c.Value{c.JS_UNDEFINED} ** MAX_STREAMS;
-pub var st_locked: [MAX_STREAMS]bool = [_]bool{false} ** MAX_STREAMS;
-pub var st_pull_fn: [MAX_STREAMS]c.Value = [_]c.Value{c.JS_UNDEFINED} ** MAX_STREAMS;
-pub var st_http_conn: [MAX_STREAMS]?u16 = [_]?u16{null} ** MAX_STREAMS;
+pub var st_r_head: [MAX_STREAMS]u8 = @splat(0);
+pub var st_r_len: [MAX_STREAMS]u8 = @splat(0);
+pub var st_error: [MAX_STREAMS]c.Value = @splat(c.JS_UNDEFINED);
+pub var st_locked: [MAX_STREAMS]bool = @splat(false);
+pub var st_pull_fn: [MAX_STREAMS]c.Value = @splat(c.JS_UNDEFINED);
+pub var st_http_conn: [MAX_STREAMS]?u16 = @splat(null);
 pub var on_stream_ready: ?*const fn (conn_id: u16) void = null;
 
 // Cold columns
-pub var st_source: [MAX_STREAMS]SourceType = [_]SourceType{.none} ** MAX_STREAMS;
+pub var st_source: [MAX_STREAMS]SourceType = @splat(.none);
 var st_free: [MAX_STREAMS]u16 = undefined;
 var st_free_count: usize = 0;
 var initialized: bool = false;

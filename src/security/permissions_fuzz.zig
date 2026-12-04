@@ -55,7 +55,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 4);
-    comptime assert(4 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(4 == @typeInfo(Op).@"enum".field_names.len);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

@@ -4,15 +4,21 @@ const engine = @import("../engine/engine.zig");
 const qjs = @import("../engine/quickjs_shim.zig");
 const microtasks = @import("../event/microtasks.zig");
 const stdio = @import("../api/stdio.zig");
-const c = @cImport({
-    @cInclude("stdio.h");
-});
 
 fn readLine(buf: []u8) ?[]const u8 {
     std.debug.print("ff> ", .{});
-    const stdin_stream = if (@typeInfo(@TypeOf(c.stdin)) == .@"fn") c.stdin() else c.stdin;
-    const line = c.fgets(@ptrCast(buf.ptr), @intCast(buf.len), stdin_stream) orelse return null;
-    const len = std.mem.len(line);
+    var len: usize = 0;
+    while (len < buf.len) {
+        var ch: [1]u8 = undefined;
+        const n = std.c.read(0, &ch, 1);
+        if (n <= 0) {
+            if (len == 0) return null;
+            break;
+        }
+        buf[len] = ch[0];
+        len += 1;
+        if (ch[0] == '\n') break;
+    }
     var s: []const u8 = buf[0..len];
     s = std.mem.trimEnd(u8, s, "\r\n");
     return s;
@@ -40,7 +46,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             continue;
         }
 
-        const src = allocator.dupeZ(u8, line) catch continue;
+        const src = allocator.dupeSentinel(u8, line, 0) catch continue;
         defer allocator.free(src);
         const result = qjs.eval(runtime.ctx, src.ptr, src.len, "<repl>", qjs.EVAL_TYPE_GLOBAL);
         defer qjs.freeValue(runtime.ctx, result);

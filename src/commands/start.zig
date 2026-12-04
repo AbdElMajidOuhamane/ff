@@ -83,7 +83,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         cli.failWithHint("cannot open '{s}': {s}", .{ main_name, cli.fileErrText(err) }, "check the \"main\" field in ff.json", .{});
     };
     defer allocator.free(js_content);
-    const source: [:0]const u8 = allocator.dupeZ(u8, js_content) catch cli.fail("out of memory", .{});
+    const source: [:0]const u8 = allocator.dupeSentinel(u8, js_content, 0) catch cli.fail("out of memory", .{});
     defer allocator.free(source);
     const runtime = try engine.Runtime.init(init.minimal.args);
     // DOD-FIX 9: boot_arena is the sole owner of `runtime` and

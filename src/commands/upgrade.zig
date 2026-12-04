@@ -3,10 +3,6 @@ const builtin = @import("builtin");
 const cli = @import("../util/cli.zig");
 const ffcfg = @import("ffcfg");
 const semver = @import("semver.zig");
-const c = @cImport({
-    @cInclude("sys/stat.h");
-    @cInclude("stdio.h");
-});
 
 const REPO = "AbdElMajidOuhamane/ff";
 
@@ -212,17 +208,16 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     }
     cli.ok("verified sha256 {s}", .{&got});
 
+    if (allocator.dupeSentinel(u8, tmp_path, 0)) |tmp_z| {
+        defer allocator.free(tmp_z);
+        _ = std.c.chmod(tmp_z.ptr, 0o755);
+    } else |_| {}
     {
-        const tmp_z = allocator.dupeZ(u8, tmp_path) catch tmp_path;
-        defer if (tmp_z.ptr != tmp_path.ptr) allocator.free(tmp_z);
-        _ = c.chmod(tmp_z.ptr, 0o755);
-    }
-    {
-        const tmp_z = allocator.dupeZ(u8, tmp_path) catch tmp_path;
-        defer if (tmp_z.ptr != tmp_path.ptr) allocator.free(tmp_z);
-        const exe_z = allocator.dupeZ(u8, exe) catch exe;
-        defer if (exe_z.ptr != exe.ptr) allocator.free(exe_z);
-        if (c.rename(tmp_z.ptr, exe_z.ptr) != 0) {
+        const tmp_z = try allocator.dupeSentinel(u8, tmp_path, 0);
+        defer allocator.free(tmp_z);
+        const exe_z = try allocator.dupeSentinel(u8, exe, 0);
+        defer allocator.free(exe_z);
+        if (std.c.rename(tmp_z.ptr, exe_z.ptr) != 0) {
             std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
             fail("failed to move {s} -> {s}", .{ tmp_path, exe });
         }

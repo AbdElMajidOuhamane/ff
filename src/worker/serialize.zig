@@ -204,7 +204,7 @@ fn reviveError(ctx: ?*qjs.Context, marked: qjs.Value) qjs.Value {
     // global ctor of the same name; fall back to plain Error.
     const global = qjs.getGlobalObject(ctx);
     defer qjs.freeValue(ctx, global);
-    const name_z = if (name) |n| gpa.dupeZ(u8, n) catch null else null;
+    const name_z = if (name) |n| gpa.dupeSentinel(u8, n, 0) catch null else null;
     defer {
         if (name_z) |z| gpa.free(z);
     }

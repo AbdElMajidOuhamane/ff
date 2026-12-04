@@ -40,11 +40,11 @@ const sig_codes = [NUM_SIGNALS]std.posix.SIG{
 };
 
 var sig_listeners: [NUM_SIGNALS][MAX_SIG_LISTENERS]c.Value =
-    [_][MAX_SIG_LISTENERS]c.Value{[_]c.Value{c.JS_UNDEFINED} ** MAX_SIG_LISTENERS} ** NUM_SIGNALS;
+    @splat(@splat(c.JS_UNDEFINED));
 var sig_once: [NUM_SIGNALS][MAX_SIG_LISTENERS]bool =
-    [_][MAX_SIG_LISTENERS]bool{[_]bool{false} ** MAX_SIG_LISTENERS} ** NUM_SIGNALS;
-var sig_count: [NUM_SIGNALS]u8 = [_]u8{0} ** NUM_SIGNALS;
-var sig_installed: [NUM_SIGNALS]bool = [_]bool{false} ** NUM_SIGNALS;
+    @splat(@splat(false));
+var sig_count: [NUM_SIGNALS]u8 = @splat(0);
+var sig_installed: [NUM_SIGNALS]bool = @splat(false);
 
 var pending_signals: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var sig_async: xev.Async = undefined;
@@ -328,7 +328,7 @@ fn extractString(ctx: ?*c.Context, argc: c_int, argv: [*c]const c.Value, index: 
         return null;
     }
 
-    return gpa.dupeZ(u8, str_ptr[0..str_len]) catch null;
+    return gpa.dupeSentinel(u8, str_ptr[0..str_len], 0) catch null;
 }
 
 fn exitCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {

@@ -51,7 +51,7 @@ fn installForwarders() void {
 
 fn exportParentPid() void {
     var buf: [20]u8 = undefined;
-    const s = std.fmt.bufPrintZ(&buf, "{d}", .{std.c.getpid()}) catch return;
+    const s = std.mem.printSentinel(&buf, "{d}", .{std.c.getpid()}, 0) catch return;
     _ = setenv("FF_WATCH_PARENT", s, 1);
 }
 

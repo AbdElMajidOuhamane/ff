@@ -23,9 +23,9 @@ pub const MAX_CONN = 64;
 pub const IO_TIMEOUT_SEC: u32 = 30;
 
 const ConnState = enum(u8) { free, connecting, active, closing };
-var states: [MAX_CONN]ConnState = [_]ConnState{.free} ** MAX_CONN;
+var states: [MAX_CONN]ConnState = @splat(.free);
 var fds: [MAX_CONN]std.posix.fd_t = undefined;
-var tls_active: [MAX_CONN]bool = [_]bool{false} ** MAX_CONN;
+var tls_active: [MAX_CONN]bool = @splat(false);
 var free_list: [MAX_CONN]u16 = undefined;
 var free_count: usize = MAX_CONN;
 // Async-fetch buildout: workers call attach/detach from their own threads,
@@ -267,7 +267,7 @@ fn initProxies() void {
             direct_initialized = true;
         }
     }
-    if (builtin.mode == .Debug) logProxies();
+    if (builtin.mode == .debug) logProxies();
 }
 
 fn logProxies() void {

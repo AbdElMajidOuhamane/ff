@@ -37,7 +37,7 @@ const tls_client = @import("tls_client.zig");
 const perm = @import("../security/permissions.zig");
 
 var pg_counter: counting.CountingAllocator = .{ .base = std.heap.smp_allocator };
-const gpa = if (builtin.mode == .Debug)
+const gpa = if (builtin.mode == .debug)
     pg_counter.allocator()
 else
     std.heap.smp_allocator;
@@ -221,7 +221,7 @@ pub const Job = struct {
     }
 
     pub fn dupeZ(self: *Job, s: []const u8) ![:0]u8 {
-        return self.arena.allocator().dupeZ(u8, s);
+        return self.arena.allocator().dupeSentinel(u8, s, 0);
     }
 
     pub fn alloc(self: *Job, comptime T: type, n: usize) ![]T {
@@ -425,7 +425,7 @@ pub const Pool = struct {
         errdefer freeConfig(owned);
         const p = try gpa.create(Pool);
         p.* = .{ .config = owned };
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             std.debug.print(
                 "[pg layout] Job={d}B Conn={d}B FieldDesc={d}B Config={d}B arena_cap={d} wq_cap={d} rbuf_cap={d}\n",
                 .{
@@ -1390,7 +1390,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
     c.freeValue(ctx, ret);
     c.freeValue(ctx, obj);
     _ = pending.fetchSub(1, .acq_rel);
-    if (builtin.mode == .Debug) dumpStats();
+    if (builtin.mode == .debug) dumpStats();
     job.release();
     conn.state = .ready;
 }
@@ -1431,7 +1431,7 @@ fn settleJobDone(job: *Job) void {
             const exc = c.getException(ctx);
             c.freeValue(ctx, exc);
             _ = pending.fetchSub(1, .acq_rel);
-            if (builtin.mode == .Debug) dumpStats();
+            if (builtin.mode == .debug) dumpStats();
             job.release();
             return;
         }
@@ -1440,7 +1440,7 @@ fn settleJobDone(job: *Job) void {
         c.freeValue(ctx, ret);
         c.freeValue(ctx, err);
         _ = pending.fetchSub(1, .acq_rel);
-        if (builtin.mode == .Debug) dumpStats();
+        if (builtin.mode == .debug) dumpStats();
         job.release();
         return;
     }
@@ -1452,7 +1452,7 @@ fn settleJobDone(job: *Job) void {
     c.freeValue(ctx, ret);
     c.freeValue(ctx, rows);
     _ = pending.fetchSub(1, .acq_rel);
-    if (builtin.mode == .Debug) dumpStats();
+    if (builtin.mode == .debug) dumpStats();
     job.release();
 }
 
@@ -1796,9 +1796,9 @@ fn resolveHost(host: []const u8, port: u16) !std.Io.net.IpAddress {
     hints.protocol = std.posix.IPPROTO.TCP;
     var port_buf: [8]u8 = undefined;
     const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
-    const port_z = try gpa.dupeZ(u8, port_str);
+    const port_z = try gpa.dupeSentinel(u8, port_str, 0);
     defer gpa.free(port_z);
-    const host_z = try gpa.dupeZ(u8, host);
+    const host_z = try gpa.dupeSentinel(u8, host, 0);
     defer gpa.free(host_z);
     var res: ?*std.c.addrinfo = null;
     const eai = std.c.getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res);

@@ -48,19 +48,19 @@ const WORKER_STACK_SIZE: usize = 1024 * 1024;
 pub var pending: std.atomic.Value(u64) = .{ .raw = 0 };
 
 // Preallocated SoA slots
-var states: [MAX_JOBS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){.{ .raw = @intFromEnum(State.free) }} ** MAX_JOBS;
+var states: [MAX_JOBS]std.atomic.Value(u8) = @splat(.{ .raw = @intFromEnum(State.free) });
 var ops: [MAX_JOBS]Op = undefined;
 var costs: [MAX_JOBS]u6 = undefined;
 var passwords: [MAX_JOBS][MAX_PASSWORD]u8 = undefined;
-var password_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
+var password_lens: [MAX_JOBS]usize = @splat(0);
 var hashes: [MAX_JOBS][MAX_HASH_STR]u8 = undefined;
-var hash_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
+var hash_lens: [MAX_JOBS]usize = @splat(0);
 var salts: [MAX_JOBS][16]u8 = undefined;
 var outs: [MAX_JOBS][MAX_HASH_STR]u8 = undefined;
-var out_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
-var errs: [MAX_JOBS]u8 = [_]u8{ERR_OK} ** MAX_JOBS;
-var resolve_funcs: [MAX_JOBS]?c.Value = [_]?c.Value{null} ** MAX_JOBS;
-var reject_funcs: [MAX_JOBS]?c.Value = [_]?c.Value{null} ** MAX_JOBS;
+var out_lens: [MAX_JOBS]usize = @splat(0);
+var errs: [MAX_JOBS]u8 = @splat(ERR_OK);
+var resolve_funcs: [MAX_JOBS]?c.Value = @splat(null);
+var reject_funcs: [MAX_JOBS]?c.Value = @splat(null);
 
 var free_list: [MAX_JOBS]u16 = undefined;
 var free_count: usize = MAX_JOBS;
@@ -76,7 +76,7 @@ var shutdown_requested = false;
 var pool_started = false;
 var async_initialized = false;
 
-var worker_threads: [4]?std.Thread = [_]?std.Thread{null} ** 4;
+var worker_threads: [4]?std.Thread = @splat(null);
 var num_workers: usize = 0;
 var job_pipe: [2]std.posix.fd_t = .{ -1, -1 };
 
@@ -242,7 +242,7 @@ fn ensureStarted(ctx: ?*c.Context) !void {
 
 fn wakeAllWorkers() void {
     if (job_pipe[1] < 0) return;
-    var b: [4]u8 = [_]u8{1} ** 4;
+    var b: [4]u8 = @splat(1);
     _ = std.c.write(job_pipe[1], &b, num_workers);
 }
 

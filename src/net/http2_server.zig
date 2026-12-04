@@ -69,9 +69,10 @@ comptime {
     // Layout guards (cf. http_native.zig ConnFlags asserts): hot scan keys
     // (StreamFlags + stream_ids) live in dedicated columns; Stream is the
     // cold payload only. Ratchet down.
+    const al_extra = @sizeOf(std.ArrayList(u8)) - 24;
     std.debug.assert(@sizeOf(StreamFlags) == 1);
-    std.debug.assert(@sizeOf(Stream) <= 672);
-    std.debug.assert(@sizeOf(Session) <= 704 * MAX_STREAMS + 128);
+    std.debug.assert(@sizeOf(Stream) <= 672 + 4 * al_extra);
+    std.debug.assert(@sizeOf(Session) <= (704 + 4 * al_extra) * MAX_STREAMS + 128);
 }
 
 // ── Stream ────────────────────────────────────────────────────────
@@ -193,10 +194,10 @@ pub const Slot = struct {
 pub const Session = struct {
     ng: ?*h2.Session = null,
     // Hot scan columns: only these are touched by per-frame lookups.
-    stream_ids: [MAX_STREAMS]i32 = [_]i32{0} ** MAX_STREAMS,
-    stream_flags: [MAX_STREAMS]StreamFlags = [_]StreamFlags{.{}} ** MAX_STREAMS,
+    stream_ids: [MAX_STREAMS]i32 = @splat(0),
+    stream_flags: [MAX_STREAMS]StreamFlags = @splat(.{}),
     // Cold payload column.
-    streams: [MAX_STREAMS]Stream = [_]Stream{.{}} ** MAX_STREAMS,
+    streams: [MAX_STREAMS]Stream = @splat(.{}),
     output: std.ArrayList(u8) = std.ArrayList(u8).empty,
     out_sent: usize = 0, // drained cursor into output
     out_chunk: usize = 0, // plaintext bytes currently in write_bufs
@@ -265,8 +266,8 @@ pub const Session = struct {
 // Pointers only: H1 slots (the common case) cost 8 bytes, not a Session.
 // Sessions are created on ALPN-h2 and destroyed on connection close.
 
-var sessions: [http_native.MAX_CONN]?*Session = [_]?*Session{null} ** http_native.MAX_CONN;
-var active_stream: [http_native.MAX_CONN]i32 = [_]i32{-1} ** http_native.MAX_CONN;
+var sessions: [http_native.MAX_CONN]?*Session = @splat(null);
+var active_stream: [http_native.MAX_CONN]i32 = @splat(-1);
 
 pub fn getSession(slot_id: usize) ?*Session {
     return sessions[slot_id];

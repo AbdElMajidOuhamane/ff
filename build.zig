@@ -22,7 +22,7 @@ fn runtimeModule(
     b: *std.Build,
     root_src: []const u8,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     libs: RuntimeLibs,
 ) *std.Build.Module {
     const mod = b.createModule(.{
@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
     const sanitize_c = b.option(bool, "sanitize-c", "Enable C UBSan for all C sources (vendored QuickJS trips it; debugging only)") orelse false;
     const san: std.zig.SanitizeC = if (sanitize_c) .full else .off;
     const strip = b.option(bool, "strip", "Strip debug info from the executable (default: ReleaseFast/ReleaseSmall)") orelse
-        (optimize == .ReleaseFast or optimize == .ReleaseSmall);
+        (optimize == .fast or optimize == .small);
 
     // ── Build-options module (ffcfg) ──
     const ffcfg_opts = b.addOptions();
@@ -312,7 +312,7 @@ pub fn build(b: *std.Build) void {
     fuzz_build_step.dependOn(&install_fuzz.step);
 
     const fuzz_run = b.addRunArtifact(fuzz_exe);
-    if (b.args) |args| fuzz_run.addArgs(args);
+    fuzz_run.addPassthruArgs();
     const fuzz_step = b.step("fuzz", "Run fuzzers (see src/fuzz_tests.zig)");
     fuzz_step.dependOn(&fuzz_run.step);
 
@@ -320,9 +320,7 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const exe_tests = b.addTest(.{ .root_module = runtimeModule(b, "src/unit_tests.zig", target, optimize, libs) });
     exe_tests.root_module.strip = false;

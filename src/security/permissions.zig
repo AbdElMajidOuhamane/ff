@@ -1007,7 +1007,7 @@ test "isPrivateIpv4 and isPrivateIpv6 classify private, metadata, mapped, and pu
     try std.testing.expect(!isPrivateIpv4(.{ 93, 184, 216, 34 }));
 
     // Private / mapped IPv6
-    try std.testing.expect(isPrivateIpv6(.{0} ** 16)); // ::
+    try std.testing.expect(isPrivateIpv6(@splat(0))); // ::
     try std.testing.expect(isPrivateIpv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // ::1
     try std.testing.expect(isPrivateIpv6(.{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // fe80::1
     try std.testing.expect(isPrivateIpv6(.{ 0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // fd12::1

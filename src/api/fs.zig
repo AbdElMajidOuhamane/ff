@@ -206,7 +206,7 @@ fn readdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
 
     var iter = dir.iterate();
     while (iter.next(io) catch null) |entry| {
-        const name = gpa.dupeZ(u8, entry.name) catch continue;
+        const name = gpa.dupeSentinel(u8, entry.name, 0) catch continue;
         names.append(gpa, name) catch continue;
     }
 
@@ -274,7 +274,7 @@ var jobs: [MAX_FS_JOBS]FsJob = undefined;
 // C2 FIX: hot scan keys outside the ~70KB job record (same split as A3:
 // drainCompleted scans this 16-byte column, not the payloads).
 var job_state: [MAX_FS_JOBS]std.atomic.Value(u8) =
-    [_]std.atomic.Value(u8){.{ .raw = ST_FREE }} ** MAX_FS_JOBS;
+    @splat(.{ .raw = ST_FREE });
 
 fn jobIndex(job: *FsJob) usize {
     return (@intFromPtr(job) - @intFromPtr(&jobs)) / @sizeOf(FsJob);

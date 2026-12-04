@@ -38,7 +38,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 5);
-    comptime assert(5 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [64]u8 = undefined;
     var events: usize = 0;

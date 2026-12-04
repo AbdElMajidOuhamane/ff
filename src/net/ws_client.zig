@@ -46,7 +46,7 @@ const EV_OPEN: u8 = 1;
 const EV_MESSAGE: u8 = 2;
 const EV_CLOSE: u8 = 3;
 
-var states: [MAX_WS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){.{ .raw = JOB_FREE }} ** MAX_WS;
+var states: [MAX_WS]std.atomic.Value(u8) = @splat(.{ .raw = JOB_FREE });
 // Gap-2 fix: single-thread-owned flags packed to 1 byte/slot (cf.
 // http_native ConnFlags). `want_connect`/`tx_pending` stay separate plain
 // columns: they are cross-thread hints written by main while the worker
@@ -73,38 +73,38 @@ comptime {
     std.debug.assert(@sizeOf(MainFlags) == 1);
     std.debug.assert(@sizeOf(WsFlags) == 1);
 }
-var main_flags: [MAX_WS]MainFlags = [_]MainFlags{.{}} ** MAX_WS;
-var wflags: [MAX_WS]WsFlags = [_]WsFlags{.{}} ** MAX_WS;
-var sock_fds: [MAX_WS]std.posix.fd_t = [_]std.posix.fd_t{-1} ** MAX_WS;
-var hosts: [MAX_WS][:0]const u8 = [_][:0]const u8{""} ** MAX_WS;
-var paths: [MAX_WS][]const u8 = [_][]const u8{""} ** MAX_WS;
-var ports: [MAX_WS]u16 = [_]u16{0} ** MAX_WS;
+var main_flags: [MAX_WS]MainFlags = @splat(.{});
+var wflags: [MAX_WS]WsFlags = @splat(.{});
+var sock_fds: [MAX_WS]std.posix.fd_t = @splat(-1);
+var hosts: [MAX_WS][:0]const u8 = @splat("");
+var paths: [MAX_WS][]const u8 = @splat("");
+var ports: [MAX_WS]u16 = @splat(0);
 var keys: [MAX_WS][28]u8 = undefined;
-var close_deadline: [MAX_WS]i64 = [_]i64{0} ** MAX_WS;
+var close_deadline: [MAX_WS]i64 = @splat(0);
 pub const TX_BUF_SIZE: usize = 32768;
-var tx_pending: [MAX_WS]std.atomic.Value(bool) = [_]std.atomic.Value(bool){.{ .raw = false }} ** MAX_WS;
-var tx_lock: [MAX_WS]std.Io.Mutex = [_]std.Io.Mutex{std.Io.Mutex.init} ** MAX_WS;
-var tx_len: [MAX_WS]usize = [_]usize{0} ** MAX_WS;
-var tx_has_close: [MAX_WS]bool = [_]bool{false} ** MAX_WS;
-var tx_code: [MAX_WS]u16 = [_]u16{0} ** MAX_WS;
-var tx_reason_len: [MAX_WS]u8 = [_]u8{0} ** MAX_WS;
+var tx_pending: [MAX_WS]std.atomic.Value(bool) = @splat(.{ .raw = false });
+var tx_lock: [MAX_WS]std.Io.Mutex = @splat(std.Io.Mutex.init);
+var tx_len: [MAX_WS]usize = @splat(0);
+var tx_has_close: [MAX_WS]bool = @splat(false);
+var tx_code: [MAX_WS]u16 = @splat(0);
+var tx_reason_len: [MAX_WS]u8 = @splat(0);
 var tx_reason: [MAX_WS][CLOSE_REASON_MAX]u8 = undefined;
 var tx_buf: [MAX_WS][TX_BUF_SIZE]u8 = undefined;
-var rx_event: [MAX_WS]u8 = [_]u8{0} ** MAX_WS;
-var rx_len: [MAX_WS]usize = [_]usize{0} ** MAX_WS;
-var rx_code: [MAX_WS]u16 = [_]u16{0} ** MAX_WS;
-var rx_reason_len: [MAX_WS]u8 = [_]u8{0} ** MAX_WS;
+var rx_event: [MAX_WS]u8 = @splat(0);
+var rx_len: [MAX_WS]usize = @splat(0);
+var rx_code: [MAX_WS]u16 = @splat(0);
+var rx_reason_len: [MAX_WS]u8 = @splat(0);
 var rx_reason: [MAX_WS][CLOSE_REASON_MAX]u8 = undefined;
-var rx_err_len: [MAX_WS]u8 = [_]u8{0} ** MAX_WS;
+var rx_err_len: [MAX_WS]u8 = @splat(0);
 var rx_err: [MAX_WS][64]u8 = undefined;
 var rx_msg: [MAX_WS][WS_MSG_SIZE]u8 = undefined;
-var rd_len: [MAX_WS]usize = [_]usize{0} ** MAX_WS;
-var partial_len: [MAX_WS]usize = [_]usize{0} ** MAX_WS;
+var rd_len: [MAX_WS]usize = @splat(0);
+var partial_len: [MAX_WS]usize = @splat(0);
 var wb: [MAX_WS][TX_BUF_SIZE]u8 = undefined;
 var rd_buf: [MAX_WS][RDBUF]u8 = undefined;
 var partial: [MAX_WS][WS_MSG_SIZE]u8 = undefined;
 var entropy_pool: [MAX_WS][ENTROPY_POOL_SIZE]u8 = undefined;
-var entropy_off: [MAX_WS]usize = [_]usize{ENTROPY_POOL_SIZE} ** MAX_WS;
+var entropy_off: [MAX_WS]usize = @splat(ENTROPY_POOL_SIZE);
 // F7-B: static per-slot URL storage — no per-connection dupe/free.
 // `hosts`/`paths` stay slice views so all downstream uses are untouched.
 var host_bufs: [MAX_WS][256:0]u8 = undefined;
@@ -113,9 +113,9 @@ var path_bufs: [MAX_WS][2048]u8 = undefined;
 // want_connect/tx flags; `states` (atomic) is the guard and flags are
 // level-triggered hints re-verified against it. conn_live/w_conns/w_reqs are
 // worker-owned (releaseSlot only clears want_connect once the slot is DONE).
-var want_connect: [MAX_WS]bool = [_]bool{false} ** MAX_WS;
-var w_conns: [MAX_WS]?*http.Client.Connection = [_]?*http.Client.Connection{null} ** MAX_WS;
-var w_reqs: [MAX_WS]?http.Client.Request = [_]?http.Client.Request{null} ** MAX_WS;
+var want_connect: [MAX_WS]bool = @splat(false);
+var w_conns: [MAX_WS]?*http.Client.Connection = @splat(null);
+var w_reqs: [MAX_WS]?http.Client.Request = @splat(null);
 var cmd_pipe: [2]std.posix.fd_t = .{ -1, -1 };
 var worker_started: bool = false; // guarded by poolLock (submit path only)
 var free_list: [MAX_WS]u16 = undefined;
@@ -123,7 +123,7 @@ var free_count: usize = MAX_WS;
 // Incarnation counter per slot, bumped in releaseSlot(). Handles carry it so a
 // retained JS WebSocket cannot address a recycled slot and end up sending on
 // another peer's outbound connection. Mirrors udp_native's (slot, gen) rule.
-var gens: [MAX_WS]u16 = [_]u16{1} ** MAX_WS;
+var gens: [MAX_WS]u16 = @splat(1);
 
 /// Slot handle: index + incarnation. Minted by submit(), consumed by
 /// sendBytes/closeWs, validated by isValid().
@@ -137,7 +137,7 @@ var async_armed = false;
 var g_ctx: ?*c.Context = null; // CHANGED
 var g_loop: ?*xev.Loop = null; // CHANGED
 pub var pending: std.atomic.Value(u64) = .{ .raw = 0 };
-var socks: [MAX_WS]?c.Value = [_]?c.Value{null} ** MAX_WS;
+var socks: [MAX_WS]?c.Value = @splat(null);
 
 fn lockIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();

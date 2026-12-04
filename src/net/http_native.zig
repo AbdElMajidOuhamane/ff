@@ -71,15 +71,15 @@ comptime {
 const assert = std.debug.assert;
 
 pub const Method = enum(u8) { get, post, put, delete, head, options, patch, none };
-pub var states: [MAX_CONN]ConnState = [_]ConnState{.idle} ** MAX_CONN;
-var cflags: [MAX_CONN]ConnFlags = [_]ConnFlags{.{}} ** MAX_CONN;
+pub var states: [MAX_CONN]ConnState = @splat(.idle);
+var cflags: [MAX_CONN]ConnFlags = @splat(.{});
 
-pub var write_lens: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-pub var write_offsets: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var methods: [MAX_CONN]Method = [_]Method{.none} ** MAX_CONN;
-var read_comps: [MAX_CONN]xev.Completion = [_]xev.Completion{.{}} ** MAX_CONN;
-var read_cancel_comps: [MAX_CONN]xev.Completion = [_]xev.Completion{.{}} ** MAX_CONN;
-var read_armed_bits: [MAX_CONN / 64]u64 = [_]u64{0} ** (MAX_CONN / 64);
+pub var write_lens: [MAX_CONN]usize = @splat(0);
+pub var write_offsets: [MAX_CONN]usize = @splat(0);
+var methods: [MAX_CONN]Method = @splat(.none);
+var read_comps: [MAX_CONN]xev.Completion = @splat(.{});
+var read_cancel_comps: [MAX_CONN]xev.Completion = @splat(.{});
+var read_armed_bits: [MAX_CONN / 64]u64 = @splat(0);
 inline fn isReadArmed(id: usize) bool {
     return (read_armed_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -88,22 +88,22 @@ inline fn setReadArmed(id: usize, armed: bool) void {
     const bit: u64 = @as(u64, 1) << @intCast(id & 63);
     if (armed) w.* |= bit else w.* &= ~bit;
 }
-pub var write_comps: [MAX_CONN]xev.Completion = [_]xev.Completion{.{}} ** MAX_CONN;
-var close_comps: [MAX_CONN]xev.Completion = [_]xev.Completion{.{}} ** MAX_CONN;
-var hdr_scan_off: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+pub var write_comps: [MAX_CONN]xev.Completion = @splat(.{});
+var close_comps: [MAX_CONN]xev.Completion = @splat(.{});
+var hdr_scan_off: [MAX_CONN]usize = @splat(0);
 var fds: [MAX_CONN]xev.TCP = undefined;
-var buf_lens: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+var buf_lens: [MAX_CONN]usize = @splat(0);
 // F4: bytes of read_bufs[0..buf_lens] consumed by the current request
 // (headers_end + content_length). Keep-alive re-arms use it to preserve
 // pipelined bytes instead of discarding them.
-var req_consumed: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var ws_partial_len: [MAX_CONN]u16 = [_]u16{0} ** MAX_CONN;
-var ws_frame_rem: [MAX_CONN]u16 = [_]u16{0} ** MAX_CONN;
+var req_consumed: [MAX_CONN]usize = @splat(0);
+var ws_partial_len: [MAX_CONN]u16 = @splat(0);
+var ws_frame_rem: [MAX_CONN]u16 = @splat(0);
 var ws_frame_mask: [MAX_CONN][4]u8 = undefined;
-var ws_frame_mask_off: [MAX_CONN]u2 = [_]u2{0} ** MAX_CONN;
+var ws_frame_mask_off: [MAX_CONN]u2 = @splat(0);
 // DOD §3: 512B bool column → 64B bitset (8×u64). Set only on fragment start,
 // read only on fragment completion — never scanned linearly with buf_lens.
-var ws_partial_binary_bits: [MAX_CONN / 64]u64 = [_]u64{0} ** (MAX_CONN / 64);
+var ws_partial_binary_bits: [MAX_CONN / 64]u64 = @splat(0);
 inline fn wsPartialBinary(id: usize) bool {
     return (ws_partial_binary_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -116,7 +116,7 @@ inline fn wsSetPartialBinary(id: usize, is_bin: bool) void {
 // not a sentinel in ws_partial_len. RFC 6455 allows a zero-length first
 // fragment, which left the length at 0 and made the legal continuation look
 // spurious (close 1002).
-var ws_fragment_open_bits: [MAX_CONN / 64]u64 = [_]u64{0} ** (MAX_CONN / 64);
+var ws_fragment_open_bits: [MAX_CONN / 64]u64 = @splat(0);
 inline fn wsFragmentOpen(id: usize) bool {
     return (ws_fragment_open_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -125,15 +125,15 @@ inline fn wsSetFragmentOpen(id: usize, open: bool) void {
     const bit: u64 = @as(u64, 1) << @intCast(id & 63);
     if (open) w.* |= bit else w.* &= ~bit;
 }
-var ws_sockets: [MAX_CONN]?c.Value = [_]?c.Value{null} ** MAX_CONN;
-var ws_batch: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+var ws_sockets: [MAX_CONN]?c.Value = @splat(null);
+var ws_batch: [MAX_CONN]usize = @splat(0);
 var read_bufs: [MAX_CONN][READ_BUF_SIZE]u8 = undefined;
 pub var write_bufs: [MAX_CONN][WRITE_BUF_SIZE]u8 = undefined;
 
 var ws_partial: [MAX_CONN][ws.WS_MSG_SIZE]u8 = undefined;
 
-var body_remaining: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var body_source_off: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+var body_remaining: [MAX_CONN]usize = @splat(0);
+var body_source_off: [MAX_CONN]usize = @splat(0);
 // body_bufs holds one fully-staged large response body per slot. Static
 // allocation: MAX_CONN × BODY_BUF_SIZE. Bodies larger than BODY_BUF_SIZE
 // get a 500 (JS body pointers are freed when callHandler returns, so the
@@ -144,7 +144,7 @@ const MAX_BODY_SIZE = 10 * 1024 * 1024; //10 MB gate — matches fs.zig MAX_READ
 var body_bufs: [MAX_CONN][BODY_BUF_SIZE]u8 = undefined;
 // Retained across responses on the same slot; freed at closeConn/setupSlot
 // or at drain end when a spill exceeds BODY_SPILL_RETAIN_MAX.
-var body_heap: [MAX_CONN]?[]u8 = [_]?[]u8{null} ** MAX_CONN; // heap spill for >64KB
+var body_heap: [MAX_CONN]?[]u8 = @splat(null); // heap spill for >64KB
 // Aggregate retained response spill. The per-slot cap alone allows
 // MAX_CONN x BODY_SPILL_RETAIN_MAX (128 MiB) of retained heap; requests
 // already have a global budget, responses must too.
@@ -172,7 +172,7 @@ fn freeBodySpill(id: usize) void {
         body_heap[id] = null;
     }
 }
-var body_lens: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+var body_lens: [MAX_CONN]usize = @splat(0);
 // Spill telemetry for the >64KB response path (mirrors async_fetch stat_*).
 pub var stat_body_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_body_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -181,10 +181,10 @@ pub var stat_body_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
 //   [0..req_hdr_end]  private copy of the headers (ParsedRequest slices)
 //   [req_hdr_end..]   body
 // One dense pointer column plus scalar columns; no per-request object.
-var req_spill: [MAX_CONN]?[]u8 = [_]?[]u8{null} ** MAX_CONN;
-var req_spill_len: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var req_spill_want: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var req_hdr_end: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
+var req_spill: [MAX_CONN]?[]u8 = @splat(null);
+var req_spill_len: [MAX_CONN]usize = @splat(0);
+var req_spill_want: [MAX_CONN]usize = @splat(0);
+var req_hdr_end: [MAX_CONN]usize = @splat(0);
 var req_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 pub var stat_req_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_req_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
@@ -198,8 +198,8 @@ pub var slot_ids: [MAX_CONN]u16 = undefined;
 
 // ── Parked async handlers (one flat column per slot) ── // NEW
 // Generation counter guards late promise reactions against slot reuse.
-var slot_gen: [MAX_CONN]u16 = [_]u16{0} ** MAX_CONN;
-var parked_since_ms: [MAX_CONN]u64 = [_]u64{0} ** MAX_CONN;
+var slot_gen: [MAX_CONN]u16 = @splat(0);
+var parked_since_ms: [MAX_CONN]u64 = @splat(0);
 var promise_class_id: c.ClassID = 0;
 // Cached "then" atom for parkHandler: one JS_NewAtomLen per process instead
 // of one intern+release per parked async request. Process-lifetime, like
@@ -217,7 +217,7 @@ const SHUTDOWN_DRAIN_MS: u64 = 5000;
 // the existing watchdogCb — no per-connection timer, no hot-path allocation.
 // DOD §7: one pass over a dense column, batch API, zero per-conn objects.
 const CONN_TIMEOUT_MS: u64 = 30_000;
-var deadline_ms: [MAX_CONN]u64 = [_]u64{0} ** MAX_CONN;
+var deadline_ms: [MAX_CONN]u64 = @splat(0);
 var watchdog_timer: xev.Timer = undefined;
 var watchdog_comp: xev.Completion = .{};
 var watchdog_cancel_comp: xev.Completion = .{};
@@ -248,13 +248,13 @@ var shutdown_deadline_ms: u64 = 0;
 var close_resolve: ?c.Value = null;
 var close_cb_fn: ?c.Value = null;
 var g_loop: ?*xev.Loop = null;
-var conn_stream: [MAX_CONN]?u16 = [_]?u16{null} ** MAX_CONN;
-var conn_stream_val: [MAX_CONN]?c.Value = [_]?c.Value{null} ** MAX_CONN;
-var conn_chunk_val: [MAX_CONN]?c.Value = [_]?c.Value{null} ** MAX_CONN;
-var conn_chunk_ptr: [MAX_CONN]?[*]const u8 = [_]?[*]const u8{null} ** MAX_CONN;
-var conn_chunk_len: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var conn_chunk_off: [MAX_CONN]usize = [_]usize{0} ** MAX_CONN;
-var conn_chunk_cstr: [MAX_CONN]?[*c]const u8 = [_]?[*c]const u8{null} ** MAX_CONN;
+var conn_stream: [MAX_CONN]?u16 = @splat(null);
+var conn_stream_val: [MAX_CONN]?c.Value = @splat(null);
+var conn_chunk_val: [MAX_CONN]?c.Value = @splat(null);
+var conn_chunk_ptr: [MAX_CONN]?[*]const u8 = @splat(null);
+var conn_chunk_len: [MAX_CONN]usize = @splat(0);
+var conn_chunk_off: [MAX_CONN]usize = @splat(0);
+var conn_chunk_cstr: [MAX_CONN]?[*c]const u8 = @splat(null);
 var initialized: bool = false;
 
 // Gap-7 fix: largest→smallest field order (56B, still ≤64 assert).
@@ -344,7 +344,7 @@ fn findTokenCISimd(haystack: []const u8, needle: []const u8) ?usize {
     const first = std.ascii.toLower(needle[0]);
     const N = vec_len_u8;
     const V = @Vector(N, u8);
-    const M = std.meta.Int(.unsigned, N);
+    const M = @Int(.unsigned, N);
     const spl_first: V = @splat(first);
     const spl_lower: V = @splat(@as(u8, 0x20));
     var i: usize = 0;
@@ -371,7 +371,7 @@ pub fn findHeaderEnd(h: []const u8, from: usize) ?usize {
     if (h.len < 4 or from + 4 > h.len) return null;
     const N = vec_len_u8;
     const V = @Vector(N, u8);
-    const M = std.meta.Int(.unsigned, N);
+    const M = @Int(.unsigned, N);
     const spl_lf: V = @splat('\n');
     var i: usize = @max(from + 3, 3);
     while (i < h.len) {
@@ -1699,11 +1699,11 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
 // the NEW peer's socket. A global counter can only collide after 2^15 parks,
 // and handler_parked is re-checked on the slot actually found.
 var park_seq: u16 = 0; // 15-bit, 0 reserved for "no token"
-var park_token: [MAX_CONN]u16 = [_]u16{0} ** MAX_CONN;
+var park_token: [MAX_CONN]u16 = @splat(0);
 // Reverse index: token -> slot + 1 (0 = empty). 15-bit token space is 64 KiB of
 // static storage and turns claimParkedSlot's 512-entry scan into one load per
 // async completion.
-var parked_slot_by_token: [0x8000]u16 = [_]u16{0} ** 0x8000;
+var parked_slot_by_token: [0x8000]u16 = @splat(0);
 
 /// Invalidate a slot's park token in both directions.
 fn clearParkToken(id: usize) void {
@@ -2136,7 +2136,7 @@ pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []c
 
         if (ps == 0) {
             if (parkHandler(id, ctx, result)) {
-                if (builtin.mode == .Debug)
+                if (builtin.mode == .debug)
                     std.debug.print("[allocs] req id={d}: parked\n", .{id});
                 return;
             }
@@ -2823,7 +2823,7 @@ fn acceptCb(
         }
         // Never silently re-arm: a persistent accept failure with no log
         // looks exactly like a backend stall (see io_uring accept-drain bug).
-        if (builtin.mode == .Debug)
+        if (builtin.mode == .debug)
             std.debug.print("[http] accept error: {s} — re-arming\n", .{@errorName(err)});
         listener_tcp.accept(l, &accept_comp, void, null, acceptCb);
         return .disarm;
@@ -3559,7 +3559,7 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
         conn_chunk_cstr[i] = null;
     }
     free_count = MAX_CONN;
-    read_armed_bits = [_]u64{0} ** 8;
+    read_armed_bits = @splat(0);
     listener_tcp = try xev.TCP.init(addr);
     const one: c_int = 1;
     _ = std.posix.setsockopt(listener_tcp.fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};

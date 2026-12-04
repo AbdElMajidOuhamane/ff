@@ -18,12 +18,12 @@ pub const AbortSignalData = struct {
     close_server: bool = false,
     self_timer_slot: i16 = -1,
     fetch_mask: u16 = 0,
-    fetch_gens: [async_fetch.MAX_FETCH]u16 = [_]u16{0} ** async_fetch.MAX_FETCH,
+    fetch_gens: [async_fetch.MAX_FETCH]u16 = @splat(0),
     timer_mask: [2]u64 = .{ 0, 0 },
     // Generation captured when a timer is attached. A timer slot can be
     // recycled after it fires; without this, a later abort would clear an
     // unrelated timer that reused the same slot.
-    timer_gens: [128]u32 = [_]u32{0} ** 128,
+    timer_gens: [128]u32 = @splat(0),
 };
 
 fn abortSignalFinalizer(_: ?*c.Runtime, val: c.Value) callconv(.c) void {
@@ -369,13 +369,13 @@ fn extractRequestData(ctx: ?*c.Context, obj: c.Value) ?*request_mod.RequestData 
 }
 
 fn methodToken(comptime s: []const u8) u64 {
-    var buf = [_]u8{0} ** 8;
+    var buf: [8]u8 = @splat(0);
     @memcpy(buf[0..s.len], s);
     return std.mem.readInt(u64, &buf, .little);
 }
 
 fn parseMethod(method_str: []const u8) http.Method {
-    var buf = [_]u8{0} ** 8;
+    var buf: [8]u8 = @splat(0);
     const n = @min(method_str.len, 8);
     @memcpy(buf[0..n], method_str[0..n]);
     const w = std.mem.readInt(u64, &buf, .little);

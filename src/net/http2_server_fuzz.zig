@@ -37,7 +37,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 10);
-    comptime assert(10 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(10 == @typeInfo(Op).@"enum".field_names.len);
 
     _ = h2s.initSession(SLOT) orelse return error.NoSession;
     var buf: [8192]u8 = undefined;
@@ -140,7 +140,7 @@ fn udata() ?*anyopaque {
 fn baseFrame(stream_id: i32, typ: u8, flags: u8) h2.Frame {
     return .{
         .hd = .{ .length = 0, .stream_id = stream_id, .type = typ, .flags = flags, .reserved = 0 },
-        .payload = [_]u8{0} ** 32,
+        .payload = @splat(0),
     };
 }
 

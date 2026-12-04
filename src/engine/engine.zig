@@ -130,14 +130,14 @@ fn moduleLoader(ctx: ?*qjs.Context, module_name: [*c]const u8, opaque_: ?*anyopa
     // QuickJS requires input[input_len] == '\0' (quickjs.h:1034).
     // readFile returns a non-sentinel buffer, so dupeZ it — same
     // pattern as start.zig uses for the entry file.
-    const src_z = gpa.dupeZ(u8, src) catch {
+    const src_z = gpa.dupeSentinel(u8, src, 0) catch {
         _ = qjs.throwReferenceError(ctx, "out of memory loading module '%s'", name.ptr);
         return null;
     };
     defer gpa.free(src_z);
     // FIX: blocking stdout write on every module load is Debug-only.
     // In release it stalls the loader path for zero user benefit.
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print("load {s} ({d} bytes) head=[{s}] tail=[{s}]\n", .{
             name,
             src.len,

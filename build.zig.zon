@@ -25,7 +25,7 @@
     .fingerprint = 0x4872698ea068c783, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
@@ -36,8 +36,7 @@
         // mitchellh/libxev base: 9ce8e8e6ff89e583258a7f8e7adeeeaeae8611bf.
         // Trust the Fairyfly maintainer for this patch; commit/hash pins bound updates.
         .libxev = .{
-            .url = "https://github.com/AbdElMajidOuhamane/libxev/archive/7fbcdf2368c568f6e4859d798645802054f9c5d4.tar.gz",
-            .hash = "libxev-0.0.0-86vtcy8VFAC_ewQhcSrX3S2BtI_Dl_UiwNWiIZeFNH3y",
+            .path = "../libxev",
         },
     },
     .paths = .{

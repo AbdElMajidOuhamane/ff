@@ -1,9 +1,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const c = @cImport({
-    @cInclude("stdio.h");
-    @cInclude("stdlib.h");
-});
+const SEEK_SET: c_int = 0;
+const SEEK_END: c_int = 2;
+extern "c" fn fseek(stream: *std.c.FILE, offset: c_long, whence: c_int) c_int;
+extern "c" fn ftell(stream: *std.c.FILE) c_long;
 
 pub fn resolveSpec(allocator: Allocator, importer_dir: []const u8, specifier: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../")) {
@@ -19,15 +19,15 @@ pub fn pathExists(gpa: Allocator, path: []const u8) bool {
     // Heap only when the path exceeds max_path_bytes (never in practice).
     if (path.len < std.fs.max_path_bytes) {
         var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_z = std.fmt.bufPrintZ(&stack_buf, "{s}", .{path}) catch return false;
-        const file = c.fopen(path_z.ptr, "rb") orelse return false;
-        _ = c.fclose(file);
+        const path_z = std.mem.printSentinel(&stack_buf, "{s}", .{path}, 0) catch return false;
+        const file = std.c.fopen(path_z.ptr, "rb") orelse return false;
+        _ = std.c.fclose(file);
         return true;
     }
-    const path_z = gpa.dupeZ(u8, path) catch return false;
+    const path_z = gpa.dupeSentinel(u8, path, 0) catch return false;
     defer gpa.free(path_z);
-    const file = c.fopen(path_z.ptr, "rb") orelse return false;
-    _ = c.fclose(file);
+    const file = std.c.fopen(path_z.ptr, "rb") orelse return false;
+    _ = std.c.fclose(file);
     return true;
 }
 
@@ -233,15 +233,15 @@ fn manifestHit(allocator: Allocator, pkgdir: []const u8, rest: []const u8, doc: 
 }
 
 pub fn readFile(allocator: Allocator, path: []const u8) ![]const u8 {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const file = c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
-    defer _ = c.fclose(file);
-    _ = c.fseek(file, 0, c.SEEK_END);
-    const size: usize = @intCast(c.ftell(file));
-    _ = c.fseek(file, 0, c.SEEK_SET);
+    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
+    defer _ = std.c.fclose(file);
+    _ = fseek(file, 0, SEEK_END);
+    const size: usize = @intCast(ftell(file));
+    _ = fseek(file, 0, SEEK_SET);
     const buf = try allocator.alloc(u8, size);
-    _ = c.fread(buf.ptr, 1, size, file);
+    _ = std.c.fread(buf.ptr, 1, size, file);
     return buf;
 }
 

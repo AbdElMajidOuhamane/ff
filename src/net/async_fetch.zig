@@ -10,7 +10,7 @@ const microtasks = @import("../event/microtasks.zig");
 const perm = @import("../security/permissions.zig");
 
 var job_counter: counting.CountingAllocator = .{ .base = std.heap.smp_allocator };
-const gpa = if (builtin.mode == .Debug)
+const gpa = if (builtin.mode == .debug)
     job_counter.allocator()
 else
     std.heap.smp_allocator;
@@ -47,32 +47,32 @@ const JOB_CLAIMED: u8 = 3;
 
 // Hot path touches only `states` + `pending` + ring indices.
 // Payload columns below are cold per-job data, never scanned in drains.
-var states: [MAX_FETCH]std.atomic.Value(u8) = [_]std.atomic.Value(u8){.{ .raw = JOB_FREE }} ** MAX_FETCH;
-var slot_gens: [MAX_FETCH]std.atomic.Value(u16) = [_]std.atomic.Value(u16){.{ .raw = 0 }} ** MAX_FETCH;
-var aborted: [MAX_FETCH]std.atomic.Value(bool) = [_]std.atomic.Value(bool){.{ .raw = false }} ** MAX_FETCH;
-var active_fds: [MAX_FETCH]std.atomic.Value(i32) = [_]std.atomic.Value(i32){.{ .raw = -1 }} ** MAX_FETCH;
-var resolve_funcs: [MAX_FETCH]?c.Value = [_]?c.Value{null} ** MAX_FETCH;
-var reject_funcs: [MAX_FETCH]?c.Value = [_]?c.Value{null} ** MAX_FETCH;
-var results: [MAX_FETCH]?*response_mod.ResponseData = [_]?*response_mod.ResponseData{null} ** MAX_FETCH;
-var errs: [MAX_FETCH]?[]const u8 = [_]?[]const u8{null} ** MAX_FETCH;
+var states: [MAX_FETCH]std.atomic.Value(u8) = @splat(.{ .raw = JOB_FREE });
+var slot_gens: [MAX_FETCH]std.atomic.Value(u16) = @splat(.{ .raw = 0 });
+var aborted: [MAX_FETCH]std.atomic.Value(bool) = @splat(.{ .raw = false });
+var active_fds: [MAX_FETCH]std.atomic.Value(i32) = @splat(.{ .raw = -1 });
+var resolve_funcs: [MAX_FETCH]?c.Value = @splat(null);
+var reject_funcs: [MAX_FETCH]?c.Value = @splat(null);
+var results: [MAX_FETCH]?*response_mod.ResponseData = @splat(null);
+var errs: [MAX_FETCH]?[]const u8 = @splat(null);
 // Optional so freeOwned is idempotent (null after free → safe re-entry).
-var url_bufs: [MAX_FETCH]?[:0]const u8 = [_]?[:0]const u8{null} ** MAX_FETCH;
+var url_bufs: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var uris: [MAX_FETCH]std.Uri = undefined;
 var methods: [MAX_FETCH]http.Method = undefined;
-var headers: [MAX_FETCH]?*headers_mod.HeadersData = [_]?*headers_mod.HeadersData{null} ** MAX_FETCH;
-var bodies: [MAX_FETCH]?[:0]const u8 = [_]?[:0]const u8{null} ** MAX_FETCH;
+var headers: [MAX_FETCH]?*headers_mod.HeadersData = @splat(null);
+var bodies: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var redirect_url_bufs: [MAX_FETCH][2048]u8 = undefined;
 // C1 FIX: per-slot static URL staging — replaces the per-fetch gpa.dupeZ
 // in fetch.zig. Heap spill only for >2048 URLs (flagged in url_owned).
 var url_stage_bufs: [MAX_FETCH][2048:0]u8 = undefined;
-var url_owned: [MAX_FETCH]bool = [_]bool{false} ** MAX_FETCH;
+var url_owned: [MAX_FETCH]bool = @splat(false);
 // FIX-4: request bodies are staged exactly like URLs (borrowed at submit,
 // NUL-terminated into body_stage_bufs; heap spill only for >64K, flagged
 // in body_owned). Sharing body_stage_bufs with the RESPONSE path is safe:
 // runJob writes the request body to the socket before any response bytes
 // land in the buffer, and redirect hops re-send before accumulating — the
 // staged request is never live when response staging starts. // ◀ FIX-4
-var body_owned: [MAX_FETCH]bool = [_]bool{false} ** MAX_FETCH; // ◀ FIX-4
+var body_owned: [MAX_FETCH]bool = @splat(false); // ◀ FIX-4
 // DOD-FIX TigerBeetle §3: reusable per-slot buffers — no per-fetch alloc
 // for the common case. Heap is spill only (measured via stat_* below).
 var body_stage_bufs: [MAX_FETCH][64 * 1024]u8 = undefined;
@@ -98,7 +98,7 @@ var ring_tail: usize = 0;
 var ring_lock: std.atomic.Mutex = .unlocked;
 var shutdown_requested = false;
 var pool_started = false;
-var worker_threads: [MAX_FETCH]?std.Thread = [_]?std.Thread{null} ** MAX_FETCH;
+var worker_threads: [MAX_FETCH]?std.Thread = @splat(null);
 var job_pipe: [2]std.posix.fd_t = .{ -1, -1 };
 
 const AsyncT = xev.Async;
@@ -177,7 +177,7 @@ fn makeJobPipe() !void {
 }
 fn wakeAllWorkers() void {
     if (job_pipe[1] < 0) return;
-    var b: [MAX_FETCH]u8 = [_]u8{1} ** MAX_FETCH;
+    var b: [MAX_FETCH]u8 = @splat(1);
     _ = std.c.write(job_pipe[1], &b, b.len);
 }
 pub fn init(ctx: ?*c.Context) void {
@@ -187,7 +187,7 @@ pub fn init(ctx: ?*c.Context) void {
     // UB in ReleaseFast. Leave the pool unstarted; fetch() then fails with a
     // normal JS error instead of crashing the process.
     async_h = AsyncT.init() catch {
-        if (builtin.mode == .Debug) std.debug.print("[fetch] async init failed\n", .{});
+        if (builtin.mode == .debug) std.debug.print("[fetch] async init failed\n", .{});
         return;
     };
     async_initialized = true;
@@ -311,7 +311,7 @@ pub fn submit(
     poolLock();
     defer poolUnlock();
     const s = acquireSlot() orelse {
-        if (builtin.mode == .Debug) std.debug.print("[submit] rejected: pool full\n", .{});
+        if (builtin.mode == .debug) std.debug.print("[submit] rejected: pool full\n", .{});
         // C1 FIX (+ FIX-4): url and body are BORROWED now (staged below) —
         // nothing to free. // ◀ FIX-4
         headers_ptr.release();
@@ -325,7 +325,7 @@ pub fn submit(
         url_bufs[s] = url_stage_bufs[s][0..url.len :0];
         url_owned[s] = false;
     } else {
-        url_bufs[s] = gpa.dupeZ(u8, url) catch {
+        url_bufs[s] = gpa.dupeSentinel(u8, url, 0) catch {
             headers_ptr.release();
             releaseSlot(s);
             return error.NoConnectionAvailable;
@@ -344,7 +344,7 @@ pub fn submit(
             body_owned[s] = false; // ◀ FIX-4
         } else { // ◀ FIX-4
             _ = stat_body_heap.fetchAdd(1, .release); // ◀ FIX-4
-            bodies[s] = gpa.dupeZ(u8, bb) catch { // ◀ FIX-4
+            bodies[s] = gpa.dupeSentinel(u8, bb, 0) catch { // ◀ FIX-4
                 headers_ptr.release(); // ◀ FIX-4
                 freeOwned(s); // frees a staged URL spill; headers[s] still null // ◀ FIX-4
                 releaseSlot(s); // ◀ FIX-4
@@ -451,7 +451,7 @@ fn isCredentialHeader(name: []const u8) bool {
 
 fn runJob(slot_id: u16) void {
     const s: usize = slot_id;
-    if (builtin.mode == .Debug) job_counter.reset();
+    if (builtin.mode == .debug) job_counter.reset();
     const n_headers = headers[s].?.len();
     // Fast path: stack buffer, zero heap alloc for typical header counts.
     // Spill (>64) is measured — tune 64 via stat_hdr_spill + bench.
@@ -525,7 +525,7 @@ fn runJob(slot_id: u16) void {
             failSlot(s, "Invalid URL");
             return;
         };
-        const hop_host = current_uri.getHost(&host_buf) catch {
+        const hop_host = std.Io.net.HostName.fromUri(current_uri, &host_buf) catch {
             failSlot(s, "Invalid URL");
             return;
         };
@@ -590,13 +590,13 @@ fn runJob(slot_id: u16) void {
         if (protocol == .tls) {
             if (tls.httpsProxyFor(hop_host.bytes, hop_port)) |proxy| {
                 tunnel_conn = tls_tunnel.connect(req_client, proxy, hop_host, hop_port) catch |err| {
-                    if (builtin.mode == .Debug) std.debug.print("[fetch] tunnel failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    if (builtin.mode == .debug) std.debug.print("[fetch] tunnel failed: {s} url={s}\n", .{ @errorName(err), current_url });
                     failSlot(s, "Network error");
                     return;
                 };
             } else if (std.Io.net.IpAddress.parse(hop_host.bytes, 0)) |_| {
                 tunnel_conn = tls_tunnel.connectDirect(req_client, hop_host, hop_port) catch |err| {
-                    if (builtin.mode == .Debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    if (builtin.mode == .debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
                     failSlot(s, "Network error");
                     return;
                 };
@@ -606,7 +606,7 @@ fn runJob(slot_id: u16) void {
             .extra_headers = hop_hdrs,
             .connection = tunnel_conn,
         }) catch |err| {
-            if (builtin.mode == .Debug) std.debug.print("[fetch] request failed: {s} url={s}\n", .{ @errorName(err), current_url });
+            if (builtin.mode == .debug) std.debug.print("[fetch] request failed: {s} url={s}\n", .{ @errorName(err), current_url });
             // request() did not adopt the tunnel connection; release it here
             // or it stays pinned in the pool's used list forever.
             if (tunnel_conn) |cn| {
@@ -795,7 +795,7 @@ fn runJob(slot_id: u16) void {
                     else => 0,
                 };
                 if (window_len == 0) {
-                    if (builtin.mode == .Debug) std.debug.print("[fetch] unsupported content-encoding: {s}\n", .{@tagName(content_encoding)});
+                    if (builtin.mode == .debug) std.debug.print("[fetch] unsupported content-encoding: {s}\n", .{@tagName(content_encoding)});
                     break :dec response.reader(&transfer_buf);
                 }
                 // Reuse per-slot flate window (32K); heap spill only for zstd/large.
@@ -824,7 +824,7 @@ fn runJob(slot_id: u16) void {
                     if (len <= body_stage_bufs[s].len) {
                         const b = body_stage_bufs[s][0..len];
                         const n = reader.readSliceShort(b) catch |err| read_b: {
-                            if (builtin.mode == .Debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                            if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
                             break :read_b 0;
                         };
                         if (n == 0) {
@@ -844,12 +844,12 @@ fn runJob(slot_id: u16) void {
                     } else {
                         _ = stat_body_heap.fetchAdd(1, .release);
                         const buf = gpa.alloc(u8, len) catch |err| alloc_b: {
-                            if (builtin.mode == .Debug) std.debug.print("[fetch] body alloc error: {s}\n", .{@errorName(err)});
+                            if (builtin.mode == .debug) std.debug.print("[fetch] body alloc error: {s}\n", .{@errorName(err)});
                             break :alloc_b null;
                         };
                         if (buf) |b| {
                             const n = reader.readSliceShort(b) catch |err| read_b: {
-                                if (builtin.mode == .Debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                                if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
                                 break :read_b 0;
                             };
                             if (n == 0) {
@@ -882,7 +882,7 @@ fn runJob(slot_id: u16) void {
                 defer if (heap_used) heap_acc.deinit(gpa);
                 while (true) {
                     const n = reader.readSliceShort(chunk[0..]) catch |err| acc_b: {
-                        if (builtin.mode == .Debug) std.debug.print("[fetch] body read error: {s} after {d} bytes\n", .{ @errorName(err), total });
+                        if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s} after {d} bytes\n", .{ @errorName(err), total });
                         break :acc_b 0;
                     };
                     if (n == 0) break;
@@ -898,7 +898,7 @@ fn runJob(slot_id: u16) void {
                             _ = stat_body_heap.fetchAdd(1, .release);
                             heap_acc.ensureTotalCapacity(gpa, 64 * 1024) catch {};
                             heap_acc.appendSlice(gpa, body_stage_bufs[s][0..total]) catch |err| {
-                                if (builtin.mode == .Debug) std.debug.print("[fetch] body accumulate error: {s}\n", .{@errorName(err)});
+                                if (builtin.mode == .debug) std.debug.print("[fetch] body accumulate error: {s}\n", .{@errorName(err)});
                                 // Truncating here resolved the promise with a
                                 // short body and a 200: fail the request.
                                 failSlot(s, "Out of memory");
@@ -907,7 +907,7 @@ fn runJob(slot_id: u16) void {
                             heap_used = true;
                         }
                         heap_acc.appendSlice(gpa, chunk[0..n]) catch |err| {
-                            if (builtin.mode == .Debug) std.debug.print("[fetch] body accumulate error: {s}\n", .{@errorName(err)});
+                            if (builtin.mode == .debug) std.debug.print("[fetch] body accumulate error: {s}\n", .{@errorName(err)});
                             failSlot(s, "Out of memory");
                             return;
                         };
@@ -917,7 +917,7 @@ fn runJob(slot_id: u16) void {
                 if (total > 0) {
                     if (heap_used) {
                         owned_body = heap_acc.toOwnedSlice(gpa) catch |err| fin_b: {
-                            if (builtin.mode == .Debug) std.debug.print("[fetch] body finalize error: {s}\n", .{@errorName(err)});
+                            if (builtin.mode == .debug) std.debug.print("[fetch] body finalize error: {s}\n", .{@errorName(err)});
                             break :fin_b null;
                         };
                         owned_heap = owned_body != null;
@@ -953,7 +953,7 @@ fn runJob(slot_id: u16) void {
                 return;
             };
         }
-        if (builtin.mode == .Debug) {
+        if (builtin.mode == .debug) {
             std.debug.print("[allocs] job {d}: allocs={d} frees={d} +{d}B -{d}B shells={d}\n", .{
                 slot_id,
                 job_counter.alloc_count,
@@ -974,7 +974,7 @@ fn runJob(slot_id: u16) void {
     }
 }
 fn failSlot(s: usize, comptime msg: []const u8) void {
-    if (builtin.mode == .Debug) std.debug.print("[fail] slot {d}: {s}\n", .{ s, msg });
+    if (builtin.mode == .debug) std.debug.print("[fail] slot {d}: {s}\n", .{ s, msg });
     errs[s] = msg;
     finishSlot(s);
 }

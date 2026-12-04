@@ -16,26 +16,26 @@ pub const TcpSlotState = enum(u8) {
     closed = 3,
 };
 
-pub var states: [MAX_TCP]TcpSlotState = [_]TcpSlotState{.free} ** MAX_TCP;
-pub var gens: [MAX_TCP]u16 = [_]u16{1} ** MAX_TCP;
+pub var states: [MAX_TCP]TcpSlotState = @splat(.free);
+pub var gens: [MAX_TCP]u16 = @splat(1);
 pub var fds: [MAX_TCP]xev.TCP = undefined;
-pub var connect_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var read_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var write_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var close_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var read_cancel_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var write_cancel_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
-pub var connect_cancel_comps: [MAX_TCP]xev.Completion = [_]xev.Completion{.{}} ** MAX_TCP;
+pub var connect_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var read_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var write_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var close_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var read_cancel_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var write_cancel_comps: [MAX_TCP]xev.Completion = @splat(.{});
+pub var connect_cancel_comps: [MAX_TCP]xev.Completion = @splat(.{});
 pub var read_bufs: [MAX_TCP][RBUF_SIZE]u8 = undefined;
 pub var write_bufs: [MAX_TCP][WBUF_SIZE]u8 = undefined;
 
-pub var connect_resolves: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var connect_rejects: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var read_resolves: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var read_rejects: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var write_resolves: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var write_rejects: [MAX_TCP]?c.Value = [_]?c.Value{null} ** MAX_TCP;
-pub var slot_ctx: [MAX_TCP]?*c.Context = [_]?*c.Context{null} ** MAX_TCP;
+pub var connect_resolves: [MAX_TCP]?c.Value = @splat(null);
+pub var connect_rejects: [MAX_TCP]?c.Value = @splat(null);
+pub var read_resolves: [MAX_TCP]?c.Value = @splat(null);
+pub var read_rejects: [MAX_TCP]?c.Value = @splat(null);
+pub var write_resolves: [MAX_TCP]?c.Value = @splat(null);
+pub var write_rejects: [MAX_TCP]?c.Value = @splat(null);
+pub var slot_ctx: [MAX_TCP]?*c.Context = @splat(null);
 
 var tcp_class_id: c.ClassID = 0;
 
