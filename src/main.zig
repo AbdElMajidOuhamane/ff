@@ -60,7 +60,7 @@ fn parseCommand(arg: []const u8) Command {
 }
 fn shutdownRuntime(runtime: *engine.Runtime) void {
     engine.deinitNetwork();
-    runtime.event_loop.deinit();
+    runtime.deinitEventLoop();
     runtime.deinit();
 }
 fn parseCaFlag(init: std.process.Init) void {
@@ -193,7 +193,7 @@ fn parentWatchdog(parent: std.posix.pid_t) void {
 // a top-level throw, a rejected module promise, a failed job, or a
 // timer/microtask error. Previously every one of these exited 0.
 fn runAndExit(runtime: *engine.Runtime) void {
-    runtime.event_loop.runWithMicrotasks(runtime.ctx);
+    runtime.runEventLoop();
     if (microtasks.had_error) std.process.exit(1);
 }
 

@@ -88,6 +88,10 @@ fn sigAsyncCb(
 }
 
 fn ensureSignalWatcher() void {
+    if (g_loop == null) {
+        const engine = @import("../engine/engine.zig");
+        if (engine.getEventLoop()) |el| g_loop = &el.loop;
+    }
     const l = g_loop orelse return;
     if (!sig_async_inited) {
         sig_async = xev.Async.init() catch return;

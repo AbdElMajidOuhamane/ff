@@ -239,6 +239,7 @@ pub const setPrototype = qjs_c.JS_SetPrototype;
 pub const getPrototype = qjs_c.JS_GetPrototype;
 pub const getProperty = qjs_c.JS_GetProperty;
 pub const setProperty = qjs_c.JS_SetProperty;
+pub const deleteProperty = qjs_c.JS_DeleteProperty;
 // CHANGED: getPropertyInternal/setPropertyInternal removed in v0.16.2
 // (unused by any caller). JS_DeleteProperty (unused) gained a flags param.
 

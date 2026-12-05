@@ -1,0 +1,257 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const qjs = @import("quickjs_shim.zig");
+
+const sqlite_api = @import("../api/sqlite.zig");
+const sql_api = @import("../api/sql.zig");
+const ffi_api = @import("../api/ffi.zig");
+const worker_mod = @import("../worker/worker.zig");
+const child_process_api = @import("../api/child_process.zig");
+const websocket_client = @import("../api/websocket_client.zig");
+const udp_api = @import("../api/udp.zig");
+const tcp_api = @import("../net/tcp_api.zig");
+const http = @import("../net/http.zig");
+const cron_api = @import("../api/cron.zig");
+const crypto_api = @import("../api/crypto.zig");
+const url_api = @import("../api/url.zig");
+const text_encoding = @import("../api/text_encoding.zig");
+const fetch_api = @import("../api/fetch.zig");
+const fs_api = @import("../api/fs.zig");
+const permissions_api = @import("../api/permissions.zig");
+
+// ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
+// Heavy subsystems are registered as self-replacing getters on `globalThis`
+// instead of eagerly running all 16 `setup(ctx)` functions at Runtime.init().
+// First access deletes the lazy accessor, initializes the EventLoop if needed,
+// runs `setup(ctx)` once, and returns the real data property. Subsequent
+// accesses have zero overhead.
+
+pub const ApiId = enum(u5) {
+    sqlite,
+    sql,
+    ffi,
+    worker,
+    child_process,
+    websocket,
+    udp,
+    tcp,
+    http,
+    cron,
+    crypto,
+    url,
+    text_encoding,
+    fetch,
+    fs,
+    permissions,
+};
+
+const Entry = struct {
+    name: [:0]const u8,
+    api: ApiId,
+    needs_loop: bool,
+
+    comptime {
+        assert(@sizeOf(Entry) <= 24);
+        assert(@alignOf(Entry) >= @alignOf(usize));
+    }
+};
+
+const ENTRIES = [_]Entry{
+    .{ .name = "Database", .api = .sqlite, .needs_loop = false },
+    .{ .name = "sql", .api = .sql, .needs_loop = true },
+    .{ .name = "SQL", .api = .sql, .needs_loop = true },
+    .{ .name = "ffi", .api = .ffi, .needs_loop = true },
+    .{ .name = "Worker", .api = .worker, .needs_loop = true },
+    .{ .name = "structuredClone", .api = .worker, .needs_loop = true },
+    .{ .name = "child_process", .api = .child_process, .needs_loop = true },
+    .{ .name = "WebSocket", .api = .websocket, .needs_loop = true },
+    .{ .name = "udp", .api = .udp, .needs_loop = true },
+    .{ .name = "tcp", .api = .tcp, .needs_loop = true },
+    .{ .name = "http", .api = .http, .needs_loop = true },
+    .{ .name = "ff", .api = .cron, .needs_loop = true },
+    .{ .name = "crypto", .api = .crypto, .needs_loop = true },
+    .{ .name = "btoa", .api = .crypto, .needs_loop = true },
+    .{ .name = "atob", .api = .crypto, .needs_loop = true },
+    .{ .name = "URL", .api = .url, .needs_loop = false },
+    .{ .name = "URLSearchParams", .api = .url, .needs_loop = false },
+    .{ .name = "TextEncoder", .api = .text_encoding, .needs_loop = false },
+    .{ .name = "TextDecoder", .api = .text_encoding, .needs_loop = false },
+    .{ .name = "fetch", .api = .fetch, .needs_loop = true },
+    .{ .name = "AbortController", .api = .fetch, .needs_loop = true },
+    .{ .name = "AbortSignal", .api = .fetch, .needs_loop = true },
+    .{ .name = "fs", .api = .fs, .needs_loop = true },
+    .{ .name = "permissions", .api = .permissions, .needs_loop = false },
+};
+
+comptime {
+    // Bitmask fits in u32.
+    assert(@typeInfo(ApiId).@"enum".field_names.len <= 32);
+    // Magic index fits in c_int.
+    assert(ENTRIES.len <= 128);
+}
+
+var initialized_mask: u32 = 0;
+var g_ensure_loop: ?*const fn () void = null;
+
+pub fn reset() void {
+    initialized_mask = 0;
+    g_ensure_loop = null;
+}
+
+pub fn isInitialized(api: ApiId) bool {
+    const bit: u32 = @as(u32, 1) << @intFromEnum(api);
+    return (initialized_mask & bit) != 0;
+}
+
+fn markInitialized(api: ApiId) void {
+    const bit: u32 = @as(u32, 1) << @intFromEnum(api);
+    initialized_mask |= bit;
+}
+
+fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
+    assert(ctx != null);
+    switch (api) {
+        .sqlite => sqlite_api.setup(ctx.?),
+        .sql => sql_api.setup(ctx),
+        .ffi => ffi_api.setup(ctx.?),
+        .worker => worker_mod.setup(ctx),
+        .child_process => child_process_api.setup(ctx.?),
+        .websocket => websocket_client.setup(ctx),
+        .udp => udp_api.setup(ctx),
+        .tcp => tcp_api.setup(ctx.?),
+        .http => http.setup(ctx),
+        .cron => cron_api.setup(ctx.?),
+        .crypto => crypto_api.setup(ctx.?),
+        .url => url_api.setup(ctx.?),
+        .text_encoding => text_encoding.setup(ctx.?),
+        .fetch => fetch_api.setup(ctx),
+        .fs => fs_api.setup(ctx.?),
+        .permissions => permissions_api.setup(ctx.?),
+    }
+}
+
+pub fn installAll(ctx: ?*qjs.Context, global: qjs.Value, ensure_loop_fn: *const fn () void) void {
+    assert(ctx != null);
+    initialized_mask = 0;
+    g_ensure_loop = ensure_loop_fn;
+
+    for (ENTRIES, 0..) |entry, idx| {
+        const atom = qjs.newAtom(ctx, entry.name.ptr);
+        defer qjs.freeAtom(ctx, atom);
+        const getter = qjs.newCFunctionMagic(ctx, lazyGetter, "get", 0, qjs.JS_CFUNC_generic_magic, @intCast(idx));
+        const setter = qjs.newCFunctionMagic(ctx, lazySetter, "set", 1, qjs.JS_CFUNC_generic_magic, @intCast(idx));
+        _ = qjs.definePropertyGetSet(
+            ctx,
+            global,
+            atom,
+            getter,
+            setter,
+            qjs.PROP_CONFIGURABLE | qjs.PROP_ENUMERABLE,
+        );
+    }
+}
+
+fn deleteAccessorsForApi(ctx: ?*qjs.Context, global: qjs.Value, api: ApiId) void {
+    for (ENTRIES) |e| {
+        if (e.api != api) continue;
+        const atom = qjs.newAtom(ctx, e.name.ptr);
+        defer qjs.freeAtom(ctx, atom);
+        _ = qjs.deleteProperty(ctx, global, atom, 0);
+    }
+}
+
+fn lazyGetter(
+    ctx: ?*qjs.Context,
+    _: qjs.Value,
+    _: c_int,
+    _: [*c]qjs.Value,
+    magic: c_int,
+) callconv(.c) qjs.Value {
+    assert(ctx != null);
+    assert(magic >= 0 and magic < ENTRIES.len);
+    const entry = ENTRIES[@intCast(magic)];
+
+    const global = qjs.getGlobalObject(ctx);
+    defer qjs.freeValue(ctx, global);
+
+    if (!isInitialized(entry.api)) {
+        deleteAccessorsForApi(ctx, global, entry.api);
+        if (entry.needs_loop) {
+            if (g_ensure_loop) |ensure_fn| ensure_fn();
+        }
+        runSetup(ctx, entry.api);
+        markInitialized(entry.api);
+    }
+    assert(isInitialized(entry.api));
+    return qjs.getPropertyStr(ctx, global, entry.name.ptr);
+}
+
+fn lazySetter(
+    ctx: ?*qjs.Context,
+    this_val: qjs.Value,
+    argc: c_int,
+    argv: [*c]qjs.Value,
+    magic: c_int,
+) callconv(.c) qjs.Value {
+    assert(ctx != null);
+    assert(magic >= 0 and magic < ENTRIES.len);
+    const entry = ENTRIES[@intCast(magic)];
+
+    const atom = qjs.newAtom(ctx, entry.name.ptr);
+    defer qjs.freeAtom(ctx, atom);
+    _ = qjs.deleteProperty(ctx, this_val, atom, 0);
+
+    const val = if (argc > 0) qjs.dupValue(ctx, argv[0]) else qjs.JS_UNDEFINED;
+    _ = qjs.definePropertyValue(ctx, this_val, atom, val, qjs.PROP_C_W_E);
+    return qjs.JS_UNDEFINED;
+}
+
+// ── Unit Tests ──────────────────────────────────────────────────────────────
+
+var test_loop_calls: u32 = 0;
+fn testEnsureLoop() void {
+    test_loop_calls += 1;
+}
+
+test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
+    const rt = qjs.newRuntime() orelse return error.OutOfMemory;
+    defer qjs.freeRuntime(rt);
+    const ctx = qjs.newContext(rt) orelse return error.OutOfMemory;
+    defer qjs.freeContext(ctx);
+    defer reset();
+
+    test_loop_calls = 0;
+    const global = qjs.getGlobalObject(ctx);
+    defer qjs.freeValue(ctx, global);
+    installAll(ctx, global, testEnsureLoop);
+
+    try std.testing.expectEqual(@as(u32, 0), initialized_mask);
+    try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+
+    // 1. Access URL (needs_loop = false): initializes .url only, not .sqlite or .ffi.
+    const js_url = "new URL('https://example.com/a').pathname";
+    const r1 = qjs.eval(ctx, js_url.ptr, js_url.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, r1);
+    try std.testing.expect(qjs.isException(r1) == 0);
+    try std.testing.expect(isInitialized(.url));
+    try std.testing.expect(!isInitialized(.sqlite));
+    try std.testing.expect(!isInitialized(.ffi));
+    try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+
+    // 2. Overwriting globalThis.ffi does NOT trigger ffi setup or loop init.
+    const js_over = "globalThis.ffi = 123; globalThis.ffi";
+    const r2 = qjs.eval(ctx, js_over.ptr, js_over.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, r2);
+    try std.testing.expect(qjs.isException(r2) == 0);
+    try std.testing.expectEqual(@as(i32, 123), r2.u.int32);
+    try std.testing.expect(!isInitialized(.ffi));
+    try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+
+    // 3. Accessing Database initializes sqlite without starting the event loop.
+    const js_db = "typeof Database";
+    const r3 = qjs.eval(ctx, js_db.ptr, js_db.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, r3);
+    try std.testing.expect(qjs.isException(r3) == 0);
+    try std.testing.expect(isInitialized(.sqlite));
+    try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+}

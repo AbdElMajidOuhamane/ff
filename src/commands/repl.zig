@@ -30,7 +30,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     const runtime = try engine.Runtime.init(init.minimal.args);
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
 
@@ -66,7 +66,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             }
         }
         microtasks.pumpMicrotasks(runtime.ctx);
-        runtime.event_loop.runWithMicrotasks(runtime.ctx);
+        runtime.runEventLoop();
     }
     std.debug.print("\n", .{});
 }

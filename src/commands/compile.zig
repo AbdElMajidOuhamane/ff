@@ -49,7 +49,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     const runtime = try engine.Runtime.init(init.minimal.args);
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
 

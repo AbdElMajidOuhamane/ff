@@ -124,3 +124,11 @@ test {
 test {
     _ = @import("worker/thread_marker.zig");
 }
+
+test {
+    _ = @import("api/json_native.zig");
+}
+
+test {
+    _ = @import("engine/lazy_api.zig");
+}

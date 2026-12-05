@@ -90,12 +90,12 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     // runtime.event_loop. Runtime.deinit() frees the arena.
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
     sandbox.applyIfRequested();
     cli.step("starting {s}", .{main_name});
     if (!runtime.evalModule(source, main_name_z)) microtasks.had_error = true;
-    runtime.event_loop.runWithMicrotasks(runtime.ctx);
+    runtime.runEventLoop();
     if (microtasks.had_error) std.process.exit(1);
 }

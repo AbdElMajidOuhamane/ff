@@ -8,6 +8,7 @@ const gpa = std.heap.smp_allocator;
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
 const readable_stream = @import("readable_stream.zig");
+const json_native = @import("../api/json_native.zig");
 
 fn guessContentType(path: []const u8) []const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return "application/octet-stream";
@@ -634,16 +635,7 @@ fn responseJson(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
         _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &msg);
         return promise;
     }
-    var scratch: [4096]u8 = undefined;
-    var heap_z: ?[]u8 = null;
-    defer if (heap_z) |h| gpa.free(h);
-    const body_z = bodyForParse(data, &scratch, &heap_z) catch {
-        var msg = zigStringToJS(ctx, "out of memory");
-        defer c.freeValue(ctx, msg);
-        _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &msg);
-        return promise;
-    } orelse "";
-    var parsed = c.parseJSON(ctx, body_z.ptr, body_z.len, "");
+    var parsed = json_native.parseSlice(ctx, body_text);
     defer c.freeValue(ctx, parsed);
     if (c.isException(parsed) != 0) {
         var exc = c.getException(ctx);
@@ -759,19 +751,24 @@ fn responseStaticJson(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Val
     // C1 FIX: pooled shell (was gpa.create per call).
     const data = acquireInitialized(ctx) orelse return c.JS_EXCEPTION;
     if (argc > 0) {
-        const json_str = c.jsonStringify(ctx, argv[0], c.JS_UNDEFINED, c.JS_UNDEFINED);
-        if (c.isException(json_str) != 0) {
-            // C1 FIX: return the shell to the pool (was gpa.destroy —
-            // would corrupt the freelist by freeing a pooled shell).
+        const start_off = data.pool.items.len;
+        const outcome = json_native.stringifyInto(ctx, argv[0], &data.pool, gpa) catch |err| switch (err) {
+            error.JsException, error.OutputTooLarge, error.DepthExceeded => {
+                releaseData(data);
+                return c.JS_EXCEPTION;
+            },
+            error.OutOfMemory => return failResponse(ctx, data, error.OutOfMemory),
+        };
+        if (outcome == .omitted) {
             releaseData(data);
+            _ = c.throwTypeError(ctx, "Response.json: value is not JSON serializable");
             return c.JS_EXCEPTION;
         }
-        defer c.freeValue(ctx, json_str);
-        if (extractStringAuto(ctx, json_str, &scratch)) |owned| {
-            defer owned.deinit();
-            data.setBody(owned.slice) catch |err|
-                return failResponse(ctx, data, err);
-        }
+        const json_len = data.pool.items.len - start_off;
+        data.pool.append(gpa, 0) catch |err|
+            return failResponse(ctx, data, err);
+        data._body = .{ .off = @intCast(start_off), .len = @intCast(json_len) };
+        data.has_body = json_len > 0;
         data.headers.appendEntry("content-type", "application/json") catch |err|
             return failResponse(ctx, data, err);
     }
