@@ -191,6 +191,7 @@ fn releaseSlot(s: usize) void {
 }
 
 pub fn init(ctx: ?*c.Context) void { // CHANGED: takes ctx
+    tls.init();
     g_ctx = ctx;
     poolInit();
     async_h = AsyncT.init() catch unreachable;

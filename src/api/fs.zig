@@ -9,6 +9,7 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 const gpa = std.heap.smp_allocator;
+const text_utils = @import("text_utils.zig");
 
 const MAX_PATH = std.fs.max_path_bytes;
 const MAX_READ = 10 * 1024 * 1024;
@@ -741,6 +742,60 @@ fn readdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
     return submitJob(ctx, .readdir, path, 0, false, &.{});
 }
 
+const MAX_GLOB_RESULTS: usize = 100_000;
+
+fn matchGlobCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 2) return c.JS_FALSE;
+    const pcstr = c.toCString(ctx, argv[0]) orelse return c.JS_EXCEPTION;
+    defer c.freeCString(ctx, pcstr);
+    const scstr = c.toCString(ctx, argv[1]) orelse return c.JS_EXCEPTION;
+    defer c.freeCString(ctx, scstr);
+    return if (text_utils.matchGlob(std.mem.span(pcstr), std.mem.span(scstr))) c.JS_TRUE else c.JS_FALSE;
+}
+
+fn globCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 1) return c.throwTypeError(ctx, "fs.glob requires a pattern");
+    const pcstr = c.toCString(ctx, argv[0]) orelse return c.JS_EXCEPTION;
+    defer c.freeCString(ctx, pcstr);
+    const pattern = std.mem.span(pcstr);
+
+    var root_path: []const u8 = ".";
+    var free_root: ?[:0]u8 = null;
+    defer if (free_root) |fr| gpa.free(fr);
+    if (argc > 1 and c.isString(argv[1]) != 0) {
+        const ccstr = c.toCString(ctx, argv[1]) orelse return c.JS_EXCEPTION;
+        defer c.freeCString(ctx, ccstr);
+        free_root = gpa.dupeSentinel(u8, std.mem.span(ccstr), 0) catch return c.throwOutOfMemory(ctx);
+        root_path = free_root.?;
+    }
+
+    const io = getIo();
+    if (perm.global().checkPath(.read, root_path) == .denied) {
+        return deny.throw(ctx, "fs.glob", .read, root_path);
+    }
+
+    var dir = std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch {
+        return c.throwTypeError(ctx, "fs.glob: cannot open directory");
+    };
+    defer dir.close(io);
+
+    var walker = dir.walk(gpa) catch return c.throwOutOfMemory(ctx);
+    defer walker.deinit();
+
+    const arr = c.newArray(ctx);
+    var idx: u32 = 0;
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (text_utils.matchGlob(pattern, entry.path)) {
+            if (idx >= MAX_GLOB_RESULTS) break;
+            const s = c.newStringLen(ctx, entry.path.ptr, entry.path.len);
+            _ = c.definePropertyValueUint32(ctx, arr, idx, s, c.PROP_C_W_E);
+            idx += 1;
+        }
+    }
+    return arr;
+}
+
 pub fn setup(ctx: *c.Context) void {
     // Option B: initialize the job pool at runtime so `jobs` stays in
     // __bss. Field-store loop only — data_static (16×64KB) is deliberately
@@ -805,6 +860,12 @@ pub fn setup(ctx: *c.Context) void {
 
     const readdirAsync_fn = c.newCFunction(ctx, readdirAsyncCallback, "readdirAsync", 1);
     _ = c.definePropertyValueStr(ctx, fs_obj, "readdirAsync", readdirAsync_fn, c.PROP_C_W_E);
+
+    const glob_fn = c.newCFunction(ctx, globCallback, "glob", 2);
+    _ = c.definePropertyValueStr(ctx, fs_obj, "glob", glob_fn, c.PROP_C_W_E);
+
+    const match_glob_fn = c.newCFunction(ctx, matchGlobCallback, "matchGlob", 2);
+    _ = c.definePropertyValueStr(ctx, fs_obj, "matchGlob", match_glob_fn, c.PROP_C_W_E);
 
     _ = c.definePropertyValueStr(ctx, global, "fs", fs_obj, c.PROP_C_W_E);
 }

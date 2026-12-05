@@ -26,7 +26,7 @@ pub const MAX_REJECTIONS: usize = 64;
 // Flushed at the end of pumpMicrotasks / event loop exit so same-tick `.catch()`
 // attachments cancel reporting cleanly.
 var rej_ptrs: [MAX_REJECTIONS]?*anyopaque = @splat(null);
-var rej_reasons: [MAX_REJECTIONS]c.Value = @splat(c.JS_UNDEFINED);
+var rej_reasons: [MAX_REJECTIONS]c.Value = undefined;
 var rej_count: usize = 0;
 
 pub fn findSlot(ptrs: []const ?*anyopaque, count: usize, target: ?*anyopaque) ?usize {

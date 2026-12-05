@@ -39,8 +39,7 @@ const sig_codes = [NUM_SIGNALS]std.posix.SIG{
     .USR2,
 };
 
-var sig_listeners: [NUM_SIGNALS][MAX_SIG_LISTENERS]c.Value =
-    @splat(@splat(c.JS_UNDEFINED));
+var sig_listeners: [NUM_SIGNALS][MAX_SIG_LISTENERS]c.Value = undefined;
 var sig_once: [NUM_SIGNALS][MAX_SIG_LISTENERS]bool =
     @splat(@splat(false));
 var sig_count: [NUM_SIGNALS]u8 = @splat(0);

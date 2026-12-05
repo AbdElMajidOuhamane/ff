@@ -1,0 +1,656 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const c = @import("../c.zig").c;
+const rs = @import("readable_stream.zig");
+
+pub const MAX_WRITABLES: usize = 512;
+
+pub const WritableState = enum(u8) {
+    free = 0,
+    writable = 1,
+    closed = 2,
+    errored = 3,
+};
+
+pub const SinkKind = enum(u8) {
+    js_sink = 0,
+    js_transform = 1,
+    native_sink = 2,
+};
+
+pub const NativeWriteFn = *const fn (
+    ctx: ?*c.Context,
+    native_ctx: ?*anyopaque,
+    readable_slot: u16,
+    chunk: c.Value,
+) bool;
+
+pub const NativeCloseFn = *const fn (
+    ctx: ?*c.Context,
+    native_ctx: ?*anyopaque,
+    readable_slot: u16,
+    is_abort: bool,
+) bool;
+
+// Dense SoA columns — all zero-initialized in .bss (0 RSS until used).
+var wt_state: [MAX_WRITABLES]WritableState = @splat(.free);
+var wt_gen: [MAX_WRITABLES]u16 = @splat(0);
+var wt_locked: [MAX_WRITABLES]bool = @splat(false);
+var wt_kind: [MAX_WRITABLES]SinkKind = @splat(.js_sink);
+var wt_readable_slot: [MAX_WRITABLES]u16 = @splat(0);
+
+// Cold JS callback / native hook columns (only read/written when slot is live).
+var wt_write_fn: [MAX_WRITABLES]c.Value = undefined;
+var wt_close_fn: [MAX_WRITABLES]c.Value = undefined;
+var wt_abort_fn: [MAX_WRITABLES]c.Value = undefined;
+var wt_sink_obj: [MAX_WRITABLES]c.Value = undefined;
+var wt_native_write: [MAX_WRITABLES]?NativeWriteFn = @splat(null);
+var wt_native_close: [MAX_WRITABLES]?NativeCloseFn = @splat(null);
+var wt_native_ctx: [MAX_WRITABLES]?*anyopaque = @splat(null);
+
+var wt_free: [MAX_WRITABLES]u16 = undefined;
+var wt_free_count: usize = 0;
+var initialized: bool = false;
+
+var writable_class_id: c.ClassID = 0;
+var writer_class_id: c.ClassID = 0;
+var transform_class_id: c.ClassID = 0;
+var tf_controller_class_id: c.ClassID = 0;
+
+fn isMyClass(ctx: ?*c.Context, rt: ?*c.Runtime, id: c.ClassID, expected: []const u8) bool {
+    if (id == 0 or !c.isRegisteredClass(rt, id)) return false;
+    const atom = c.getClassName(rt, id);
+    defer c.freeAtom(ctx, atom);
+    const name = c.atomToCString(ctx, atom) orelse return false;
+    defer c.freeCString(ctx, name);
+    return std.mem.eql(u8, std.mem.span(name), expected);
+}
+
+inline fn packHandle(slot: u16, gen: u16) ?*anyopaque {
+    const raw = (@as(usize, gen) << 16) | @as(usize, slot);
+    return @ptrFromInt(raw + 1);
+}
+
+inline fn unpackHandle(ptr: ?*anyopaque) struct { slot: u16, gen: u16 } {
+    const raw = @intFromPtr(ptr) - 1;
+    return .{
+        .slot = @truncate(raw),
+        .gen = @truncate(raw >> 16),
+    };
+}
+
+fn liveSlot(ctx: ?*c.Context, this_val: c.Value, class_id: c.ClassID) ?u16 {
+    if (class_id == 0) return null;
+    const ptr = c.getOpaque2(ctx, this_val, class_id) orelse return null;
+    const h = unpackHandle(ptr);
+    if (h.slot >= MAX_WRITABLES) return null;
+    if (wt_state[h.slot] == .free) return null;
+    if (wt_gen[h.slot] != h.gen) return null;
+    return h.slot;
+}
+
+pub fn init() void {
+    if (initialized) return;
+    initialized = true;
+    for (0..MAX_WRITABLES) |i| {
+        wt_free[i] = @intCast(i);
+        wt_state[i] = .free;
+        wt_gen[i] = 1;
+        wt_locked[i] = false;
+        wt_kind[i] = .js_sink;
+        wt_readable_slot[i] = 0;
+        wt_write_fn[i] = c.JS_UNDEFINED;
+        wt_close_fn[i] = c.JS_UNDEFINED;
+        wt_abort_fn[i] = c.JS_UNDEFINED;
+        wt_sink_obj[i] = c.JS_UNDEFINED;
+        wt_native_write[i] = null;
+        wt_native_close[i] = null;
+        wt_native_ctx[i] = null;
+    }
+    wt_free_count = MAX_WRITABLES;
+}
+
+fn allocSlot() ?u16 {
+    init();
+    if (wt_free_count == 0) return null;
+    wt_free_count -= 1;
+    const idx = wt_free[wt_free_count];
+    wt_state[idx] = .writable;
+    wt_locked[idx] = false;
+    wt_kind[idx] = .js_sink;
+    wt_readable_slot[idx] = 0;
+    wt_write_fn[idx] = c.JS_UNDEFINED;
+    wt_close_fn[idx] = c.JS_UNDEFINED;
+    wt_abort_fn[idx] = c.JS_UNDEFINED;
+    wt_sink_obj[idx] = c.JS_UNDEFINED;
+    wt_native_write[idx] = null;
+    wt_native_close[i_fix(idx)] = null;
+    wt_native_ctx[idx] = null;
+    return idx;
+}
+
+inline fn i_fix(idx: u16) u16 {
+    return idx;
+}
+
+fn releaseSlot(rt: ?*c.Runtime, idx: u16) void {
+    assert(idx < MAX_WRITABLES);
+    if (wt_state[idx] == .free) return;
+    if (rt) |r| {
+        c.freeValueRT(r, wt_write_fn[idx]);
+        c.freeValueRT(r, wt_close_fn[idx]);
+        c.freeValueRT(r, wt_abort_fn[idx]);
+        c.freeValueRT(r, wt_sink_obj[idx]);
+    }
+    wt_write_fn[idx] = c.JS_UNDEFINED;
+    wt_close_fn[idx] = c.JS_UNDEFINED;
+    wt_abort_fn[idx] = c.JS_UNDEFINED;
+    wt_sink_obj[idx] = c.JS_UNDEFINED;
+    wt_native_write[idx] = null;
+    wt_native_close[idx] = null;
+    wt_native_ctx[idx] = null;
+    wt_state[idx] = .free;
+    wt_gen[idx] +%= 1;
+    if (wt_gen[idx] == 0) wt_gen[idx] = 1;
+    if (wt_free_count < MAX_WRITABLES) {
+        wt_free[wt_free_count] = idx;
+        wt_free_count += 1;
+    }
+}
+
+pub fn getWritableSlot(ctx: ?*c.Context, val: c.Value) ?u16 {
+    if (c.isObject(val) == 0) return null;
+    return liveSlot(ctx, val, writable_class_id);
+}
+
+pub fn isLocked(slot: u16) bool {
+    if (slot >= MAX_WRITABLES) return true;
+    return wt_locked[slot];
+}
+
+pub fn setLocked(slot: u16, locked: bool) void {
+    if (slot < MAX_WRITABLES) wt_locked[slot] = locked;
+}
+
+/// Create a native-backed WritableStream JS object (used by CompressionStream/DecompressionStream).
+pub fn createNativeWritable(
+    ctx: ?*c.Context,
+    write_fn: NativeWriteFn,
+    close_fn: NativeCloseFn,
+    native_ctx: ?*anyopaque,
+    readable_slot: u16,
+) ?c.Value {
+    setupClasses(ctx);
+    const idx = allocSlot() orelse return null;
+    wt_kind[idx] = .native_sink;
+    wt_readable_slot[idx] = readable_slot;
+    wt_native_write[idx] = write_fn;
+    wt_native_close[idx] = close_fn;
+    wt_native_ctx[idx] = native_ctx;
+
+    const obj = c.newObjectClass(ctx, @intCast(writable_class_id));
+    c.setOpaque(obj, packHandle(idx, wt_gen[idx]));
+    return obj;
+}
+
+fn resolvedPromise(ctx: ?*c.Context) c.Value {
+    var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+    const p = c.newPromiseCapability(ctx, &cap);
+    defer c.freeValue(ctx, cap[0]);
+    defer c.freeValue(ctx, cap[1]);
+    var undef = c.JS_UNDEFINED;
+    _ = c.call(ctx, cap[0], c.JS_UNDEFINED, 1, &undef);
+    return p;
+}
+
+fn rejectedPendingException(ctx: ?*c.Context) c.Value {
+    var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+    const p = c.newPromiseCapability(ctx, &cap);
+    defer c.freeValue(ctx, cap[0]);
+    defer c.freeValue(ctx, cap[1]);
+    var exc = c.getException(ctx);
+    defer c.freeValue(ctx, exc);
+    _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &exc);
+    return p;
+}
+
+fn rejectedMsg(ctx: ?*c.Context, msg: []const u8) c.Value {
+    var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+    const p = c.newPromiseCapability(ctx, &cap);
+    defer c.freeValue(ctx, cap[0]);
+    defer c.freeValue(ctx, cap[1]);
+    var err_val = c.newError(ctx);
+    const mval = c.newStringLen(ctx, msg.ptr, msg.len);
+    _ = c.setPropertyStr(ctx, err_val, "message", mval);
+    _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &err_val);
+    c.freeValue(ctx, err_val);
+    return p;
+}
+
+pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
+    assert(idx < MAX_WRITABLES);
+    if (wt_state[idx] != .writable) {
+        _ = c.throwTypeError(ctx, "WritableStream is closed or errored");
+        return false;
+    }
+    switch (wt_kind[idx]) {
+        .native_sink => {
+            const wfn = wt_native_write[idx] orelse return false;
+            return wfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], chunk);
+        },
+        .js_sink => {
+            if (c.isFunction(ctx, wt_write_fn[idx]) != 0) {
+                var args = [_]c.Value{chunk};
+                const res = c.call(ctx, wt_write_fn[idx], wt_sink_obj[idx], 1, &args);
+                if (c.isException(res) != 0) {
+                    wt_state[idx] = .errored;
+                    return false;
+                }
+                c.freeValue(ctx, res);
+            }
+            return true;
+        },
+        .js_transform => {
+            if (c.isFunction(ctx, wt_write_fn[idx]) != 0) {
+                const ctrl = c.newObjectClass(ctx, @intCast(tf_controller_class_id));
+                c.setOpaque(ctrl, packHandle(idx, wt_gen[idx]));
+                defer c.freeValue(ctx, ctrl);
+                var args = [_]c.Value{ chunk, ctrl };
+                const res = c.call(ctx, wt_write_fn[idx], wt_sink_obj[idx], 2, &args);
+                if (c.isException(res) != 0) {
+                    wt_state[idx] = .errored;
+                    return false;
+                }
+                c.freeValue(ctx, res);
+            } else {
+                _ = rs.pushChunk(ctx, wt_readable_slot[idx], chunk);
+            }
+            return true;
+        },
+    }
+}
+
+pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
+    assert(idx < MAX_WRITABLES);
+    if (wt_state[idx] != .writable) return true;
+    wt_state[idx] = .closed;
+    switch (wt_kind[idx]) {
+        .native_sink => {
+            const cfn = wt_native_close[idx] orelse return true;
+            return cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], false);
+        },
+        .js_sink => {
+            if (c.isFunction(ctx, wt_close_fn[idx]) != 0) {
+                const res = c.call(ctx, wt_close_fn[idx], wt_sink_obj[idx], 0, null);
+                if (c.isException(res) != 0) return false;
+                c.freeValue(ctx, res);
+            }
+            return true;
+        },
+        .js_transform => {
+            if (c.isFunction(ctx, wt_close_fn[idx]) != 0) {
+                const ctrl = c.newObjectClass(ctx, @intCast(tf_controller_class_id));
+                c.setOpaque(ctrl, packHandle(idx, wt_gen[idx]));
+                defer c.freeValue(ctx, ctrl);
+                var args = [_]c.Value{ctrl};
+                const res = c.call(ctx, wt_close_fn[idx], wt_sink_obj[idx], 1, &args);
+                if (c.isException(res) != 0) return false;
+                c.freeValue(ctx, res);
+            }
+            rs.closeStream(ctx, wt_readable_slot[idx]);
+            return true;
+        },
+    }
+}
+
+fn abortSlotSync(ctx: ?*c.Context, idx: u16, reason: c.Value) bool {
+    assert(idx < MAX_WRITABLES);
+    if (wt_state[idx] == .closed or wt_state[idx] == .errored) return true;
+    wt_state[idx] = .errored;
+    switch (wt_kind[idx]) {
+        .native_sink => {
+            const cfn = wt_native_close[idx] orelse return true;
+            return cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], true);
+        },
+        .js_sink => {
+            if (c.isFunction(ctx, wt_abort_fn[idx]) != 0) {
+                var args = [_]c.Value{reason};
+                const res = c.call(ctx, wt_abort_fn[idx], wt_sink_obj[idx], 1, &args);
+                if (c.isException(res) != 0) return false;
+                c.freeValue(ctx, res);
+            }
+            return true;
+        },
+        .js_transform => {
+            rs.closeStream(ctx, wt_readable_slot[idx]);
+            return true;
+        },
+    }
+}
+
+// ── JS Callbacks ────────────────────────────────────────────────────────────
+
+fn writableGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) callconv(.c) void {
+    const ptr = c.getOpaque(val, writable_class_id) orelse return;
+    const h = unpackHandle(ptr);
+    if (h.slot >= MAX_WRITABLES) return;
+    if (wt_state[h.slot] == .free or wt_gen[h.slot] != h.gen) return;
+    c.markValue(rt, wt_write_fn[h.slot], mark_func);
+    c.markValue(rt, wt_close_fn[h.slot], mark_func);
+    c.markValue(rt, wt_abort_fn[h.slot], mark_func);
+    c.markValue(rt, wt_sink_obj[h.slot], mark_func);
+}
+
+fn writableFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
+    const ptr = c.getOpaque(val, writable_class_id) orelse return;
+    const h = unpackHandle(ptr);
+    if (h.slot >= MAX_WRITABLES) return;
+    if (wt_gen[h.slot] != h.gen) return;
+    if (wt_kind[h.slot] == .native_sink and wt_state[h.slot] == .writable) {
+        if (wt_native_close[h.slot]) |cfn| {
+            _ = cfn(null, wt_native_ctx[h.slot], wt_readable_slot[h.slot], true);
+        }
+    }
+    releaseSlot(rt, h.slot);
+}
+
+fn writableConstructor(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    setupClasses(ctx);
+    const idx = allocSlot() orelse return c.throwRangeError(ctx, "WritableStream limit exceeded");
+    wt_kind[idx] = .js_sink;
+
+    if (argc > 0 and c.isObject(argv[0]) != 0) {
+        wt_sink_obj[idx] = c.dupValue(ctx, argv[0]);
+        const wfn = c.getPropertyStr(ctx, argv[0], "write");
+        if (c.isFunction(ctx, wfn) != 0) wt_write_fn[idx] = wfn else c.freeValue(ctx, wfn);
+        const cfn = c.getPropertyStr(ctx, argv[0], "close");
+        if (c.isFunction(ctx, cfn) != 0) wt_close_fn[idx] = cfn else c.freeValue(ctx, cfn);
+        const afn = c.getPropertyStr(ctx, argv[0], "abort");
+        if (c.isFunction(ctx, afn) != 0) wt_abort_fn[idx] = afn else c.freeValue(ctx, afn);
+    }
+
+    const obj = c.newObjectClass(ctx, @intCast(writable_class_id));
+    c.setOpaque(obj, packHandle(idx, wt_gen[idx]));
+    return obj;
+}
+
+fn writableLockedGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writable_class_id) orelse return c.JS_FALSE;
+    return if (wt_locked[idx]) c.JS_TRUE else c.JS_FALSE;
+}
+
+fn writableGetWriter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writable_class_id) orelse {
+        return c.throwTypeError(ctx, "Invalid WritableStream");
+    };
+    if (wt_locked[idx]) {
+        return c.throwTypeError(ctx, "WritableStream is locked");
+    }
+    wt_locked[idx] = true;
+    const writer = c.newObjectClass(ctx, @intCast(writer_class_id));
+    c.setOpaque(writer, packHandle(idx, wt_gen[idx]));
+    return writer;
+}
+
+fn writableAbort(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writable_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStream");
+    };
+    const reason = if (argc > 0) argv[0] else c.JS_UNDEFINED;
+    if (!abortSlotSync(ctx, idx, reason)) return rejectedPendingException(ctx);
+    return resolvedPromise(ctx);
+}
+
+fn writableClose(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writable_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStream");
+    };
+    if (wt_locked[idx]) return rejectedMsg(ctx, "WritableStream is locked");
+    if (!closeSlotSync(ctx, idx)) return rejectedPendingException(ctx);
+    return resolvedPromise(ctx);
+}
+
+fn writerWrite(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writer_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStreamDefaultWriter");
+    };
+    const chunk = if (argc > 0) argv[0] else c.JS_UNDEFINED;
+    if (!writeChunkSync(ctx, idx, chunk)) return rejectedPendingException(ctx);
+    return resolvedPromise(ctx);
+}
+
+fn writerClose(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writer_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStreamDefaultWriter");
+    };
+    if (!closeSlotSync(ctx, idx)) return rejectedPendingException(ctx);
+    return resolvedPromise(ctx);
+}
+
+fn writerAbort(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writer_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStreamDefaultWriter");
+    };
+    const reason = if (argc > 0) argv[0] else c.JS_UNDEFINED;
+    if (!abortSlotSync(ctx, idx, reason)) return rejectedPendingException(ctx);
+    return resolvedPromise(ctx);
+}
+
+fn writerReleaseLock(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writer_class_id) orelse return c.JS_UNDEFINED;
+    wt_locked[idx] = false;
+    c.setOpaque(this_val, null);
+    return c.JS_UNDEFINED;
+}
+
+fn tfControllerEnqueue(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, tf_controller_class_id) orelse return c.JS_UNDEFINED;
+    if (argc > 0) {
+        _ = rs.pushChunk(ctx, wt_readable_slot[idx], argv[0]);
+    }
+    return c.JS_UNDEFINED;
+}
+
+fn tfControllerTerminate(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, tf_controller_class_id) orelse return c.JS_UNDEFINED;
+    rs.closeStream(ctx, wt_readable_slot[idx]);
+    return c.JS_UNDEFINED;
+}
+
+fn transformConstructor(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    setupClasses(ctx);
+    const r_slot = rs.createStream(ctx, .native_push) orelse {
+        return c.throwRangeError(ctx, "ReadableStream limit exceeded");
+    };
+    const w_slot = allocSlot() orelse {
+        rs.closeStream(ctx, r_slot);
+        return c.throwRangeError(ctx, "WritableStream limit exceeded");
+    };
+
+    wt_kind[w_slot] = .js_transform;
+    wt_readable_slot[w_slot] = r_slot;
+
+    if (argc > 0 and c.isObject(argv[0]) != 0) {
+        wt_sink_obj[w_slot] = c.dupValue(ctx, argv[0]);
+        const tfn = c.getPropertyStr(ctx, argv[0], "transform");
+        if (c.isFunction(ctx, tfn) != 0) wt_write_fn[w_slot] = tfn else c.freeValue(ctx, tfn);
+        const ffn = c.getPropertyStr(ctx, argv[0], "flush");
+        if (c.isFunction(ctx, ffn) != 0) wt_close_fn[w_slot] = ffn else c.freeValue(ctx, ffn);
+    }
+
+    const r_obj = rs.createJsStream(ctx, r_slot);
+    const w_obj = c.newObjectClass(ctx, @intCast(writable_class_id));
+    c.setOpaque(w_obj, packHandle(w_slot, wt_gen[w_slot]));
+
+    const tf = c.newObjectClass(ctx, @intCast(transform_class_id));
+    _ = c.definePropertyValueStr(ctx, tf, "readable", r_obj, c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, tf, "writable", w_obj, c.PROP_C_W_E);
+    return tf;
+}
+
+fn setupClasses(ctx: ?*c.Context) void {
+    const rt = c.getRuntime(ctx);
+    if (!isMyClass(ctx, rt, writable_class_id, "WritableStream")) {
+        writable_class_id = 0;
+        writer_class_id = 0;
+        transform_class_id = 0;
+        tf_controller_class_id = 0;
+        _ = c.newClassID(rt, &writable_class_id);
+        _ = c.newClassID(rt, &writer_class_id);
+        _ = c.newClassID(rt, &transform_class_id);
+        _ = c.newClassID(rt, &tf_controller_class_id);
+
+        const wdef: c.ClassDef = .{
+            .class_name = "WritableStream",
+            .finalizer = writableFinalizer,
+            .gc_mark = writableGcMark,
+        };
+        _ = c.newClass(rt, writable_class_id, &wdef);
+
+        const wrdef: c.ClassDef = .{ .class_name = "WritableStreamDefaultWriter" };
+        _ = c.newClass(rt, writer_class_id, &wrdef);
+
+        const tfdef: c.ClassDef = .{ .class_name = "TransformStream" };
+        _ = c.newClass(rt, transform_class_id, &tfdef);
+
+        const tcdef: c.ClassDef = .{ .class_name = "TransformStreamDefaultController" };
+        _ = c.newClass(rt, tf_controller_class_id, &tcdef);
+    }
+
+    const wproto = c.newObject(ctx);
+    defer c.freeValue(ctx, wproto);
+    _ = c.definePropertyValueStr(ctx, wproto, "getWriter", c.newCFunction(ctx, writableGetWriter, "getWriter", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, wproto, "abort", c.newCFunction(ctx, writableAbort, "abort", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, wproto, "close", c.newCFunction(ctx, writableClose, "close", 0), c.PROP_C_W_E);
+    const locked_atom = c.newAtom(ctx, "locked");
+    defer c.freeAtom(ctx, locked_atom);
+    _ = c.definePropertyGetSet(ctx, wproto, locked_atom, c.newCFunction(ctx, writableLockedGetter, "locked", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    c.setClassProto(ctx, writable_class_id, c.dupValue(ctx, wproto));
+
+    const wrproto = c.newObject(ctx);
+    defer c.freeValue(ctx, wrproto);
+    _ = c.definePropertyValueStr(ctx, wrproto, "write", c.newCFunction(ctx, writerWrite, "write", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, wrproto, "close", c.newCFunction(ctx, writerClose, "close", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, wrproto, "abort", c.newCFunction(ctx, writerAbort, "abort", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, wrproto, "releaseLock", c.newCFunction(ctx, writerReleaseLock, "releaseLock", 0), c.PROP_C_W_E);
+    c.setClassProto(ctx, writer_class_id, c.dupValue(ctx, wrproto));
+
+    const tcproto = c.newObject(ctx);
+    defer c.freeValue(ctx, tcproto);
+    _ = c.definePropertyValueStr(ctx, tcproto, "enqueue", c.newCFunction(ctx, tfControllerEnqueue, "enqueue", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, tcproto, "terminate", c.newCFunction(ctx, tfControllerTerminate, "terminate", 0), c.PROP_C_W_E);
+    c.setClassProto(ctx, tf_controller_class_id, c.dupValue(ctx, tcproto));
+}
+
+pub fn setup(ctx: ?*c.Context) void {
+    init();
+    setupClasses(ctx);
+
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+
+    const w_ctor = c.newCFunction2(ctx, writableConstructor, "WritableStream", 1, c.JS_CFUNC_constructor, 0);
+    _ = c.definePropertyValueStr(ctx, w_ctor, "prototype", c.getClassProto(ctx, writable_class_id), c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, global, "WritableStream", w_ctor, c.PROP_C_W_E);
+
+    const tf_ctor = c.newCFunction2(ctx, transformConstructor, "TransformStream", 1, c.JS_CFUNC_constructor, 0);
+    _ = c.definePropertyValueStr(ctx, global, "TransformStream", tf_ctor, c.PROP_C_W_E);
+}
+
+// ── Unit Tests ──────────────────────────────────────────────────────────────
+
+test "writable_stream: WritableStream and TransformStream lifecycle" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\var out = '';
+        \\var ws = new WritableStream({ write(c) { out += c; }, close() { out += '!'; } });
+        \\var wr = ws.getWriter();
+        \\wr.write('a'); wr.write('b'); wr.close();
+        \\out;
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    const s = c.toCString(ctx, res).?;
+    defer c.freeCString(ctx, s);
+    try std.testing.expectEqualStrings("ab!", std.mem.span(s));
+}
+
+test "writable_stream: lock/release, abort, flush, pipeTo and pipeThrough" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    rs.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\let log = [];
+        \\const r = new ReadableStream({ start(c) { c.enqueue('x'); c.enqueue('y'); c.close(); } });
+        \\const t = new TransformStream({
+        \\  transform(ch, ctrl) { ctrl.enqueue(ch.toUpperCase()); },
+        \\  flush(ctrl) { ctrl.enqueue('!'); }
+        \\});
+        \\const w = new WritableStream({
+        \\  write(ch) { log.push(ch); },
+        \\  close() { log.push('DONE'); }
+        \\});
+        \\const wr = w.getWriter();
+        \\const wasLocked = w.locked;
+        \\let doubleLock = false;
+        \\try { w.getWriter(); } catch (e) { doubleLock = true; }
+        \\wr.releaseLock();
+        \\const unlockedAfter = !w.locked;
+        \\r.pipeThrough(t).pipeTo(w);
+        \\
+        \\let aborted = false;
+        \\const w2 = new WritableStream({ abort(reason) { aborted = (reason === 'stop'); } });
+        \\w2.abort('stop');
+        \\let w3Aborted = false;
+        \\const w3 = new WritableStream({ abort(r) { w3Aborted = (r === 'wr_stop'); } });
+        \\w3.getWriter().abort('wr_stop');
+        \\
+        \\// Error / closed / released-writer / passthrough / terminate paths
+        \\const wErrs = [];
+        \\WritableStream.prototype.close.call({}).catch(() => wErrs.push('w_inv_close'));
+        \\const wLock = new WritableStream({});
+        \\const wl = wLock.getWriter();
+        \\wLock.close().catch(() => wErrs.push('w_lock_close'));
+        \\wl.releaseLock();
+        \\wl.write('x').catch(() => wErrs.push('wr_rel_w'));
+        \\wl.close().catch(() => wErrs.push('wr_rel_c'));
+        \\wl.abort('x').catch(() => wErrs.push('wr_rel_a'));
+        \\wLock.close().then(() => {});
+        \\const wThrow = new WritableStream({ write() { throw new Error('werr'); } });
+        \\wThrow.getWriter().write('x').catch(() => wErrs.push('w_throw'));
+        \\const tPass = new TransformStream();
+        \\const tpw = tPass.writable.getWriter();
+        \\tpw.write('pass');
+        \\tpw.close();
+        \\const tTerm = new TransformStream({
+        \\  transform(ch, ctrl) { ctrl.terminate(); throw new Error('terr'); }
+        \\});
+        \\tTerm.writable.getWriter().write('x').catch(() => wErrs.push('t_throw'));
+        \\`${wasLocked}:${doubleLock}:${unlockedAfter}:${aborted}:${w3Aborted}:${log.join(',')}`;
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    const s = c.toCString(ctx, res).?;
+    defer c.freeCString(ctx, s);
+    try std.testing.expectEqualStrings("true:true:true:true:true:X,Y,!,DONE", std.mem.span(s));
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+    const check_errs = "wErrs.join(',')";
+    const eres = c.eval(ctx, check_errs.ptr, check_errs.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, eres);
+    const es = c.toCString(ctx, eres).?;
+    defer c.freeCString(ctx, es);
+    try std.testing.expectEqualStrings(
+        "w_inv_close,w_lock_close,wr_rel_w,wr_rel_c,wr_rel_a,w_throw,t_throw",
+        std.mem.span(es),
+    );
+}

@@ -132,3 +132,23 @@ test {
 test {
     _ = @import("engine/lazy_api.zig");
 }
+
+test {
+    _ = @import("types/writable_stream.zig");
+}
+
+test {
+    _ = @import("api/compression.zig");
+}
+
+test {
+    _ = @import("api/router.zig");
+}
+
+test {
+    _ = @import("api/binary_native.zig");
+}
+
+test {
+    _ = @import("api/text_utils.zig");
+}

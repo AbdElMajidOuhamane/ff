@@ -1110,3 +1110,120 @@ test "json_native: depth limit throws RangeError, circular throws TypeError" {
     const bad_exc = c.getException(ctx);
     c.freeValue(ctx, bad_exc);
 }
+
+test "json_native: SIMD boundary lengths, fallbacks, boxed primitives, BigInt, trailing" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    // SIMD boundary lengths (15, 16, 17, 31, 32, 33) with escaped char at end.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33 }) |n| {
+        var buf: [64]u8 = undefined;
+        @memset(buf[0..n], 'x');
+        buf[n] = '"';
+        const js_s = c.newStringLen(ctx, &buf, n + 1);
+        defer c.freeValue(ctx, js_s);
+        const ser = (try testStringifyVal(ctx, js_s)).?;
+        defer std.testing.allocator.free(ser);
+        const parsed = parseSlice(ctx, ser);
+        defer c.freeValue(ctx, parsed);
+        var plen: usize = 0;
+        const pcstr = c.toCStringLen(ctx, &plen, parsed).?;
+        defer c.freeCString(ctx, pcstr);
+        try std.testing.expectEqualStrings(buf[0 .. n + 1], pcstr[0..plen]);
+    }
+
+    // Empty containers, replacer/space/reviver fallbacks, boxed primitives
+    const js =
+        \\JSON.stringify({}) + '|' + JSON.stringify([]) + '|' +
+        \\JSON.stringify({a:1,b:2}, ['b']) + '|' +
+        \\JSON.stringify([new Number(7), new String('hi'), new Boolean(false)]) + '|' +
+        \\JSON.parse('{"x":2}', (k, v) => k === 'x' ? v * 10 : v).x;
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    const s = c.toCString(ctx, res).?;
+    defer c.freeCString(ctx, s);
+    try std.testing.expectEqualStrings("{}|[]|{\"b\":2}|[7,\"hi\",false]|20", std.mem.span(s));
+
+    // BigInt throws TypeError
+    const bi_js = "123n";
+    const bi = c.eval(ctx, bi_js.ptr, bi_js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, bi);
+    try std.testing.expectError(error.JsException, testStringifyVal(ctx, bi));
+    c.freeValue(ctx, c.getException(ctx));
+
+    // Trailing token throws SyntaxError
+    const trail = parseSlice(ctx, "123 456");
+    try std.testing.expect(c.isException(trail) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+
+    // Lone surrogate decodes to U+FFFD
+    const lone = parseSlice(ctx, "\"\\uD800\"");
+    defer c.freeValue(ctx, lone);
+    var llen: usize = 0;
+    const lcstr = c.toCStringLen(ctx, &llen, lone).?;
+    defer c.freeCString(ctx, lcstr);
+    try std.testing.expectEqualStrings("\xef\xbf\xbd", lcstr[0..llen]);
+
+    // Undefined stringify returns null
+    try std.testing.expectEqual(@as(?[]u8, null), try testStringifyVal(ctx, c.JS_UNDEFINED));
+
+    // Control char escaping (\b, \f, \t, \r, \n, \x01)
+    const ctrl_s = c.newStringLen(ctx, "\x08\x0c\t\r\n\x01", 6);
+    defer c.freeValue(ctx, ctrl_s);
+    const ctrl_ser = (try testStringifyVal(ctx, ctrl_s)).?;
+    defer std.testing.allocator.free(ctrl_ser);
+    try std.testing.expectEqualStrings("\"\\b\\f\\t\\r\\n\\u0001\"", ctrl_ser);
+
+    // Parser syntax error & depth limit paths
+    const bad_inputs = [_][]const u8{
+        "[1",
+        "[1 2]",
+        "{\"a\" 1}",
+        "{\"a\":1",
+        "{\"a\":1 2}",
+        "{1:2}",
+        "\"unterminated",
+        "1e+",
+        "-a",
+        "01",
+        "\"\\u12\"",
+        "\"\\x\"",
+    };
+    for (bad_inputs) |bad| {
+        const bv = parseSlice(ctx, bad);
+        try std.testing.expect(c.isException(bv) != 0);
+        c.freeValue(ctx, c.getException(ctx));
+    }
+
+    const pair_bad = parseSlice(ctx, "\"\\uD800\\u0041\"");
+    try std.testing.expect(c.isException(pair_bad) == 0);
+    c.freeValue(ctx, pair_bad);
+
+    var deep_buf: [512]u8 = undefined;
+    var di: usize = 0;
+    for (0..70) |_| {
+        @memcpy(deep_buf[di .. di + 5], "{\"a\":");
+        di += 5;
+    }
+    const dv = parseSlice(ctx, deep_buf[0..di]);
+    try std.testing.expect(c.isException(dv) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+
+    // JS callbacks: zero-arg parse, undefined stringify, circular stringify error
+    const js2 =
+        \\let p0 = false, circ = false;
+        \\try { JSON.parse(); } catch (e) { p0 = true; }
+        \\const o = {}; o.self = o;
+        \\try { JSON.stringify(o); } catch (e) { circ = true; }
+        \\`${p0}:${circ}:${JSON.stringify(undefined)}:${JSON.parse('{"a":1}').a}`;
+    ;
+    const res2 = c.eval(ctx, js2.ptr, js2.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res2);
+    const s2 = c.toCString(ctx, res2).?;
+    defer c.freeCString(ctx, s2);
+    try std.testing.expectEqualStrings("true:true:undefined:1", std.mem.span(s2));
+}

@@ -85,6 +85,7 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
         throwTypeError(ctx, "built without TLS (rebuild without -Dbearssl=false)");
         return false;
     }
+    tls.init();
 
     const cert_val = c.getPropertyStr(ctx, probe, "cert");
     defer c.freeValue(ctx, cert_val);

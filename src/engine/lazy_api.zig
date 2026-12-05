@@ -18,6 +18,10 @@ const text_encoding = @import("../api/text_encoding.zig");
 const fetch_api = @import("../api/fetch.zig");
 const fs_api = @import("../api/fs.zig");
 const permissions_api = @import("../api/permissions.zig");
+const writable_stream = @import("../types/writable_stream.zig");
+const compression_api = @import("../api/compression.zig");
+const router_api = @import("../api/router.zig");
+const text_utils = @import("../api/text_utils.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -43,6 +47,10 @@ pub const ApiId = enum(u5) {
     fetch,
     fs,
     permissions,
+    writable_stream,
+    compression,
+    router,
+    text_utils,
 };
 
 const Entry = struct {
@@ -81,6 +89,13 @@ const ENTRIES = [_]Entry{
     .{ .name = "AbortSignal", .api = .fetch, .needs_loop = true },
     .{ .name = "fs", .api = .fs, .needs_loop = true },
     .{ .name = "permissions", .api = .permissions, .needs_loop = false },
+    .{ .name = "WritableStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "TransformStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "CompressionStream", .api = .compression, .needs_loop = false },
+    .{ .name = "DecompressionStream", .api = .compression, .needs_loop = false },
+    .{ .name = "Router", .api = .router, .needs_loop = false },
+    .{ .name = "URLPattern", .api = .router, .needs_loop = false },
+    .{ .name = "escapeHtml", .api = .text_utils, .needs_loop = false },
 };
 
 comptime {
@@ -92,19 +107,21 @@ comptime {
 
 var initialized_mask: u32 = 0;
 var g_ensure_loop: ?*const fn () void = null;
+var g_setup_fn: ?*const fn (?*qjs.Context, ApiId) void = null;
 
 pub fn reset() void {
     initialized_mask = 0;
     g_ensure_loop = null;
+    g_setup_fn = null;
 }
 
 pub fn isInitialized(api: ApiId) bool {
-    const bit: u32 = @as(u32, 1) << @intFromEnum(api);
+    const bit: u32 = @as(u32, 1) << @backingInt(api);
     return (initialized_mask & bit) != 0;
 }
 
 fn markInitialized(api: ApiId) void {
-    const bit: u32 = @as(u32, 1) << @intFromEnum(api);
+    const bit: u32 = @as(u32, 1) << @backingInt(api);
     initialized_mask |= bit;
 }
 
@@ -127,13 +144,27 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .fetch => fetch_api.setup(ctx),
         .fs => fs_api.setup(ctx.?),
         .permissions => permissions_api.setup(ctx.?),
+        .writable_stream => writable_stream.setup(ctx),
+        .compression => compression_api.setup(ctx),
+        .router => router_api.setup(ctx),
+        .text_utils => text_utils.setup(ctx),
     }
 }
 
 pub fn installAll(ctx: ?*qjs.Context, global: qjs.Value, ensure_loop_fn: *const fn () void) void {
+    installAllWith(ctx, global, ensure_loop_fn, runSetup);
+}
+
+pub fn installAllWith(
+    ctx: ?*qjs.Context,
+    global: qjs.Value,
+    ensure_loop_fn: *const fn () void,
+    setup_fn: *const fn (?*qjs.Context, ApiId) void,
+) void {
     assert(ctx != null);
     initialized_mask = 0;
     g_ensure_loop = ensure_loop_fn;
+    g_setup_fn = setup_fn;
 
     for (ENTRIES, 0..) |entry, idx| {
         const atom = qjs.newAtom(ctx, entry.name.ptr);
@@ -179,7 +210,7 @@ fn lazyGetter(
         if (entry.needs_loop) {
             if (g_ensure_loop) |ensure_fn| ensure_fn();
         }
-        runSetup(ctx, entry.api);
+        if (g_setup_fn) |setup_fn| setup_fn(ctx, entry.api);
         markInitialized(entry.api);
     }
     assert(isInitialized(entry.api));
@@ -213,6 +244,30 @@ fn testEnsureLoop() void {
     test_loop_calls += 1;
 }
 
+fn testSetupStub(ctx: ?*qjs.Context, api: ApiId) void {
+    const global = qjs.getGlobalObject(ctx);
+    defer qjs.freeValue(ctx, global);
+    const fn_stub = qjs.newCFunction(ctx, struct {
+        fn f(_: ?*qjs.Context, _: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+            return qjs.JS_UNDEFINED;
+        }
+    }.f, "stub", 0);
+    switch (api) {
+        .url => _ = qjs.definePropertyValueStr(ctx, global, "URL", fn_stub, qjs.PROP_C_W_E),
+        .sqlite => _ = qjs.definePropertyValueStr(ctx, global, "Database", fn_stub, qjs.PROP_C_W_E),
+        .writable_stream => _ = qjs.definePropertyValueStr(ctx, global, "WritableStream", fn_stub, qjs.PROP_C_W_E),
+        .compression => _ = qjs.definePropertyValueStr(ctx, global, "CompressionStream", fn_stub, qjs.PROP_C_W_E),
+        .router => _ = qjs.definePropertyValueStr(ctx, global, "Router", fn_stub, qjs.PROP_C_W_E),
+        .text_utils => _ = qjs.definePropertyValueStr(ctx, global, "escapeHtml", fn_stub, qjs.PROP_C_W_E),
+        .http => {
+            const obj = qjs.newObject(ctx);
+            _ = qjs.definePropertyValueStr(ctx, global, "http", obj, qjs.PROP_C_W_E);
+            qjs.freeValue(ctx, fn_stub);
+        },
+        else => qjs.freeValue(ctx, fn_stub),
+    }
+}
+
 test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     const rt = qjs.newRuntime() orelse return error.OutOfMemory;
     defer qjs.freeRuntime(rt);
@@ -223,16 +278,16 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     test_loop_calls = 0;
     const global = qjs.getGlobalObject(ctx);
     defer qjs.freeValue(ctx, global);
-    installAll(ctx, global, testEnsureLoop);
+    installAllWith(ctx, global, testEnsureLoop, testSetupStub);
 
     try std.testing.expectEqual(@as(u32, 0), initialized_mask);
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
 
     // 1. Access URL (needs_loop = false): initializes .url only, not .sqlite or .ffi.
-    const js_url = "new URL('https://example.com/a').pathname";
+    const js_url = "typeof URL === 'function'";
     const r1 = qjs.eval(ctx, js_url.ptr, js_url.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
     defer qjs.freeValue(ctx, r1);
-    try std.testing.expect(qjs.isException(r1) == 0);
+    try std.testing.expect(qjs.toBool(ctx, r1) == 1);
     try std.testing.expect(isInitialized(.url));
     try std.testing.expect(!isInitialized(.sqlite));
     try std.testing.expect(!isInitialized(.ffi));
@@ -254,4 +309,28 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     try std.testing.expect(qjs.isException(r3) == 0);
     try std.testing.expect(isInitialized(.sqlite));
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+
+    // 4. New lazy APIs initialize only their own ApiId and stay loop-free.
+    const js_new =
+        \\typeof WritableStream === 'function' &&
+        \\typeof CompressionStream === 'function' &&
+        \\typeof Router === 'function' &&
+        \\typeof escapeHtml === 'function';
+    ;
+    const r4 = qjs.eval(ctx, js_new.ptr, js_new.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, r4);
+    try std.testing.expect(qjs.toBool(ctx, r4) == 1);
+    try std.testing.expect(isInitialized(.writable_stream));
+    try std.testing.expect(isInitialized(.compression));
+    try std.testing.expect(isInitialized(.router));
+    try std.testing.expect(isInitialized(.text_utils));
+    try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
+
+    // 5. Accessing loop-dependent API triggers ensure_loop_fn once.
+    const js_http = "typeof http === 'object' && typeof http === 'object'";
+    const r5 = qjs.eval(ctx, js_http.ptr, js_http.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, r5);
+    try std.testing.expect(qjs.toBool(ctx, r5) == 1);
+    try std.testing.expect(isInitialized(.http));
+    try std.testing.expectEqual(@as(u32, 1), test_loop_calls);
 }

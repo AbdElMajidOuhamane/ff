@@ -290,6 +290,7 @@ fn logProxies() void {
 /// request's protocol), otherwise the shared client.
 /// Thread-safe: both clients and the NO_PROXY table are fixed after init().
 pub fn clientForHost(host: []const u8, port: u16, protocol: http.Client.Protocol) *http.Client {
+    std.debug.assert(client_initialized);
     if (direct_initialized) {
         const proxied = switch (protocol) {
             .plain => http_client.http_proxy != null,
@@ -309,6 +310,7 @@ pub fn clientForHost(host: []const u8, port: u16, protocol: http.Client.Protocol
 /// Callers hand the result to net/tls_tunnel.connect, which upgrades the
 /// CONNECT tunnel to TLS that std.http.Client cannot (ziglang/zig#19878).
 pub fn httpsProxyFor(host: []const u8, port: u16) ?*http.Client.Proxy {
+    std.debug.assert(client_initialized);
     const proxy = http_client.https_proxy orelse return null;
     if (no_proxy) |np| {
         if (np.bypasses(host, port)) return null;
@@ -332,6 +334,7 @@ pub fn deinit() void {
     client_initialized = false;
 }
 pub fn client() *http.Client {
+    std.debug.assert(client_initialized);
     return &http_client;
 }
 // ============================================================

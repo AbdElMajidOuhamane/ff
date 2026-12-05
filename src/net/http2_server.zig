@@ -267,7 +267,7 @@ pub const Session = struct {
 // Sessions are created on ALPN-h2 and destroyed on connection close.
 
 var sessions: [http_native.MAX_CONN]?*Session = @splat(null);
-var active_stream: [http_native.MAX_CONN]i32 = @splat(-1);
+var active_stream: [http_native.MAX_CONN]i32 = @splat(0);
 
 pub fn getSession(slot_id: usize) ?*Session {
     return sessions[slot_id];
@@ -293,7 +293,7 @@ pub fn removeSession(slot_id: usize) void {
         gpa.destroy(s);
         sessions[slot_id] = null;
     }
-    active_stream[slot_id] = -1;
+    active_stream[slot_id] = 0;
 }
 
 pub fn hasActiveStreams(slot_id: usize) bool {
@@ -1016,7 +1016,7 @@ pub fn submitResponsePreloaded(
 /// plain {status, body} fallback). Queues only — the caller flushes.
 pub fn respondH2(slot_id: usize, result: c.Value) void {
     const stream_id = active_stream[slot_id];
-    if (stream_id < 0) return;
+    if (stream_id <= 0) return;
     const ctx = http_native.handler_ctx orelse {
         respondErrorH2(slot_id, 500);
         return;
@@ -1117,7 +1117,7 @@ pub fn respondH2(slot_id: usize, result: c.Value) void {
 /// Queue a minimal status-only error response for the active stream.
 pub fn respondErrorH2(slot_id: usize, status: u16) void {
     const stream_id = active_stream[slot_id];
-    if (stream_id < 0) return;
+    if (stream_id <= 0) return;
     submitResponse(slot_id, stream_id, status, null, "");
 }
 
@@ -1151,7 +1151,7 @@ test "h2 session lifecycle without network" {
     const sess = initSession(0) orelse return error.NoSession;
     try std.testing.expect(sess.ng != null);
     try std.testing.expect(getSession(0) != null);
-    try std.testing.expect(active_stream[0] == -1);
+    try std.testing.expect(active_stream[0] == 0);
     removeSession(0);
     try std.testing.expect(getSession(0) == null);
 }

@@ -23,6 +23,7 @@ const async_fetch = @import("../net/async_fetch.zig");
 const ws_client = @import("../net/ws_client.zig");
 const text_encoding = @import("../api/text_encoding.zig");
 const json_native = @import("../api/json_native.zig");
+const binary_native = @import("../api/binary_native.zig");
 const formdata = @import("../types/formdata.zig");
 const blob = @import("../types/blob.zig");
 const sqlite_api = @import("../api/sqlite.zig");
@@ -248,6 +249,7 @@ pub const Runtime = struct {
         request.setup(ctx);
         response.setup(ctx);
         json_native.setup(ctx);
+        binary_native.setup(ctx);
 
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);

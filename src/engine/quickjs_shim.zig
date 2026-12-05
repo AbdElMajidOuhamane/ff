@@ -24,6 +24,8 @@ pub const CFunctionMagic = qjs_c.JSCFunctionMagic;
 pub const CFunctionData = qjs_c.JSCFunctionData;
 pub const ClassFinalizer = qjs_c.JSClassFinalizer;
 pub const ClassGCMark = qjs_c.JSClassGCMark;
+pub const MarkFunc = qjs_c.JS_MarkFunc;
+pub const markValue = qjs_c.JS_MarkValue;
 pub const ClassCall = qjs_c.JSClassCall;
 pub const FunctionListEntry = qjs_c.JSCFunctionListEntry;
 
@@ -347,6 +349,7 @@ pub const newClassID = qjs_c.JS_NewClassID; // CHANGED: now (rt, &id) — call s
 pub const newClass = qjs_c.JS_NewClass;
 pub const getClassID = qjs_c.JS_GetClassID;
 pub const isRegisteredClass = qjs_c.JS_IsRegisteredClass;
+pub const getClassName = qjs_c.JS_GetClassName;
 
 // ─── Module support ────────────────────────────────────────────
 pub const setModuleLoaderFunc = qjs_c.JS_SetModuleLoaderFunc;
