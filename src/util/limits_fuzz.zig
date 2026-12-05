@@ -9,7 +9,7 @@ const console = @import("../api/console.zig");
 pub const events_smoke: usize = 20_000;
 pub const events_default: ?usize = null;
 
-const Op = enum { byte_size, wall_timeout, max_log_bytes, stack_math, log_budget };
+const Op = enum { byte_size, wall_timeout, max_log_bytes, max_connections, stack_math, log_budget };
 
 const size_dict = [_][]const u8{
     "",
@@ -31,14 +31,17 @@ const size_dict = [_][]const u8{
     "abc",
     "3600000",
     "3600001",
+    "20000",
+    "65534",
+    "65535",
 };
 
 pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
-    const enabled = fuzz.swarmTake(rand, 5);
-    comptime assert(5 == @typeInfo(Op).@"enum".field_names.len);
+    const enabled = fuzz.swarmTake(rand, 6);
+    comptime assert(6 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [64]u8 = undefined;
     var events: usize = 0;
@@ -49,6 +52,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             .byte_size => fuzzByteSize(rand, &buf),
             .wall_timeout => try fuzzWallTimeout(rand, &buf),
             .max_log_bytes => try fuzzMaxLogBytes(rand, &buf),
+            .max_connections => try fuzzMaxConnections(rand, &buf),
             .stack_math => try fuzzStackMath(rand),
             .log_budget => try fuzzLogBudget(rand),
         }
@@ -77,6 +81,12 @@ fn fuzzMaxLogBytes(rand: std.Random, buf: *[64]u8) !void {
     const s = pickInput(rand, buf);
     const bytes = limits.parseMaxLogBytes(s) catch return;
     if (bytes > limits.MAX_LOG_BYTES_CAP) return error.MaxLogBytesExceedsCap;
+}
+
+fn fuzzMaxConnections(rand: std.Random, buf: *[64]u8) !void {
+    const s = pickInput(rand, buf);
+    const n = limits.parseMaxConnections(s) catch return;
+    if (n == 0 or n > limits.MAX_CONNECTIONS_CAP) return error.MaxConnectionsOutOfRange;
 }
 
 fn fuzzStackMath(rand: std.Random) !void {

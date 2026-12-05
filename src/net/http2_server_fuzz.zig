@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fuzz = @import("../testing/fuzz.zig");
 const h2s = @import("http2_server.zig");
+const http_native = @import("http_native.zig");
 const h2 = @import("nghttp2_c.zig");
 
 // HTTP/2 session state machine without network: drive the nghttp2
@@ -39,6 +40,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     const enabled = fuzz.swarmTake(rand, 10);
     comptime assert(10 == @typeInfo(Op).@"enum".field_names.len);
 
+    try http_native.ensureTables(512);
     _ = h2s.initSession(SLOT) orelse return error.NoSession;
     var buf: [8192]u8 = undefined;
     var big: [4096]u8 = undefined;

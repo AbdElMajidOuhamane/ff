@@ -64,8 +64,9 @@ const MAX_SESSION_OUTPUT: usize = 16 * 1024 * 1024;
 pub const FATAL: usize = std.math.maxInt(usize);
 
 comptime {
-    // MAX_CONN is owned by http_native; assert agreement, don't duplicate.
-    std.debug.assert(http_native.MAX_CONN == 512);
+    // MAX_CONN bounds are owned by http_native; assert agreement.
+    std.debug.assert(http_native.DEFAULT_MAX_CONN == 512);
+    std.debug.assert(http_native.MAX_CONN_CAP == 65534);
     // Layout guards (cf. http_native.zig ConnFlags asserts): hot scan keys
     // (StreamFlags + stream_ids) live in dedicated columns; Stream is the
     // cold payload only. Ratchet down.
@@ -266,10 +267,36 @@ pub const Session = struct {
 // Pointers only: H1 slots (the common case) cost 8 bytes, not a Session.
 // Sessions are created on ALPN-h2 and destroyed on connection close.
 
-var sessions: [http_native.MAX_CONN]?*Session = @splat(null);
-var active_stream: [http_native.MAX_CONN]i32 = @splat(0);
+var sessions: []?*Session = &.{};
+var active_stream: []i32 = &.{};
+var sessions_arena_state: std.heap.ArenaAllocator = undefined;
+var sessions_arena_ready: bool = false;
+var sessions_cap: usize = 0;
+
+pub fn initCapacity(cap: usize) !void {
+    if (sessions_arena_ready and sessions_cap == cap) return;
+    if (sessions_arena_ready) {
+        sessions_arena_state.deinit();
+        sessions_arena_ready = false;
+        sessions_cap = 0;
+    }
+    sessions_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    errdefer {
+        sessions_arena_state.deinit();
+        sessions_arena_ready = false;
+        sessions_cap = 0;
+    }
+    const a = sessions_arena_state.allocator();
+    sessions = try a.alloc(?*Session, cap);
+    @memset(sessions, null);
+    active_stream = try a.alloc(i32, cap);
+    @memset(active_stream, 0);
+    sessions_cap = cap;
+    sessions_arena_ready = true;
+}
 
 pub fn getSession(slot_id: usize) ?*Session {
+    if (slot_id >= sessions.len) return null;
     return sessions[slot_id];
 }
 
@@ -288,6 +315,7 @@ pub fn markWriteArmed(slot_id: usize) void {
 }
 
 pub fn removeSession(slot_id: usize) void {
+    if (slot_id >= sessions.len) return;
     if (sessions[slot_id]) |s| {
         s.deinit();
         gpa.destroy(s);
@@ -341,7 +369,7 @@ fn slotFromPtr(p: ?*anyopaque) ?usize {
     const v = @intFromPtr(p orelse return null);
     if (v == 0) return null;
     const id = v - 1;
-    if (id >= http_native.MAX_CONN) return null;
+    if (id >= sessions.len) return null;
     return id;
 }
 
@@ -691,8 +719,9 @@ fn pumpWrite(slot_id: usize, l: *xev.Loop) bool {
     }
     const remaining = sess.output.items.len - sess.out_sent;
     const n = @min(http_native.WRITE_BUF_SIZE, remaining);
+    const w = http_native.acquireWriteBuf(slot_id) orelse return false;
     @memcpy(
-        http_native.write_bufs[slot_id][0..n],
+        w[0..n],
         sess.output.items[sess.out_sent..][0..n],
     );
     http_native.write_lens[slot_id] = n;
@@ -735,7 +764,10 @@ pub fn onWriteComplete(
         }
         sess.out_sent += sess.out_chunk;
         sess.out_chunk = 0;
-        return if (pumpWrite(slot_id, l)) .more_pending else .drained;
+        return if (pumpWrite(slot_id, l)) .more_pending else blk: {
+            http_native.releaseWriteBuf(slot_id);
+            break :blk .drained;
+        };
     }
     http_native.write_offsets[slot_id] += written;
     if (http_native.write_offsets[slot_id] < http_native.write_lens[slot_id]) {
@@ -744,7 +776,7 @@ pub fn onWriteComplete(
         tcp.write(
             l,
             &http_native.write_comps[slot_id],
-            .{ .slice = http_native.write_bufs[slot_id][http_native.write_offsets[slot_id]..http_native.write_lens[slot_id]] },
+            .{ .slice = http_native.writeBufPtr(slot_id)[http_native.write_offsets[slot_id]..http_native.write_lens[slot_id]] },
             u16,
             &http_native.slot_ids[slot_id],
             http_native.writeCb,
@@ -753,7 +785,10 @@ pub fn onWriteComplete(
     }
     sess.out_sent += sess.out_chunk;
     sess.out_chunk = 0;
-    return if (pumpWrite(slot_id, l)) .more_pending else .drained;
+    return if (pumpWrite(slot_id, l)) .more_pending else blk: {
+        http_native.releaseWriteBuf(slot_id);
+        break :blk .drained;
+    };
 } // ── Request dispatch ─────────────────────────────────────────────
 
 /// Dispatch a completed stream to the JS handler. No-op if already
@@ -1147,6 +1182,7 @@ pub fn completeParkedH2(slot_id: usize, l: *xev.Loop) void {
 // ── Tests ─────────────────────────────────────────────────────────
 
 test "h2 session lifecycle without network" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     // initSession only queues SETTINGS (no I/O), so this runs anywhere.
     const sess = initSession(0) orelse return error.NoSession;
     try std.testing.expect(sess.ng != null);
@@ -1157,6 +1193,7 @@ test "h2 session lifecycle without network" {
 }
 
 test "h2 stream alloc and find" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(1) orelse return error.NoSession;
     defer removeSession(1);
     const a = sess.allocStream(1) orelse return error.NoStream;
@@ -1172,6 +1209,7 @@ test "h2 stream alloc and find" {
 }
 
 test "h2 submit copies bytes into stream storage" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(2) orelse return error.NoSession;
     defer removeSession(2);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1184,6 +1222,7 @@ test "h2 submit copies bytes into stream storage" {
 }
 
 test "h2 submitResponse keeps Nv pointers stable across many headers" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(3) orelse return error.NoSession;
     defer removeSession(3);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1214,6 +1253,7 @@ test "h2 submitResponse keeps Nv pointers stable across many headers" {
 }
 
 test "h2 reserveBody + submitResponsePreloaded copies exactly once" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(4) orelse return error.NoSession;
     defer removeSession(4);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1230,6 +1270,7 @@ test "h2 reserveBody + submitResponsePreloaded copies exactly once" {
 }
 
 test "h2 session body budget is released with the stream" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(5) orelse return error.NoSession;
     defer removeSession(5);
     const st = sess.allocStream(1) orelse return error.NoStream;

@@ -14,6 +14,7 @@ const response_mod = @import("../types/response.zig");
 const readable_stream = @import("../types/readable_stream.zig");
 const headers_mod = @import("../types/headers.zig");
 const interrupt = @import("../engine/interrupt.zig");
+const limits = @import("../util/limits.zig");
 const gpa = std.heap.smp_allocator;
 
 // F3: the Debug req_counter (CountingAllocator) that used to wrap this
@@ -24,7 +25,14 @@ const gpa = std.heap.smp_allocator;
 // stageLargeResponse (measured via stat_body_spill / stat_body_spill_reuse;
 // spills ≤ BODY_SPILL_RETAIN_MAX are retained on the slot across responses).
 
-pub const MAX_CONN = 512;
+pub const DEFAULT_MAX_CONN: usize = limits.MAX_CONNECTIONS_DEFAULT;
+pub const MAX_CONN_CAP: usize = limits.MAX_CONNECTIONS_CAP;
+pub const MAX_WRITE_BUFS: usize = 512;
+pub const MAX_BODY_BUFS: usize = 256;
+pub const MAX_WS_PARTIAL: usize = 256;
+pub const MAX_TLS_CONN: usize = 512;
+const POOL_NONE: u16 = std.math.maxInt(u16);
+pub var max_conn: usize = DEFAULT_MAX_CONN;
 const READ_BUF_SIZE = 4096;
 // H1 request-body spill (cold path). The static buffer above stays the fast
 // path; only requests that do not fit ever touch the allocator.
@@ -67,19 +75,79 @@ comptime {
     assert(@alignOf(ParsedRequest) <= 8);
     assert(@sizeOf(ConnState) == 1);
     assert(ws.WS_MSG_SIZE <= std.math.maxInt(u16));
+    assert(DEFAULT_MAX_CONN == 512);
+    assert(MAX_CONN_CAP < POOL_NONE);
+    assert(MAX_WRITE_BUFS > 0 and MAX_WRITE_BUFS % 64 == 0 and MAX_WRITE_BUFS < POOL_NONE);
+    assert(MAX_BODY_BUFS > 0 and MAX_BODY_BUFS % 64 == 0 and MAX_BODY_BUFS < POOL_NONE);
+    assert(MAX_WS_PARTIAL > 0 and MAX_WS_PARTIAL % 64 == 0 and MAX_WS_PARTIAL < POOL_NONE);
+    assert(MAX_TLS_CONN > 0 and MAX_TLS_CONN % 64 == 0 and MAX_TLS_CONN < POOL_NONE);
 }
 const assert = std.debug.assert;
 
-pub const Method = enum(u8) { get, post, put, delete, head, options, patch, none };
-pub var states: [MAX_CONN]ConnState = @splat(.idle);
-var cflags: [MAX_CONN]ConnFlags = @splat(.{});
+/// TigerStyle static `.bss` O(1) slot pool with bitset ownership assertions.
+fn StaticSlotPool(comptime N: usize) type {
+    return struct {
+        const Self = @This();
+        free: [N]u16 = undefined,
+        count: usize = 0,
+        inited: bool = false,
+        in_use: [N / 64]u64 = @splat(0),
 
-pub var write_lens: [MAX_CONN]usize = @splat(0);
-pub var write_offsets: [MAX_CONN]usize = @splat(0);
-var methods: [MAX_CONN]Method = @splat(.none);
-var read_comps: [MAX_CONN]xev.Completion = @splat(.{});
-var read_cancel_comps: [MAX_CONN]xev.Completion = @splat(.{});
-var read_armed_bits: [MAX_CONN / 64]u64 = @splat(0);
+        fn init(self: *Self) void {
+            if (self.inited) return;
+            for (0..N) |i| {
+                self.free[i] = @intCast(N - 1 - i);
+            }
+            self.count = N;
+            self.in_use = @splat(0);
+            self.inited = true;
+        }
+
+        fn isInUse(self: *const Self, slot: u16) bool {
+            assert(slot < N);
+            const s: usize = slot;
+            return (self.in_use[s >> 6] >> @intCast(s & 63)) & 1 == 1;
+        }
+
+        fn inUseCount(self: *const Self) usize {
+            if (!self.inited) return 0;
+            return N - self.count;
+        }
+
+        fn acquire(self: *Self) ?u16 {
+            self.init();
+            if (self.count == 0) return null;
+            self.count -= 1;
+            const slot = self.free[self.count];
+            assert(!self.isInUse(slot));
+            const s: usize = slot;
+            self.in_use[s >> 6] |= (@as(u64, 1) << @intCast(s & 63));
+            return slot;
+        }
+
+        fn release(self: *Self, slot: u16) void {
+            assert(self.inited);
+            assert(slot < N);
+            assert(self.isInUse(slot));
+            assert(self.count < N);
+            const s: usize = slot;
+            self.in_use[s >> 6] &= ~(@as(u64, 1) << @intCast(s & 63));
+            self.free[self.count] = slot;
+            self.count += 1;
+        }
+    };
+}
+
+pub const Method = enum(u8) { get, post, put, delete, head, options, patch, none };
+pub var states: []ConnState = &.{};
+var cflags: []ConnFlags = &.{};
+
+pub var write_lens: []usize = &.{};
+pub var write_offsets: []usize = &.{};
+var methods: []Method = &.{};
+var read_comps: []xev.Completion = &.{};
+var read_cancel_comps: []xev.Completion = &.{};
+var read_armed_bits: []u64 = &.{};
 inline fn isReadArmed(id: usize) bool {
     return (read_armed_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -88,22 +156,17 @@ inline fn setReadArmed(id: usize, armed: bool) void {
     const bit: u64 = @as(u64, 1) << @intCast(id & 63);
     if (armed) w.* |= bit else w.* &= ~bit;
 }
-pub var write_comps: [MAX_CONN]xev.Completion = @splat(.{});
-var close_comps: [MAX_CONN]xev.Completion = @splat(.{});
-var hdr_scan_off: [MAX_CONN]usize = @splat(0);
-var fds: [MAX_CONN]xev.TCP = undefined;
-var buf_lens: [MAX_CONN]usize = @splat(0);
-// F4: bytes of read_bufs[0..buf_lens] consumed by the current request
-// (headers_end + content_length). Keep-alive re-arms use it to preserve
-// pipelined bytes instead of discarding them.
-var req_consumed: [MAX_CONN]usize = @splat(0);
-var ws_partial_len: [MAX_CONN]u16 = @splat(0);
-var ws_frame_rem: [MAX_CONN]u16 = @splat(0);
-var ws_frame_mask: [MAX_CONN][4]u8 = undefined;
-var ws_frame_mask_off: [MAX_CONN]u2 = @splat(0);
-// DOD §3: 512B bool column → 64B bitset (8×u64). Set only on fragment start,
-// read only on fragment completion — never scanned linearly with buf_lens.
-var ws_partial_binary_bits: [MAX_CONN / 64]u64 = @splat(0);
+pub var write_comps: []xev.Completion = &.{};
+var close_comps: []xev.Completion = &.{};
+var hdr_scan_off: []usize = &.{};
+var fds: []xev.TCP = &.{};
+var buf_lens: []usize = &.{};
+var req_consumed: []usize = &.{};
+var ws_partial_len: []u16 = &.{};
+var ws_frame_rem: []u16 = &.{};
+var ws_frame_mask: [][4]u8 = &.{};
+var ws_frame_mask_off: []u2 = &.{};
+var ws_partial_binary_bits: []u64 = &.{};
 inline fn wsPartialBinary(id: usize) bool {
     return (ws_partial_binary_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -112,11 +175,7 @@ inline fn wsSetPartialBinary(id: usize, is_bin: bool) void {
     const bit: u64 = @as(u64, 1) << @intCast(id & 63);
     if (is_bin) w.* |= bit else w.* &= ~bit;
 }
-// Same §3 trick for fragment state: "a fragmented message is open" is a bit,
-// not a sentinel in ws_partial_len. RFC 6455 allows a zero-length first
-// fragment, which left the length at 0 and made the legal continuation look
-// spurious (close 1002).
-var ws_fragment_open_bits: [MAX_CONN / 64]u64 = @splat(0);
+var ws_fragment_open_bits: []u64 = &.{};
 inline fn wsFragmentOpen(id: usize) bool {
     return (ws_fragment_open_bits[id >> 6] >> @intCast(id & 63)) & 1 == 1;
 }
@@ -125,26 +184,99 @@ inline fn wsSetFragmentOpen(id: usize, open: bool) void {
     const bit: u64 = @as(u64, 1) << @intCast(id & 63);
     if (open) w.* |= bit else w.* &= ~bit;
 }
-var ws_sockets: [MAX_CONN]?c.Value = @splat(null);
-var ws_batch: [MAX_CONN]usize = @splat(0);
-var read_bufs: [MAX_CONN][READ_BUF_SIZE]u8 = undefined;
-pub var write_bufs: [MAX_CONN][WRITE_BUF_SIZE]u8 = undefined;
+var ws_sockets: []?c.Value = &.{};
+var ws_batch: []usize = &.{};
+var read_bufs: [][READ_BUF_SIZE]u8 = &.{};
 
-var ws_partial: [MAX_CONN][ws.WS_MSG_SIZE]u8 = undefined;
+// ── Four decoupled static .bss pools (zero per-idle-connection cost) ────
+var write_buf_pool: [MAX_WRITE_BUFS][WRITE_BUF_SIZE]u8 = undefined;
+var write_buf_slot: []u16 = &.{};
+var write_pool: StaticSlotPool(MAX_WRITE_BUFS) = .{};
 
-var body_remaining: [MAX_CONN]usize = @splat(0);
-var body_source_off: [MAX_CONN]usize = @splat(0);
-// body_bufs holds one fully-staged large response body per slot. Static
-// allocation: MAX_CONN × BODY_BUF_SIZE. Bodies larger than BODY_BUF_SIZE
-// get a 500 (JS body pointers are freed when callHandler returns, so the
-// whole body must be staged before the write pipeline starts).
+pub inline fn acquireWriteBuf(id: usize) ?*[WRITE_BUF_SIZE]u8 {
+    assert(id < max_conn);
+    if (write_buf_slot[id] != POOL_NONE) return &write_buf_pool[write_buf_slot[id]];
+    const s = write_pool.acquire() orelse return null;
+    write_buf_slot[id] = s;
+    return &write_buf_pool[s];
+}
+
+pub inline fn releaseWriteBuf(id: usize) void {
+    assert(id < max_conn);
+    if (write_buf_slot[id] != POOL_NONE) {
+        write_pool.release(write_buf_slot[id]);
+        write_buf_slot[id] = POOL_NONE;
+    }
+}
+
+pub inline fn writeBufPtr(id: usize) *[WRITE_BUF_SIZE]u8 {
+    assert(id < max_conn);
+    const s = write_buf_slot[id];
+    assert(s < MAX_WRITE_BUFS);
+    return &write_buf_pool[s];
+}
+
+var ws_partial_pool: [MAX_WS_PARTIAL][ws.WS_MSG_SIZE]u8 = undefined;
+var ws_partial_slot: []u16 = &.{};
+var ws_pool: StaticSlotPool(MAX_WS_PARTIAL) = .{};
+
+inline fn acquireWsPartial(id: usize) ?*[ws.WS_MSG_SIZE]u8 {
+    assert(id < max_conn);
+    if (ws_partial_slot[id] != POOL_NONE) return &ws_partial_pool[ws_partial_slot[id]];
+    const s = ws_pool.acquire() orelse return null;
+    ws_partial_slot[id] = s;
+    return &ws_partial_pool[s];
+}
+
+inline fn releaseWsPartial(id: usize) void {
+    assert(id < max_conn);
+    if (ws_partial_slot[id] != POOL_NONE) {
+        ws_pool.release(ws_partial_slot[id]);
+        ws_partial_slot[id] = POOL_NONE;
+    }
+}
+
+inline fn wsPartialPtr(id: usize) *[ws.WS_MSG_SIZE]u8 {
+    assert(id < max_conn);
+    const s = ws_partial_slot[id];
+    assert(s < MAX_WS_PARTIAL);
+    return &ws_partial_pool[s];
+}
+
+var body_remaining: []usize = &.{};
+var body_source_off: []usize = &.{};
 const BODY_BUF_SIZE = 64 * 1024;
-const BODY_SPILL_RETAIN_MAX = 256 * 1024; // retained-spill cap: bounds 512-slot worst case
-const MAX_BODY_SIZE = 10 * 1024 * 1024; //10 MB gate — matches fs.zig MAX_READ
-var body_bufs: [MAX_CONN][BODY_BUF_SIZE]u8 = undefined;
+const BODY_SPILL_RETAIN_MAX = 256 * 1024;
+const MAX_BODY_SIZE = 10 * 1024 * 1024;
+var body_buf_pool: [MAX_BODY_BUFS][BODY_BUF_SIZE]u8 = undefined;
+var body_buf_slot: []u16 = &.{};
+var body_pool: StaticSlotPool(MAX_BODY_BUFS) = .{};
+
+inline fn acquireBodyBuf(id: usize) ?*[BODY_BUF_SIZE]u8 {
+    assert(id < max_conn);
+    if (body_buf_slot[id] != POOL_NONE) return &body_buf_pool[body_buf_slot[id]];
+    const s = body_pool.acquire() orelse return null;
+    body_buf_slot[id] = s;
+    return &body_buf_pool[s];
+}
+
+inline fn releaseBodyBuf(id: usize) void {
+    assert(id < max_conn);
+    if (body_buf_slot[id] != POOL_NONE) {
+        body_pool.release(body_buf_slot[id]);
+        body_buf_slot[id] = POOL_NONE;
+    }
+}
+
+inline fn bodyBufPtr(id: usize) *[BODY_BUF_SIZE]u8 {
+    assert(id < max_conn);
+    const s = body_buf_slot[id];
+    assert(s < MAX_BODY_BUFS);
+    return &body_buf_pool[s];
+}
 // Retained across responses on the same slot; freed at closeConn/setupSlot
 // or at drain end when a spill exceeds BODY_SPILL_RETAIN_MAX.
-var body_heap: [MAX_CONN]?[]u8 = @splat(null); // heap spill for >64KB
+var body_heap: []?[]u8 = &.{};
 // Aggregate retained response spill. The per-slot cap alone allows
 // MAX_CONN x BODY_SPILL_RETAIN_MAX (128 MiB) of retained heap; requests
 // already have a global budget, responses must too.
@@ -172,34 +304,53 @@ fn freeBodySpill(id: usize) void {
         body_heap[id] = null;
     }
 }
-var body_lens: [MAX_CONN]usize = @splat(0);
-// Spill telemetry for the >64KB response path (mirrors async_fetch stat_*).
+var body_lens: []usize = &.{};
 pub var stat_body_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_body_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
-// ── H1 request-body spill (cold path) ─────────────────────────────
-// Null until a request's headers+body exceed READ_BUF_SIZE. Layout:
-//   [0..req_hdr_end]  private copy of the headers (ParsedRequest slices)
-//   [req_hdr_end..]   body
-// One dense pointer column plus scalar columns; no per-request object.
-var req_spill: [MAX_CONN]?[]u8 = @splat(null);
-var req_spill_len: [MAX_CONN]usize = @splat(0);
-var req_spill_want: [MAX_CONN]usize = @splat(0);
-var req_hdr_end: [MAX_CONN]usize = @splat(0);
+var req_spill: []?[]u8 = &.{};
+var req_spill_len: []usize = &.{};
+var req_spill_want: []usize = &.{};
+var req_hdr_end: []usize = &.{};
 var req_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 pub var stat_req_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_req_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
-// ── TLS (https/wss): per-slot BearSSL engine + bidirectional iobuf ──
-var tls_ctxs: [MAX_CONN]tls_mod.Ctx = undefined;
-var tls_iobufs: [MAX_CONN][tls_mod.IOBUF_LEN]u8 = undefined;
-var tls_active: bool = false; // runtime switch (cert/key given), set before accept starts
-var free_list: [MAX_CONN]u16 = undefined;
-var free_count: usize = 0;
-pub var slot_ids: [MAX_CONN]u16 = undefined;
+// ── TLS (https/wss): pooled BearSSL engine + bidirectional iobuf ──
+var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = undefined;
+var tls_iobuf_pool: [MAX_TLS_CONN][tls_mod.IOBUF_LEN]u8 = undefined;
+var tls_slot: []u16 = &.{};
+var tls_pool: StaticSlotPool(MAX_TLS_CONN) = .{};
 
-// ── Parked async handlers (one flat column per slot) ── // NEW
-// Generation counter guards late promise reactions against slot reuse.
-var slot_gen: [MAX_CONN]u16 = @splat(0);
-var parked_since_ms: [MAX_CONN]u64 = @splat(0);
+inline fn acquireTlsSlot(id: usize) bool {
+    assert(id < max_conn);
+    if (tls_slot[id] != POOL_NONE) return true;
+    const s = tls_pool.acquire() orelse return false;
+    tls_slot[id] = s;
+    tls_mod.slotInit(&tls_ctx_pool[s], &tls_iobuf_pool[s]);
+    return true;
+}
+
+inline fn releaseTlsSlot(id: usize) void {
+    assert(id < max_conn);
+    if (tls_slot[id] != POOL_NONE) {
+        tls_pool.release(tls_slot[id]);
+        tls_slot[id] = POOL_NONE;
+    }
+}
+
+inline fn tlsCtx(id: usize) *tls_mod.Ctx {
+    assert(id < max_conn);
+    const s = tls_slot[id];
+    assert(s < MAX_TLS_CONN);
+    return &tls_ctx_pool[s];
+}
+
+var tls_active: bool = false; // runtime switch (cert/key given), set before accept starts
+var free_list: []u16 = &.{};
+var free_count: usize = 0;
+pub var slot_ids: []u16 = &.{};
+
+var slot_gen: []u16 = &.{};
+var parked_since_ms: []u64 = &.{};
 var promise_class_id: c.ClassID = 0;
 // Cached "then" atom for parkHandler: one JS_NewAtomLen per process instead
 // of one intern+release per parked async request. Process-lifetime, like
@@ -217,7 +368,7 @@ const SHUTDOWN_DRAIN_MS: u64 = 5000;
 // the existing watchdogCb — no per-connection timer, no hot-path allocation.
 // DOD §7: one pass over a dense column, batch API, zero per-conn objects.
 const CONN_TIMEOUT_MS: u64 = 30_000;
-var deadline_ms: [MAX_CONN]u64 = @splat(0);
+var deadline_ms: []u64 = &.{};
 var watchdog_timer: xev.Timer = undefined;
 var watchdog_comp: xev.Completion = .{};
 var watchdog_cancel_comp: xev.Completion = .{};
@@ -248,14 +399,139 @@ var shutdown_deadline_ms: u64 = 0;
 var close_resolve: ?c.Value = null;
 var close_cb_fn: ?c.Value = null;
 var g_loop: ?*xev.Loop = null;
-var conn_stream: [MAX_CONN]?u16 = @splat(null);
-var conn_stream_val: [MAX_CONN]?c.Value = @splat(null);
-var conn_chunk_val: [MAX_CONN]?c.Value = @splat(null);
-var conn_chunk_ptr: [MAX_CONN]?[*]const u8 = @splat(null);
-var conn_chunk_len: [MAX_CONN]usize = @splat(0);
-var conn_chunk_off: [MAX_CONN]usize = @splat(0);
-var conn_chunk_cstr: [MAX_CONN]?[*c]const u8 = @splat(null);
+var conn_stream: []?u16 = &.{};
+var conn_stream_val: []?c.Value = &.{};
+var conn_chunk_val: []?c.Value = &.{};
+var conn_chunk_ptr: []?[*]const u8 = &.{};
+var conn_chunk_len: []usize = &.{};
+var conn_chunk_off: []usize = &.{};
+var conn_chunk_cstr: []?[*c]const u8 = &.{};
 var initialized: bool = false;
+
+var tables_arena_state: std.heap.ArenaAllocator = undefined;
+var tables_arena_ready: bool = false;
+var tables_cap: usize = 0;
+
+/// One-time startup SoA table allocation for `cap` concurrent connections.
+/// Zero allocations ever happen on the request hot path.
+pub fn ensureTables(cap: usize) !void {
+    assert(cap >= 1 and cap <= MAX_CONN_CAP);
+    if (tables_arena_ready and tables_cap == cap) {
+        max_conn = cap;
+        return;
+    }
+    if (tables_arena_ready) {
+        tables_arena_state.deinit();
+        tables_arena_ready = false;
+        tables_cap = 0;
+    }
+    tables_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    errdefer {
+        tables_arena_state.deinit();
+        tables_arena_ready = false;
+        tables_cap = 0;
+    }
+    const a = tables_arena_state.allocator();
+    const words = (cap + 63) / 64;
+
+    states = try a.alloc(ConnState, cap);
+    @memset(states, .idle);
+    cflags = try a.alloc(ConnFlags, cap);
+    @memset(cflags, .{});
+    write_lens = try a.alloc(usize, cap);
+    @memset(write_lens, 0);
+    write_offsets = try a.alloc(usize, cap);
+    @memset(write_offsets, 0);
+    methods = try a.alloc(Method, cap);
+    @memset(methods, .none);
+    read_comps = try a.alloc(xev.Completion, cap);
+    @memset(read_comps, .{});
+    read_cancel_comps = try a.alloc(xev.Completion, cap);
+    @memset(read_cancel_comps, .{});
+    read_armed_bits = try a.alloc(u64, words);
+    @memset(read_armed_bits, 0);
+    write_comps = try a.alloc(xev.Completion, cap);
+    @memset(write_comps, .{});
+    close_comps = try a.alloc(xev.Completion, cap);
+    @memset(close_comps, .{});
+    hdr_scan_off = try a.alloc(usize, cap);
+    @memset(hdr_scan_off, 0);
+    fds = try a.alloc(xev.TCP, cap);
+    buf_lens = try a.alloc(usize, cap);
+    @memset(buf_lens, 0);
+    req_consumed = try a.alloc(usize, cap);
+    @memset(req_consumed, 0);
+    ws_partial_len = try a.alloc(u16, cap);
+    @memset(ws_partial_len, 0);
+    ws_frame_rem = try a.alloc(u16, cap);
+    @memset(ws_frame_rem, 0);
+    ws_frame_mask = try a.alloc([4]u8, cap);
+    ws_frame_mask_off = try a.alloc(u2, cap);
+    @memset(ws_frame_mask_off, 0);
+    ws_partial_binary_bits = try a.alloc(u64, words);
+    @memset(ws_partial_binary_bits, 0);
+    ws_fragment_open_bits = try a.alloc(u64, words);
+    @memset(ws_fragment_open_bits, 0);
+    ws_sockets = try a.alloc(?c.Value, cap);
+    @memset(ws_sockets, null);
+    ws_batch = try a.alloc(usize, cap);
+    @memset(ws_batch, 0);
+    read_bufs = try a.alloc([READ_BUF_SIZE]u8, cap);
+    write_buf_slot = try a.alloc(u16, cap);
+    @memset(write_buf_slot, POOL_NONE);
+    ws_partial_slot = try a.alloc(u16, cap);
+    @memset(ws_partial_slot, POOL_NONE);
+    body_buf_slot = try a.alloc(u16, cap);
+    @memset(body_buf_slot, POOL_NONE);
+    tls_slot = try a.alloc(u16, cap);
+    @memset(tls_slot, POOL_NONE);
+    body_remaining = try a.alloc(usize, cap);
+    @memset(body_remaining, 0);
+    body_source_off = try a.alloc(usize, cap);
+    @memset(body_source_off, 0);
+    body_heap = try a.alloc(?[]u8, cap);
+    @memset(body_heap, null);
+    body_lens = try a.alloc(usize, cap);
+    @memset(body_lens, 0);
+    req_spill = try a.alloc(?[]u8, cap);
+    @memset(req_spill, null);
+    req_spill_len = try a.alloc(usize, cap);
+    @memset(req_spill_len, 0);
+    req_spill_want = try a.alloc(usize, cap);
+    @memset(req_spill_want, 0);
+    req_hdr_end = try a.alloc(usize, cap);
+    @memset(req_hdr_end, 0);
+    free_list = try a.alloc(u16, cap);
+    slot_ids = try a.alloc(u16, cap);
+    slot_gen = try a.alloc(u16, cap);
+    @memset(slot_gen, 0);
+    parked_since_ms = try a.alloc(u64, cap);
+    @memset(parked_since_ms, 0);
+    deadline_ms = try a.alloc(u64, cap);
+    @memset(deadline_ms, 0);
+    conn_stream = try a.alloc(?u16, cap);
+    @memset(conn_stream, null);
+    conn_stream_val = try a.alloc(?c.Value, cap);
+    @memset(conn_stream_val, null);
+    conn_chunk_val = try a.alloc(?c.Value, cap);
+    @memset(conn_chunk_val, null);
+    conn_chunk_ptr = try a.alloc(?[*]const u8, cap);
+    @memset(conn_chunk_ptr, null);
+    conn_chunk_len = try a.alloc(usize, cap);
+    @memset(conn_chunk_len, 0);
+    conn_chunk_off = try a.alloc(usize, cap);
+    @memset(conn_chunk_off, 0);
+    conn_chunk_cstr = try a.alloc(?[*c]const u8, cap);
+    @memset(conn_chunk_cstr, null);
+    park_token = try a.alloc(u16, cap);
+    @memset(park_token, 0);
+
+    try http2_mod.initCapacity(cap);
+
+    max_conn = cap;
+    tables_cap = cap;
+    tables_arena_ready = true;
+}
 
 // Gap-7 fix: largest→smallest field order (56B, still ≤64 assert).
 // Stack transient only — never stored in a large array.
@@ -297,8 +573,8 @@ fn freePush(id: usize) void {
     // Unchecked cursor into a static column: a double release for one slot
     // would write past free_list into the next global. Latent today (see
     // closeConn's .closing guard) — keep it structural.
-    assert(free_count < MAX_CONN);
-    if (free_count >= MAX_CONN) return;
+    assert(free_count < max_conn);
+    if (free_count >= max_conn) return;
     free_list[free_count] = @intCast(id);
     free_count += 1;
 }
@@ -688,7 +964,11 @@ fn buildResponse(id: usize, status: u16, body: []const u8) void {
     }
     const suppress = !wantsBodyBytes(id, status);
     const cl: ?usize = if (status == 204 or status == 304) null else body.len;
-    const w: *[WRITE_BUF_SIZE]u8 = &write_bufs[id];
+    const w: *[WRITE_BUF_SIZE]u8 = acquireWriteBuf(id) orelse {
+        write_lens[id] = 0;
+        write_offsets[id] = 0;
+        return;
+    };
     var pos = formatResponseHeader(w[0..], status, cl, cflags[id].keep_alive);
     if (!suppress and body.len > 0 and pos + body.len <= WRITE_BUF_SIZE) {
         @memcpy(w[pos..][0..body.len], body);
@@ -707,6 +987,7 @@ fn rejectWith(id: usize, l: *xev.Loop, status: u16, body: []const u8) void {
     body_lens[id] = 0;
     body_remaining[id] = 0;
     body_source_off[id] = 0;
+    releaseBodyBuf(id);
     cflags[id].body_from_heap = false;
     resetReqSpill(id);
     buildResponse(id, status, body);
@@ -904,7 +1185,7 @@ fn armRead(id: usize, l: *xev.Loop) void {
     std.debug.assert(buf_lens[id] <= READ_BUF_SIZE);
     if (tls_on and cflags[id].tls) {
         if (cflags[id].tls_read_armed) return; // already pending — prevent libxev double-push
-        const sp = tls_mod.recvRecSpace(&tls_ctxs[id]);
+        const sp = tls_mod.recvRecSpace(tlsCtx(id));
         if (sp.len == 0) return;
         states[id] = .reading;
         cflags[id].tls_read_armed = true;
@@ -919,29 +1200,44 @@ fn armRead(id: usize, l: *xev.Loop) void {
 
 pub fn armWrite(id: usize, l: *xev.Loop) void {
     if (tls_on and cflags[id].tls) {
-        var fed: usize = 0;
-        while (write_lens[id] > fed) {
-            const got = tls_mod.sendAppFeed(&tls_ctxs[id], write_bufs[id][fed..write_lens[id]]);
-            if (got == 0) break;
-            fed += got;
-        }
-        if (fed < write_lens[id]) {
-            const rem = write_lens[id] - fed;
-            @memmove(write_bufs[id][0..rem], write_bufs[id][fed..write_lens[id]]);
-            write_lens[id] = rem;
-        } else {
-            write_lens[id] = 0;
+        const t = tlsCtx(id);
+        if (write_lens[id] > 0) {
+            const w = writeBufPtr(id);
+            var fed: usize = 0;
+            while (write_lens[id] > fed) {
+                const got = tls_mod.sendAppFeed(t, w[fed..write_lens[id]]);
+                if (got == 0) break;
+                fed += got;
+            }
+            if (fed < write_lens[id]) {
+                const rem = write_lens[id] - fed;
+                @memmove(w[0..rem], w[fed..write_lens[id]]);
+                write_lens[id] = rem;
+            } else {
+                write_lens[id] = 0;
+                releaseWriteBuf(id);
+            }
         }
         write_offsets[id] = 0;
-        tls_mod.flush(&tls_ctxs[id]);
-        const out = tls_mod.sendRecReady(&tls_ctxs[id]);
+        tls_mod.flush(t);
+        const out = tls_mod.sendRecReady(t);
         if (out.len == 0) return;
         states[id] = .writing;
         fds[id].write(l, &write_comps[id], .{ .slice = out }, u16, &slot_ids[id], writeCb);
         return;
     }
+    if (write_lens[id] == 0) {
+        releaseWriteBuf(id);
+        if (cflags[id].keep_alive) {
+            keepAliveRearm(id, l);
+        } else {
+            closeConn(id);
+        }
+        return;
+    }
+    const w = writeBufPtr(id);
     if (xev.backend != .io_uring and !cflags[id].h2_active and !cflags[id].ws_open and conn_stream[id] == null and body_lens[id] == 0) {
-        const rem_slice = write_bufs[id][write_offsets[id]..write_lens[id]];
+        const rem_slice = w[write_offsets[id]..write_lens[id]];
         if (rem_slice.len > 0) {
             const rc = std.c.write(fds[id].fd, rem_slice.ptr, rem_slice.len);
             if (rc > 0) {
@@ -949,8 +1245,9 @@ pub fn armWrite(id: usize, l: *xev.Loop) void {
                 write_offsets[id] += n;
                 if (write_offsets[id] >= write_lens[id]) {
                     write_offsets[id] = 0;
+                    write_lens[id] = 0;
+                    releaseWriteBuf(id);
                     if (cflags[id].keep_alive) {
-                        write_lens[id] = 0;
                         keepAliveRearm(id, l);
                     } else {
                         closeConn(id);
@@ -967,7 +1264,7 @@ pub fn armWrite(id: usize, l: *xev.Loop) void {
         }
     }
     states[id] = .writing;
-    fds[id].write(l, &write_comps[id], .{ .slice = write_bufs[id][write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
+    fds[id].write(l, &write_comps[id], .{ .slice = w[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
 }
 /// Drive the BearSSL engine. br_ssl_engine_current_state() returns a
 /// COMBINATION of bitmask flags (bearssl_ssl.h: BR_SSL_CLOSED=0x0001,
@@ -978,7 +1275,7 @@ pub fn armWrite(id: usize, l: *xev.Loop) void {
 fn tlsPump(id: usize, l: *xev.Loop) void {
     var spins: u8 = 0;
     while (spins < 32) : (spins += 1) {
-        const st = tls_mod.curState(&tls_ctxs[id]);
+        const st = tls_mod.curState(tlsCtx(id));
         if (st & tls_mod.ST_CLOSED != 0) {
             closeConn(id);
             return;
@@ -987,7 +1284,7 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
             // H2's pumpWrite already owns the single outstanding write.
             // Arming here would double-push write_comps; let writeCb resume.
             if (cflags[id].h2_active and http2_mod.isWriteArmed(id)) return;
-            const out = tls_mod.sendRecReady(&tls_ctxs[id]);
+            const out = tls_mod.sendRecReady(tlsCtx(id));
             if (out.len > 0) {
                 states[id] = .writing;
                 if (cflags[id].h2_active) http2_mod.markWriteArmed(id);
@@ -1000,14 +1297,14 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
             // this slot to nghttp2; anything else stays HTTP/1.1.
             if (!cflags[id].h2_checked) {
                 cflags[id].h2_checked = true;
-                if (tls_mod.selectedAlpn(&tls_ctxs[id])) |proto| {
+                if (tls_mod.selectedAlpn(tlsCtx(id))) |proto| {
                     if (std.mem.eql(u8, proto, "h2")) {
                         cflags[id].h2_active = true;
                         _ = http2_mod.initSession(id);
                     }
                 }
             }
-            const app = tls_mod.recvAppReady(&tls_ctxs[id]);
+            const app = tls_mod.recvAppReady(tlsCtx(id));
             if (app.len > 0) {
                 if (cflags[id].req_body_spill) {
                     // BearSSL can hand us ~32 KB at once; the spill buffer is
@@ -1018,7 +1315,7 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
                     if (take > 0) {
                         @memcpy(req_spill[id].?[req_spill_len[id]..][0..take], app[0..take]);
                         req_spill_len[id] += take;
-                        tls_mod.recvAppAck(&tls_ctxs[id], take);
+                        tls_mod.recvAppAck(tlsCtx(id), take);
                     }
                     if (req_spill_len[id] == req_spill_want[id]) {
                         finishReqSpill(id, l); // write armed
@@ -1035,7 +1332,7 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
                 if (take > 0) {
                     @memcpy(read_bufs[id][buf_lens[id]..][0..take], app[0..take]);
                     buf_lens[id] += take;
-                    tls_mod.recvAppAck(&tls_ctxs[id], take);
+                    tls_mod.recvAppAck(tlsCtx(id), take);
                 }
                 if (take == app.len and buf_lens[id] < READ_BUF_SIZE) continue;
 
@@ -1064,7 +1361,7 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
             }
             // Nothing staged: keep the read side armed so the peer's next
             // records (handshake or app data) can arrive.
-            if (tls_mod.recvRecSpace(&tls_ctxs[id]).len > 0) {
+            if (tls_mod.recvRecSpace(tlsCtx(id)).len > 0) {
                 if (buf_lens[id] > 0) {
                     processPlaintext(id, l);
                     return;
@@ -1074,7 +1371,7 @@ fn tlsPump(id: usize, l: *xev.Loop) void {
             }
         }
         if (st & tls_mod.ST_RECVREC != 0) {
-            if (tls_mod.recvRecSpace(&tls_ctxs[id]).len > 0) {
+            if (tls_mod.recvRecSpace(tlsCtx(id)).len > 0) {
                 if (buf_lens[id] > 0) {
                     processPlaintext(id, l);
                     return;
@@ -1132,6 +1429,10 @@ fn hardClose(id: usize) void {
     states[id] = .closing;
     const loop = g_loop orelse {
         setReadArmed(id, false);
+        releaseWriteBuf(id);
+        releaseBodyBuf(id);
+        releaseWsPartial(id);
+        releaseTlsSlot(id);
         states[id] = .idle;
         freePush(id);
         return;
@@ -1200,10 +1501,13 @@ pub fn stageBodyBytes(id: usize, src: []const u8) ?[]const u8 {
     std.debug.assert(src.len <= MAX_BODY_SIZE);
     if (src.len == 0) return &[_]u8{};
     if (src.len <= BODY_BUF_SIZE) {
-        @memcpy(body_bufs[id][0..src.len], src);
-        cflags[id].body_from_heap = false;
-        return body_bufs[id][0..src.len];
+        if (acquireBodyBuf(id)) |dst| {
+            @memcpy(dst[0..src.len], src);
+            cflags[id].body_from_heap = false;
+            return dst[0..src.len];
+        }
     }
+    releaseBodyBuf(id);
     _ = stat_body_spill.fetchAdd(1, .release);
     if (body_heap[id]) |old| {
         if (old.len >= src.len) {
@@ -1245,9 +1549,17 @@ fn stageLargeResponse(id: usize, header_len: usize, body_ptr: [*]const u8, blen:
     write_lens[id] = header_len;
     write_offsets[id] = 0;
     if (blen <= BODY_BUF_SIZE) {
-        @memcpy(body_bufs[id][0..blen], body_ptr[0..blen]);
-        cflags[id].body_from_heap = false;
-    } else {
+        if (acquireBodyBuf(id)) |dst| {
+            @memcpy(dst[0..blen], body_ptr[0..blen]);
+            cflags[id].body_from_heap = false;
+            body_lens[id] = blen;
+            body_remaining[id] = blen;
+            body_source_off[id] = 0;
+            return;
+        }
+    }
+    releaseBodyBuf(id);
+    {
         _ = stat_body_spill.fetchAdd(1, .release);
         // Reuse capacity when the previous spill still fits: avoids a
         // free+dupe cycle on every large response (body_lens tracks the
@@ -1292,7 +1604,7 @@ fn formatHead(
     body_len: usize,
     suppress: bool,
 ) usize {
-    const w: *[WRITE_BUF_SIZE]u8 = &write_bufs[id];
+    const w: *[WRITE_BUF_SIZE]u8 = acquireWriteBuf(id) orelse return 0;
     var pos: usize = 0;
 
     pushStr(w, &pos, "HTTP/1.1 ");
@@ -1346,6 +1658,7 @@ fn resetBodyStaging(id: usize) void {
     body_lens[id] = 0;
     body_remaining[id] = 0;
     body_source_off[id] = 0;
+    releaseBodyBuf(id);
     cflags[id].body_from_heap = false;
 }
 
@@ -1374,7 +1687,7 @@ fn formatHeadChunked(
     status_text: []const u8,
     hdrs: ?*headers_mod.HeadersData,
 ) usize {
-    const w: *[WRITE_BUF_SIZE]u8 = &write_bufs[id];
+    const w: *[WRITE_BUF_SIZE]u8 = acquireWriteBuf(id) orelse return 0;
     var pos: usize = 0;
 
     pushStr(w, &pos, "HTTP/1.1 ");
@@ -1417,7 +1730,7 @@ fn formatHeadChunked(
 }
 
 fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
-    const w: *[WRITE_BUF_SIZE]u8 = &write_bufs[id];
+    const w: *[WRITE_BUF_SIZE]u8 = acquireWriteBuf(id) orelse return false;
     var pos: usize = 0;
     const max_payload = WRITE_BUF_SIZE - 32;
 
@@ -1536,7 +1849,7 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
 
 pub fn notifyStreamReady(conn_id: u16) void {
     const id: usize = @intCast(conn_id);
-    if (id >= MAX_CONN) return;
+    if (id >= max_conn) return;
     if (states[id] != .writing) return;
     if (write_lens[id] != 0) return;
     const stream_idx = conn_stream[id] orelse return;
@@ -1618,11 +1931,16 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
                     // Advertise the real length even for HEAD (suppress only
                     // drops the bytes), matching the generic path and RFC 9110.
                     const pos = formatHead(id, status, "", null, n, suppress);
+                    if (pos == 0) {
+                        write_lens[id] = 0;
+                        resetBodyStaging(id);
+                        return;
+                    }
                     write_lens[id] = pos;
                     resetBodyStaging(id);
                     if (suppress or n == 0) return;
                     if (pos + n <= WRITE_BUF_SIZE) {
-                        @memcpy(write_bufs[id][pos..][0..n], cstr[0..n]);
+                        @memcpy(writeBufPtr(id)[pos..][0..n], cstr[0..n]);
                         write_lens[id] = pos + n;
                         return;
                     }
@@ -1676,13 +1994,18 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
         return;
     }
     const pos = formatHead(id, status, status_text, hdrs, body_bytes.len, suppress);
+    if (pos == 0) {
+        write_lens[id] = 0;
+        resetBodyStaging(id);
+        return;
+    }
     write_lens[id] = pos;
     resetBodyStaging(id);
 
     if (suppress or !has_body or body_bytes.len == 0) return;
 
     if (pos + body_bytes.len <= WRITE_BUF_SIZE) {
-        @memcpy(write_bufs[id][pos..][0..body_bytes.len], body_bytes);
+        @memcpy(writeBufPtr(id)[pos..][0..body_bytes.len], body_bytes);
         write_lens[id] = pos + body_bytes.len;
         return;
     }
@@ -1699,7 +2022,7 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
 // the NEW peer's socket. A global counter can only collide after 2^15 parks,
 // and handler_parked is re-checked on the slot actually found.
 var park_seq: u16 = 0; // 15-bit, 0 reserved for "no token"
-var park_token: [MAX_CONN]u16 = @splat(0);
+var park_token: []u16 = &.{};
 // Reverse index: token -> slot + 1 (0 = empty). 15-bit token space is 64 KiB of
 // static storage and turns claimParkedSlot's 512-entry scan into one load per
 // async completion.
@@ -1720,7 +2043,7 @@ fn claimParkedSlot(magic: c_int) ?usize {
     const packed_slot = parked_slot_by_token[token];
     if (packed_slot == 0) return null;
     const id: usize = packed_slot - 1;
-    std.debug.assert(id < MAX_CONN);
+    std.debug.assert(id < max_conn);
     if (park_token[id] != token) return null;
     if (!cflags[id].handler_parked) return null;
     parked_slot_by_token[token] = 0;
@@ -2216,13 +2539,11 @@ fn wsNotifyMessage(id: usize, msg: []const u8, binary: bool) void {
 /// legal maximum of 16374, buf[MAX_HDR..] landed 2 bytes past the column and
 /// into the neighbouring slot's buffer.
 fn wsReserve(id: usize, n: usize) ?[]u8 {
-    // Guard the subtraction itself: `WRITE_BUF_SIZE - n` wraps in ReleaseFast
-    // when n exceeds the buffer, and the slice then runs past the column.
-    // A 16384-byte message plus its header is exactly that case.
     if (n > WRITE_BUF_SIZE) return null;
+    const w = acquireWriteBuf(id) orelse return null;
     const tail = write_lens[id];
     if (tail > WRITE_BUF_SIZE - n) return null;
-    return write_bufs[id][tail..][0..n];
+    return w[tail..][0..n];
 }
 
 /// Largest payload one TX frame can carry: the write buffer minus the frame
@@ -2342,7 +2663,7 @@ fn wsSendPong(id: usize, payload: []const u8) void {
 
 // DOD-FIX 4: ws_partial is now a static per-slot byte array (no heap pointer).
 fn wsHandleData(id: usize, hdr: ws.FrameHdr, payload: []const u8) bool {
-    assert(id < MAX_CONN);
+    assert(id < max_conn);
     assert(ws_partial_len[id] <= ws.WS_MSG_SIZE);
     if (ws.isData(hdr.opcode)) {
         // A new data frame while a fragmented message is open is a protocol
@@ -2367,7 +2688,11 @@ fn wsHandleData(id: usize, hdr: ws.FrameHdr, payload: []const u8) bool {
             return false;
         }
         wsSetPartialBinary(id, hdr.opcode == ws.OP_BINARY);
-        @memcpy(ws_partial[id][0..payload.len], payload);
+        const dst = acquireWsPartial(id) orelse {
+            wsSendClose(id, 1013);
+            return false;
+        };
+        @memcpy(dst[0..payload.len], payload);
         ws_partial_len[id] = @intCast(payload.len);
         wsSetFragmentOpen(id, true);
         return true;
@@ -2380,29 +2705,33 @@ fn wsHandleData(id: usize, hdr: ws.FrameHdr, payload: []const u8) bool {
         wsSendClose(id, 1009);
         ws_partial_len[id] = 0;
         wsSetFragmentOpen(id, false);
+        releaseWsPartial(id);
         return false;
     }
-    @memcpy(ws_partial[id][ws_partial_len[id]..][0..payload.len], payload);
+    const dst_buf = wsPartialPtr(id);
+    @memcpy(dst_buf[ws_partial_len[id]..][0..payload.len], payload);
     ws_partial_len[id] += @intCast(payload.len);
     if (hdr.fin) {
-        const msg = ws_partial[id][0..ws_partial_len[id]];
+        const msg = dst_buf[0..ws_partial_len[id]];
         // Validate the ASSEMBLED message: a multi-byte code point may be split
         // across fragments, so per-fragment validation would be wrong.
         if (!wsPartialBinary(id) and !ws.validUtf8(msg)) {
             ws_partial_len[id] = 0;
             wsSetFragmentOpen(id, false);
+            releaseWsPartial(id);
             wsSendClose(id, 1007);
             return false;
         }
         wsNotifyMessage(id, msg, wsPartialBinary(id));
         ws_partial_len[id] = 0;
         wsSetFragmentOpen(id, false);
+        releaseWsPartial(id);
     }
     return true;
 }
 
 fn wsConsume(id: usize, l: *xev.Loop) void {
-    assert(id < MAX_CONN);
+    assert(id < max_conn);
     assert(buf_lens[id] <= READ_BUF_SIZE);
     var leftover = read_bufs[id][0..buf_lens[id]];
     while (leftover.len > 0) {
@@ -2411,7 +2740,8 @@ fn wsConsume(id: usize, l: *xev.Loop) void {
             const take: usize = @min(leftover.len, ws_frame_rem[id]);
             assert(take > 0);
             assert(@as(usize, ws_partial_len[id]) + take <= ws.WS_MSG_SIZE);
-            const dst = ws_partial[id][ws_partial_len[id]..][0..take];
+            const dst_buf = wsPartialPtr(id);
+            const dst = dst_buf[ws_partial_len[id]..][0..take];
             @memcpy(dst, leftover[0..take]);
             ws.unmaskWithOffset(dst, ws_frame_mask[id], ws_frame_mask_off[id]);
             ws_partial_len[id] += @intCast(take);
@@ -2420,16 +2750,18 @@ fn wsConsume(id: usize, l: *xev.Loop) void {
             leftover = leftover[take..];
             if (ws_frame_rem[id] == 0) {
                 if (cflags[id].ws_frame_fin) {
-                    const msg = ws_partial[id][0..ws_partial_len[id]];
+                    const msg = dst_buf[0..ws_partial_len[id]];
                     if (!wsPartialBinary(id) and !ws.validUtf8(msg)) {
                         ws_partial_len[id] = 0;
                         wsSetFragmentOpen(id, false);
+                        releaseWsPartial(id);
                         wsSendClose(id, 1007);
                         return;
                     }
                     wsNotifyMessage(id, msg, wsPartialBinary(id));
                     ws_partial_len[id] = 0;
                     wsSetFragmentOpen(id, false);
+                    releaseWsPartial(id);
                 }
             }
             assert(leftover.len < prev_len);
@@ -2466,6 +2798,10 @@ fn wsConsume(id: usize, l: *xev.Loop) void {
                     return;
                 }
                 wsSetPartialBinary(id, hdr.opcode == ws.OP_BINARY);
+                if (acquireWsPartial(id) == null) {
+                    wsSendClose(id, 1013);
+                    return;
+                }
                 ws_partial_len[id] = 0;
                 wsSetFragmentOpen(id, true);
             } else {
@@ -2476,6 +2812,7 @@ fn wsConsume(id: usize, l: *xev.Loop) void {
                 if (@as(usize, ws_partial_len[id]) + hdr.payload_len > ws.WS_MSG_SIZE) {
                     ws_partial_len[id] = 0;
                     wsSetFragmentOpen(id, false);
+                    releaseWsPartial(id);
                     wsSendClose(id, 1009);
                     return;
                 }
@@ -2533,6 +2870,7 @@ fn wsShutdown(id: usize) void {
     cflags[id].ws_frame_fin = false;
     wsSetPartialBinary(id, false);
     wsSetFragmentOpen(id, false);
+    releaseWsPartial(id);
     cflags[id].ws_close_after_write = false;
     cflags[id].ws_writing = false;
 }
@@ -2549,7 +2887,10 @@ fn tryUpgrade(id: usize, l: *xev.Loop, headers_end: usize, pr: *const ParsedRequ
     }
     var accept: [28]u8 = undefined;
     ws.computeAccept(key, &accept);
-    const w: *[WRITE_BUF_SIZE]u8 = &write_bufs[id];
+    const w: *[WRITE_BUF_SIZE]u8 = acquireWriteBuf(id) orelse {
+        closeConn(id);
+        return;
+    };
     var pos: usize = 0;
     pushStr(w, &pos, "HTTP/1.1 101 Switching Protocols\r\n");
     pushStr(w, &pos, "Upgrade: websocket\r\n");
@@ -2573,6 +2914,7 @@ fn tryUpgrade(id: usize, l: *xev.Loop, headers_end: usize, pr: *const ParsedRequ
     ws_frame_rem[id] = 0;
     wsSetPartialBinary(id, false);
     wsSetFragmentOpen(id, false);
+    releaseWsPartial(id);
     states[id] = .writing;
     write_offsets[id] = 0;
     ws_batch[id] = write_lens[id];
@@ -2596,17 +2938,21 @@ fn closeConn(id: usize) void {
     body_remaining[id] = 0;
     body_source_off[id] = 0;
     body_lens[id] = 0;
+    releaseBodyBuf(id);
     cflags[id].body_from_heap = false;
     cflags[id].handler_parked = false; // NEW
     clearParkToken(id); // a token from this incarnation must not be claimable
     parked_since_ms[id] = 0; // NEW
     deadline_ms[id] = 0;
     wsShutdown(id);
+    releaseWsPartial(id);
     if (states[id] == .closing) return;
     if (tls_on and cflags[id].tls) {
-        tls_mod.shutdown(&tls_ctxs[id]); // close_notify
-        tls_mod.flush(&tls_ctxs[id]);
-        const out = tls_mod.sendRecReady(&tls_ctxs[id]);
+        releaseWriteBuf(id);
+        const t = tlsCtx(id);
+        tls_mod.shutdown(t); // close_notify
+        tls_mod.flush(t);
+        const out = tls_mod.sendRecReady(t);
         if (out.len > 0) {
             states[id] = .closing;
             cflags[id].tls_close_after_write = true;
@@ -2618,6 +2964,7 @@ fn closeConn(id: usize) void {
             return;
         }
     }
+    releaseWriteBuf(id);
     hardClose(id);
 }
 
@@ -2631,6 +2978,10 @@ fn closeCb(
     _ = r catch {};
     const raw = ud orelse return .disarm;
     const id: usize = @intCast(raw.*);
+    releaseWriteBuf(id);
+    releaseBodyBuf(id);
+    releaseWsPartial(id);
+    releaseTlsSlot(id);
     states[id] = .idle;
     deadline_ms[id] = 0;
     freePush(id);
@@ -2670,7 +3021,7 @@ fn shutdownDeadlineCb(
     _ = r catch {};
     shutdown_timer_started = false;
     if (!closing_server) return .disarm;
-    for (0..MAX_CONN) |id| {
+    for (0..max_conn) |id| {
         if (states[id] != .idle) {
             hardClose(id);
         }
@@ -2690,7 +3041,7 @@ fn watchdogCb(
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
     _ = r catch return .disarm;
-    if (closing_server and free_count == MAX_CONN and listener_closed) {
+    if (closing_server and free_count == max_conn and listener_closed) {
         watchdog_started = false;
         _ = checkDrainComplete();
         return .disarm;
@@ -2700,7 +3051,7 @@ fn watchdogCb(
     // Pass 1 — slowloris / idle keep-alive. Only connections WAITING for
     // request bytes are expired: .writing is progress, and a parked handler
     // is governed by HANDLER_TIMEOUT_MS below.
-    for (0..MAX_CONN) |id| {
+    for (0..max_conn) |id| {
         if (cflags[id].handler_parked) continue;
         if (states[id] != .reading) continue;
         if (deadline_ms[id] == 0 or now < deadline_ms[id]) continue;
@@ -2708,7 +3059,7 @@ fn watchdogCb(
     }
 
     // Pass 2 — parked handlers.
-    for (0..MAX_CONN) |id| {
+    for (0..max_conn) |id| {
         if (!cflags[id].handler_parked) continue;
         if (now -% parked_since_ms[id] < HANDLER_TIMEOUT_MS) continue;
         cflags[id].handler_parked = false;
@@ -2730,7 +3081,7 @@ fn watchdogCb(
         // Skip sessions with an armed write: writeCb closes them after the
         // outstanding completion drains, avoiding a double-push of
         // write_comps.
-        for (0..MAX_CONN) |id| {
+        for (0..max_conn) |id| {
             if (cflags[id].h2_active and
                 http2_mod.isShouldClose(id) and
                 !http2_mod.isWriteArmed(id))
@@ -2739,12 +3090,12 @@ fn watchdogCb(
             }
         }
         if (shutdown_deadline_ms != 0 and now >= shutdown_deadline_ms) {
-            for (0..MAX_CONN) |id| {
+            for (0..max_conn) |id| {
                 if (states[id] != .idle) hardClose(id);
             }
         }
     }
-    if (closing_server and free_count == MAX_CONN and listener_closed) {
+    if (closing_server and free_count == max_conn and listener_closed) {
         watchdog_started = false;
         _ = checkDrainComplete();
         return .disarm;
@@ -2784,11 +3135,13 @@ fn setupSlot(l: *xev.Loop, tcp: xev.TCP) bool {
     hdr_scan_off[id] = 0;
     write_lens[id] = 0;
     write_offsets[id] = 0;
+    releaseWriteBuf(id);
     freeBodySpill(id); // ← FIX
     destroyReqSpill(id);
     body_remaining[id] = 0;
     body_source_off[id] = 0;
     body_lens[id] = 0;
+    releaseBodyBuf(id);
     setReadArmed(id, false);
     cflags[id] = .{ .keep_alive = !closing_server, .ws_read_armed = true, .tls = tls_active };
     http2_mod.resetSlot(id);
@@ -2796,7 +3149,17 @@ fn setupSlot(l: *xev.Loop, tcp: xev.TCP) bool {
     ws_frame_rem[id] = 0;
     wsSetPartialBinary(id, false);
     wsSetFragmentOpen(id, false);
-    if (tls_on and tls_active) tls_mod.slotInit(&tls_ctxs[id], &tls_iobufs[id]);
+    releaseWsPartial(id);
+    if (tls_on and tls_active) {
+        if (!acquireTlsSlot(id)) {
+            _ = std.c.close(tcp.fd);
+            states[id] = .idle;
+            freePush(id);
+            return false;
+        }
+    } else {
+        releaseTlsSlot(id);
+    }
     armRead(id, l);
     return true;
 }
@@ -2882,7 +3245,7 @@ fn readCb(
     // slot; a stalled peer loses it to the watchdog.
     deadline_ms[id] = nowMs() + CONN_TIMEOUT_MS;
     if (tls_on and cflags[id].tls) {
-        tls_mod.recvRecAck(&tls_ctxs[id], n);
+        tls_mod.recvRecAck(tlsCtx(id), n);
         tlsPump(id, l);
         return .disarm;
     }
@@ -3102,7 +3465,7 @@ pub fn writeCb(
 ) xev.CallbackAction {
     const raw = ud orelse return .disarm;
     const id: usize = @intCast(raw.*);
-    std.debug.assert(id < MAX_CONN);
+    std.debug.assert(id < max_conn);
     std.debug.assert(write_offsets[id] <= write_lens[id]);
     const written = r catch {
         closeConn(id);
@@ -3110,7 +3473,7 @@ pub fn writeCb(
     };
 
     if (cflags[id].h2_active) {
-        const tls_ctx_ptr = if (tls_on and cflags[id].tls) &tls_ctxs[id] else null;
+        const tls_ctx_ptr = if (tls_on and cflags[id].tls) tlsCtx(id) else null;
         switch (http2_mod.onWriteComplete(id, written, tcp, l, tls_ctx_ptr)) {
             .drained => {
                 if (http2_mod.isShouldClose(id) or (closing_server and !http2_mod.hasActiveStreams(id) and !cflags[id].handler_parked)) {
@@ -3126,8 +3489,9 @@ pub fn writeCb(
     }
 
     if (tls_on and cflags[id].tls) {
-        tls_mod.sendRecAck(&tls_ctxs[id], written);
-        const out = tls_mod.sendRecReady(&tls_ctxs[id]);
+        const t = tlsCtx(id);
+        tls_mod.sendRecAck(t, written);
+        const out = tls_mod.sendRecReady(t);
         if (out.len > 0) {
             tcp.write(l, &write_comps[id], .{ .slice = out }, u16, &slot_ids[id], writeCb);
             return .disarm;
@@ -3169,9 +3533,9 @@ pub fn writeCb(
                     // after reuse) can disagree with where the bytes are.
                     if (cflags[id].body_from_heap) {
                         const hp = body_heap[id].?;
-                        @memcpy(write_bufs[id][0..n], hp[body_source_off[id]..][0..n]);
+                        @memcpy(writeBufPtr(id)[0..n], hp[body_source_off[id]..][0..n]);
                     } else {
-                        @memcpy(write_bufs[id][0..n], body_bufs[id][body_source_off[id]..][0..n]);
+                        @memcpy(writeBufPtr(id)[0..n], bodyBufPtr(id)[body_source_off[id]..][0..n]);
                     }
                     write_lens[id] = n;
                     write_offsets[id] = 0;
@@ -3179,6 +3543,7 @@ pub fn writeCb(
                     body_remaining[id] -= n;
                 } else {
                     releaseSpillIfOversized(id); // ← FIX: retain ≤ cap for reuse
+                    releaseBodyBuf(id);
                     body_lens[id] = 0;
                     body_remaining[id] = 0;
                     body_source_off[id] = 0;
@@ -3220,13 +3585,14 @@ pub fn writeCb(
         write_offsets[id] += written;
         if (write_offsets[id] < ws_batch[id]) {
             ws_batch[id] = write_lens[id];
-            tcp.write(l, &write_comps[id], .{ .slice = write_bufs[id][write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
+            tcp.write(l, &write_comps[id], .{ .slice = writeBufPtr(id)[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
             return .disarm;
         }
         const staged = write_lens[id] - ws_batch[id];
         if (staged > 0) {
             const src_end = write_lens[id];
-            @memmove(write_bufs[id][0..staged], write_bufs[id][(src_end - staged)..src_end]);
+            const w = writeBufPtr(id);
+            @memmove(w[0..staged], w[(src_end - staged)..src_end]);
             write_lens[id] = staged;
             wsKick(id);
             return .disarm;
@@ -3234,6 +3600,7 @@ pub fn writeCb(
         write_lens[id] = 0;
         write_offsets[id] = 0;
         ws_batch[id] = 0;
+        releaseWriteBuf(id);
         cflags[id].ws_writing = false;
         if (cflags[id].ws_pending_open) {
             cflags[id].ws_pending_open = false;
@@ -3256,7 +3623,7 @@ pub fn writeCb(
 
     if (conn_stream[id]) |stream_idx| {
         if (write_offsets[id] < write_lens[id]) {
-            tcp.write(l, &write_comps[id], .{ .slice = write_bufs[id][write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
+            tcp.write(l, &write_comps[id], .{ .slice = writeBufPtr(id)[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
             return .disarm;
         }
         write_lens[id] = 0;
@@ -3265,6 +3632,7 @@ pub fn writeCb(
             armWrite(id, l);
             return .disarm;
         }
+        releaseWriteBuf(id);
         return .disarm;
     }
 
@@ -3275,11 +3643,13 @@ pub fn writeCb(
             const n = @min(WRITE_BUF_SIZE, body_remaining[id]);
             if (n == 0) {
                 releaseSpillIfOversized(id); // ← FIX: retain ≤ cap for reuse
+                releaseBodyBuf(id);
                 body_lens[id] = 0;
                 body_remaining[id] = 0;
                 body_source_off[id] = 0;
                 write_lens[id] = 0;
                 write_offsets[id] = 0;
+                releaseWriteBuf(id);
                 cflags[id].body_from_heap = false;
                 if (cflags[id].keep_alive) {
                     keepAliveRearm(id, l);
@@ -3289,11 +3659,15 @@ pub fn writeCb(
                 return .disarm;
             }
             // Same rule as the TLS path: the stored discriminant decides.
+            const w = acquireWriteBuf(id) orelse {
+                closeConn(id);
+                return .disarm;
+            };
             if (cflags[id].body_from_heap) {
                 const hp = body_heap[id].?;
-                @memcpy(write_bufs[id][0..n], hp[body_source_off[id]..][0..n]);
+                @memcpy(w[0..n], hp[body_source_off[id]..][0..n]);
             } else {
-                @memcpy(write_bufs[id][0..n], body_bufs[id][body_source_off[id]..][0..n]);
+                @memcpy(w[0..n], bodyBufPtr(id)[body_source_off[id]..][0..n]);
             }
             write_lens[id] = n;
             write_offsets[id] = 0;
@@ -3304,7 +3678,7 @@ pub fn writeCb(
             tcp.write(
                 l,
                 &write_comps[id],
-                .{ .slice = write_bufs[id][write_offsets[id]..write_lens[id]] },
+                .{ .slice = writeBufPtr(id)[write_offsets[id]..write_lens[id]] },
                 u16,
                 &slot_ids[id],
                 writeCb,
@@ -3315,13 +3689,14 @@ pub fn writeCb(
     }
 
     if (write_offsets[id] < write_lens[id]) {
-        tcp.write(l, &write_comps[id], .{ .slice = write_bufs[id][write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
+        tcp.write(l, &write_comps[id], .{ .slice = writeBufPtr(id)[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
         return .disarm;
     }
 
     write_offsets[id] = 0;
+    write_lens[id] = 0;
+    releaseWriteBuf(id);
     if (cflags[id].keep_alive) {
-        write_lens[id] = 0;
         keepAliveRearm(id, l);
     } else {
         closeConn(id);
@@ -3381,7 +3756,7 @@ fn fireCloseCallbacks() void {
 
 fn checkDrainComplete() bool {
     if (!closing_server) return false;
-    if (free_count != MAX_CONN) return false;
+    if (free_count != max_conn) return false;
     if (!listener_closed) return false;
 
     shutdown_deadline_ms = 0;
@@ -3418,7 +3793,7 @@ fn checkDrainComplete() bool {
         c.freeValue(handler_ctx, v);
         ws_on_close = null;
     }
-    for (&ws_sockets) |*s| {
+    for (ws_sockets) |*s| {
         if (s.*) |v| {
             c.freeValue(handler_ctx, v);
             s.* = null;
@@ -3439,7 +3814,7 @@ pub fn isClosingServer() bool {
 /// Called by http2_server after a parked H2 response has been flushed, or
 /// after a stream closes. Safe because it runs outside nghttp2 callbacks.
 pub fn closeH2Slot(id: usize) void {
-    if (id >= MAX_CONN) return;
+    if (id >= max_conn) return;
     // flushNow() may have just armed the H2 response write. Do not arm the
     // TLS shutdown write on the same completion; writeCb checks
     // isShouldClose() after the outstanding write drains.
@@ -3517,7 +3892,7 @@ pub fn closeServer() void {
         listener_closed = true;
     }
 
-    for (0..MAX_CONN) |id| {
+    for (0..max_conn) |id| {
         if (states[id] == .idle or states[id] == .closing) continue;
         cflags[id].keep_alive = false;
         if (cflags[id].ws_open) {
@@ -3539,6 +3914,15 @@ pub fn closeServer() void {
 
 pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void {
     if (initialized) return;
+    const cap: usize = limits.get().max_connections;
+    try ensureTables(cap);
+    if (cap > DEFAULT_MAX_CONN) {
+        if (std.posix.getrlimit(.NOFILE)) |rl| {
+            if (rl.cur < cap + 64) {
+                std.debug.print("[http] warning: --max-connections={d} exceeds OS open-file limit ({d}); raise ulimit -n\n", .{ cap, rl.cur });
+            }
+        } else |_| {}
+    }
     g_loop = loop;
     closing_server = false;
     listener_closed = false;
@@ -3547,7 +3931,7 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
     shutdown_timer_started = false;
     if (std.c.getenv("FF_ECHO") != null) native_echo = true;
     readable_stream.on_stream_ready = notifyStreamReady;
-    for (0..MAX_CONN) |i| {
+    for (0..max_conn) |i| {
         slot_ids[i] = @intCast(i);
         free_list[i] = @intCast(i);
         conn_stream[i] = null;
@@ -3558,8 +3942,8 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
         conn_chunk_off[i] = 0;
         conn_chunk_cstr[i] = null;
     }
-    free_count = MAX_CONN;
-    read_armed_bits = @splat(0);
+    free_count = max_conn;
+    @memset(read_armed_bits, 0);
     listener_tcp = try xev.TCP.init(addr);
     const one: c_int = 1;
     _ = std.posix.setsockopt(listener_tcp.fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one)) catch {};
@@ -3567,7 +3951,8 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
         _ = std.posix.setsockopt(listener_tcp.fd, std.posix.SOL.SOCKET, std.posix.SO.REUSEPORT, std.mem.asBytes(&one)) catch {};
     }
     try listener_tcp.bind(addr);
-    try listener_tcp.listen(128);
+    const backlog: u31 = @intCast(@min(@as(usize, 4096), @max(@as(usize, 128), max_conn)));
+    try listener_tcp.listen(backlog);
     var sin: std.posix.sockaddr.in = undefined;
     var slen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
     if (std.c.getsockname(listener_tcp.fd, @ptrCast(&sin), &slen) == 0) {
@@ -3613,8 +3998,8 @@ pub fn deinit() void {
     shutdown_timer_started = false;
     server_running.store(false, .release);
     watchdog_started = false; // NEW
-    for (&states, 0..) |*s, i| {
-        if (s.* != .idle) {
+    for (states, 0..) |s, i| {
+        if (s != .idle) {
             closeConn(i);
         }
     }
@@ -3634,7 +4019,7 @@ pub fn deinit() void {
         c.freeValue(handler_ctx, v);
         ws_on_close = null;
     }
-    for (&ws_sockets) |*s| {
+    for (ws_sockets) |*s| {
         if (s.*) |v| {
             c.freeValue(handler_ctx, v);
             s.* = null;
@@ -3685,6 +4070,7 @@ test "classifyMethod covers all methods with exact-length slices" {
 // RFC 6455 allows a zero-length first fragment. Using `ws_partial_len != 0`
 // as "a message is open" made the legal continuation look spurious.
 test "ws fragment-open bit is independent of partial length" {
+    try ensureTables(DEFAULT_MAX_CONN);
     const id: usize = 402;
     ws_partial_len[id] = 0;
     wsSetFragmentOpen(id, false);
@@ -3712,6 +4098,7 @@ test "ws fragment-open bit is independent of partial length" {
 // body_heap[id] != null (a retained spill outlives its response) nor from
 // body_lens > BODY_BUF_SIZE after a retained spill is reused.
 test "stageLargeResponse retains spill for reuse and routes by discriminant" {
+    try ensureTables(DEFAULT_MAX_CONN);
     const id: usize = 0;
     const big_len = 100 * 1024;
     const big1 = try gpa.alloc(u8, big_len);
@@ -3737,12 +4124,12 @@ test "stageLargeResponse retains spill for reuse and routes by discriminant" {
     try std.testing.expectEqualSlices(u8, big2, body_heap[id].?[0..big_len]);
     try std.testing.expect(cflags[id].body_from_heap);
 
-    // 3. Small body stages into body_bufs even though a spill is retained —
+    // 3. Small body stages into body_buf_pool even though a spill is retained —
     // the discriminant must flip or the drain reads the stale heap.
     const small = "hello";
     stageLargeResponse(id, 0, small.ptr, small.len);
     try std.testing.expect(body_lens[id] <= BODY_BUF_SIZE);
-    try std.testing.expectEqualSlices(u8, small, body_bufs[id][0..small.len]);
+    try std.testing.expectEqualSlices(u8, small, bodyBufPtr(id)[0..small.len]);
     try std.testing.expect(body_heap[id] != null); // still retained
     try std.testing.expect(!cflags[id].body_from_heap);
 
@@ -3758,6 +4145,8 @@ test "stageLargeResponse retains spill for reuse and routes by discriminant" {
     try std.testing.expect(body_heap[id] == null);
 
     // Leave the slot clean for other tests.
+    releaseBodyBuf(id);
+    releaseWriteBuf(id);
     body_lens[id] = 0;
     body_remaining[id] = 0;
     body_source_off[id] = 0;
@@ -3779,6 +4168,7 @@ test "statusReason covers every status code" {
 }
 
 test "formatResponseHeader/pushStr/appendUInt shapes" {
+    try ensureTables(DEFAULT_MAX_CONN);
     var w: [512]u8 = undefined;
     var pos: usize = 0;
     appendUInt(&w, &pos, 0);
@@ -3806,23 +4196,26 @@ test "formatResponseHeader/pushStr/appendUInt shapes" {
 }
 
 test "buildResponse writes headers+body and honors suppress" {
+    try ensureTables(DEFAULT_MAX_CONN);
     const id: usize = 400;
     cflags[id] = .{};
     buildResponse(id, 200, "hi");
-    try std.testing.expect(std.mem.indexOf(u8, write_bufs[id][0..write_lens[id]], "HTTP/1.1 200 OK\r\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, write_bufs[id][0..write_lens[id]], "hi"));
+    try std.testing.expect(std.mem.indexOf(u8, writeBufPtr(id)[0..write_lens[id]], "HTTP/1.1 200 OK\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, writeBufPtr(id)[0..write_lens[id]], "hi"));
     // 204 suppresses the body and omits content-length.
     buildResponse(id, 204, "hi");
-    try std.testing.expect(!std.mem.endsWith(u8, write_bufs[id][0..write_lens[id]], "hi"));
-    try std.testing.expect(std.mem.indexOf(u8, write_bufs[id][0..write_lens[id]], "Content-Length") == null);
+    try std.testing.expect(!std.mem.endsWith(u8, writeBufPtr(id)[0..write_lens[id]], "hi"));
+    try std.testing.expect(std.mem.indexOf(u8, writeBufPtr(id)[0..write_lens[id]], "Content-Length") == null);
     cflags[id].keep_alive = true;
     buildResponse(id, 404, "");
-    try std.testing.expect(std.mem.indexOf(u8, write_bufs[id][0..write_lens[id]], "Connection: keep-alive\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writeBufPtr(id)[0..write_lens[id]], "Connection: keep-alive\r\n") != null);
     cflags[id] = .{};
     write_lens[id] = 0;
+    releaseWriteBuf(id);
 }
 
 test "callHandler without a runtime answers 500" {
+    try ensureTables(DEFAULT_MAX_CONN);
     const id: usize = 401;
     cflags[id] = .{};
     const pr = ParsedRequest{
@@ -3837,9 +4230,10 @@ test "callHandler without a runtime answers 500" {
         .too_large = false,
     };
     callHandler(id, &pr, "");
-    try std.testing.expect(std.mem.indexOf(u8, write_bufs[id][0..write_lens[id]], "HTTP/1.1 500 Internal Server Error\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writeBufPtr(id)[0..write_lens[id]], "HTTP/1.1 500 Internal Server Error\r\n") != null);
     cflags[id] = .{};
     write_lens[id] = 0;
+    releaseWriteBuf(id);
 }
 
 test "parseHeaders enforces MAX_REQ_HEADER_BYTES cap" {
@@ -3959,4 +4353,67 @@ test "findTokenCI simd matches scalar" {
         try std.testing.expectEqual(findTokenCIScalar(hay[0..total], "KEY:"), findTokenCI(hay[0..total], "KEY:"));
         try std.testing.expectEqual(findTokenCIScalar(hay[0..total], "-x"), findTokenCI(hay[0..total], "-x"));
     }
+}
+
+test "TigerStyle StaticSlotPool, ensureTables(20000), write_pool, body_pool, and ws_pool" {
+    var pool: StaticSlotPool(64) = .{};
+    try std.testing.expectEqual(@as(usize, 0), pool.inUseCount());
+    var acquired: [64]u16 = undefined;
+    for (0..64) |i| {
+        acquired[i] = pool.acquire().?;
+        try std.testing.expect(pool.isInUse(acquired[i]));
+    }
+    try std.testing.expectEqual(@as(usize, 64), pool.inUseCount());
+    try std.testing.expectEqual(@as(?u16, null), pool.acquire());
+    pool.release(acquired[17]);
+    try std.testing.expectEqual(@as(usize, 63), pool.inUseCount());
+    try std.testing.expectEqual(acquired[17], pool.acquire().?);
+    for (acquired) |s| pool.release(s);
+    try std.testing.expectEqual(@as(usize, 0), pool.inUseCount());
+
+    // Scale startup SoA tables to 20,000 connections and exercise high slot IDs.
+    try ensureTables(20_000);
+    defer ensureTables(DEFAULT_MAX_CONN) catch {};
+    try std.testing.expectEqual(@as(usize, 20_000), max_conn);
+    try std.testing.expectEqual(@as(usize, 20_000), states.len);
+
+    // write_pool: acquire, reuse on same slot, pointer lookup, and release.
+    const w_id: usize = 19_999;
+    const wb1 = acquireWriteBuf(w_id).?;
+    try std.testing.expectEqual(@as(usize, 1), write_pool.inUseCount());
+    const wb2 = acquireWriteBuf(w_id).?;
+    try std.testing.expectEqual(wb1, wb2);
+    try std.testing.expectEqual(wb1, writeBufPtr(w_id));
+    releaseWriteBuf(w_id);
+    try std.testing.expectEqual(@as(usize, 0), write_pool.inUseCount());
+
+    // body_pool: acquire, release, and heap-spill fallback when exhausted.
+    const b_id: usize = 19_998;
+    const staged = stageBodyBytes(b_id, "pooled-body").?;
+    try std.testing.expectEqualStrings("pooled-body", staged);
+    try std.testing.expectEqual(@as(usize, 1), body_pool.inUseCount());
+    releaseBodyBuf(b_id);
+    try std.testing.expectEqual(@as(usize, 0), body_pool.inUseCount());
+
+    for (0..MAX_BODY_BUFS) |s| {
+        try std.testing.expect(acquireBodyBuf(s) != null);
+    }
+    try std.testing.expectEqual(MAX_BODY_BUFS, body_pool.inUseCount());
+    const fb = stageBodyBytes(MAX_BODY_BUFS, "fallback-body").?;
+    try std.testing.expectEqualStrings("fallback-body", fb);
+    try std.testing.expect(cflags[MAX_BODY_BUFS].body_from_heap);
+    freeBodySpill(MAX_BODY_BUFS);
+    cflags[MAX_BODY_BUFS].body_from_heap = false;
+    for (0..MAX_BODY_BUFS) |s| releaseBodyBuf(s);
+    try std.testing.expectEqual(@as(usize, 0), body_pool.inUseCount());
+
+    // ws_pool: acquire, reuse on same slot, pointer lookup, and release.
+    const ws_id: usize = 19_997;
+    const wsp1 = acquireWsPartial(ws_id).?;
+    try std.testing.expectEqual(@as(usize, 1), ws_pool.inUseCount());
+    const wsp2 = acquireWsPartial(ws_id).?;
+    try std.testing.expectEqual(wsp1, wsp2);
+    try std.testing.expectEqual(wsp1, wsPartialPtr(ws_id));
+    releaseWsPartial(ws_id);
+    try std.testing.expectEqual(@as(usize, 0), ws_pool.inUseCount());
 }

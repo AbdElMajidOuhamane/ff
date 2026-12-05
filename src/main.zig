@@ -93,6 +93,7 @@ fn parseLimits(init: std.process.Init) void {
             error.InvalidCpuBudget => cli.failWithHint("invalid --cpu-budget value", .{}, "cpu budget must be between 0 and 3600000 ms", .{}),
             error.InvalidWallTimeout => cli.failWithHint("invalid --wall-timeout value", .{}, "wall timeout must be between 0 and 3600000 ms", .{}),
             error.InvalidMaxLogBytes => cli.failWithHint("invalid --max-log-bytes value", .{}, "log cap must be 0..100MB (e.g. --max-log-bytes=64KB)", .{}),
+            error.InvalidMaxConnections => cli.failWithHint("invalid --max-connections value", .{}, "max connections must be between 1 and 65534 (e.g. --max-connections=4096)", .{}),
             error.MissingEnvFilePath => cli.failWithHint("--env-file requires a path", .{}, "usage: ff --env-file <path>", .{}),
             error.MissingStackSizeValue => cli.failWithHint("--max-stack requires a value", .{}, "usage: ff --max-stack <size> (e.g. --max-stack=1MB)", .{}),
             error.InvalidByteSize => cli.failWithHint("invalid byte size format", .{}, "use suffixes KB, MB, or GB (e.g. 64MB)", .{}),
@@ -136,6 +137,8 @@ fn isRuntimeFlag(arg: []const u8) bool {
         std.mem.startsWith(u8, arg, "--wall-timeout=") or
         std.mem.eql(u8, arg, "--max-log-bytes") or
         std.mem.startsWith(u8, arg, "--max-log-bytes=") or
+        std.mem.eql(u8, arg, "--max-connections") or
+        std.mem.startsWith(u8, arg, "--max-connections=") or
         std.mem.eql(u8, arg, "--simple-sandbox");
 }
 
@@ -146,7 +149,8 @@ fn skipRuntimeFlag(arg: []const u8, it: *std.process.Args.Iterator) void {
         std.mem.eql(u8, arg, "--worker-heap") or
         std.mem.eql(u8, arg, "--cpu-budget") or
         std.mem.eql(u8, arg, "--wall-timeout") or
-        std.mem.eql(u8, arg, "--max-log-bytes"))
+        std.mem.eql(u8, arg, "--max-log-bytes") or
+        std.mem.eql(u8, arg, "--max-connections"))
     {
         _ = it.next();
     }
