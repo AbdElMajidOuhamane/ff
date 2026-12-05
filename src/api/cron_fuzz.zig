@@ -44,7 +44,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .parse_schedule_dict => fuzzSchedule(fuzz.pick(rand, []const u8, &schedule_dict)),
             .parse_schedule_random => fuzzSchedule(fuzz.randomSlice(rand, &buf)),

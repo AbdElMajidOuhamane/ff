@@ -52,7 +52,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         }
         var sess = h2s.getSession(SLOT) orelse return error.LostSession;
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .begin => {
                 var fr = baseFrame(randSid(rand), h2.HEADERS, 0);

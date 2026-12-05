@@ -36,7 +36,7 @@ const skip_dirs = [_][]const u8{ ".git", "node_modules", "zig-out", ".zig-cache"
 fn forwardSignal(sig: std.posix.SIG) callconv(.c) void {
     const pid = g_child_pid.load(.acquire);
     if (pid > 0) std.posix.kill(pid, .TERM) catch {};
-    std.c._exit(@intCast(128 + @intFromEnum(sig)));
+    std.c._exit(@intCast(128 + @backingInt(sig)));
 }
 
 fn installForwarders() void {

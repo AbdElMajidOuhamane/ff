@@ -288,7 +288,7 @@ fn processKillCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
         } else {
             var sig_num: i32 = 15;
             _ = c.toInt32(ctx, &sig_num, argv[1]);
-            sig = @enumFromInt(sig_num);
+            sig = @fromBackingInt(@intCast(sig_num));
         }
     }
     std.posix.kill(target_pid, sig) catch {

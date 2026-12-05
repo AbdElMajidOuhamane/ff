@@ -1802,7 +1802,7 @@ fn resolveHost(host: []const u8, port: u16) !std.Io.net.IpAddress {
     defer gpa.free(host_z);
     var res: ?*std.c.addrinfo = null;
     const eai = std.c.getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res);
-    if (@intFromEnum(eai) != 0) return error.DnsFailure;
+    if (@backingInt(eai) != 0) return error.DnsFailure;
     defer if (res) |r| std.c.freeaddrinfo(r);
     var cur: ?*std.c.addrinfo = res;
     while (cur) |info| : (cur = info.next) {

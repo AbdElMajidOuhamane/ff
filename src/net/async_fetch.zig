@@ -665,7 +665,7 @@ fn runJob(slot_id: u16) void {
             failSlot(s, "Failed to receive response");
             return;
         };
-        const status_code = @intFromEnum(response.head.status);
+        const status_code = @backingInt(response.head.status);
         var location: ?[]const u8 = null;
         if (status_code / 100 == 3) {
             var header_it = response.head.iterateHeaders();

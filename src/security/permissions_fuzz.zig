@@ -65,7 +65,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         _ = arena.reset(.retain_capacity);
         const alloc = arena.allocator();
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .parse_flags => try fuzzParseFlags(rand, alloc),
             .private_ip => try fuzzPrivateIp(rand),
