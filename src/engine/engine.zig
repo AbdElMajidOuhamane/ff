@@ -30,6 +30,8 @@ const sqlite_api = @import("../api/sqlite.zig");
 const worker_mod = @import("../worker/worker.zig");
 const sql_api = @import("../api/sql.zig");
 const pg_client = @import("../net/pg_client.zig");
+const redis_api = @import("../api/redis.zig");
+const redis_client = @import("../net/redis_client.zig");
 const ffi_api = @import("../api/ffi.zig");
 const udp_api = @import("../api/udp.zig");
 const child_process_api = @import("../api/child_process.zig");
@@ -59,6 +61,7 @@ pub fn deinitNetwork() void {
     ws_client.deinit();
     worker_mod.deinit();
     sql_api.deinit();
+    redis_api.deinit();
     interrupt.stopMonitor();
 }
 
@@ -297,6 +300,7 @@ pub const Runtime = struct {
         async_fetch.setLoop(&loop_ptr.loop);
         ws_client.setLoop(&loop_ptr.loop);
         pg_client.setLoop(&loop_ptr.loop);
+        redis_client.setLoop(&loop_ptr.loop);
         ffi_api.setLoop(&loop_ptr.loop);
         fs_api.setLoop(&loop_ptr.loop);
         child_process_api.setLoop(&loop_ptr.loop);

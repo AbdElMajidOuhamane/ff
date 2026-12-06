@@ -22,6 +22,7 @@ const writable_stream = @import("../types/writable_stream.zig");
 const compression_api = @import("../api/compression.zig");
 const router_api = @import("../api/router.zig");
 const text_utils = @import("../api/text_utils.zig");
+const redis_api = @import("../api/redis.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -51,6 +52,7 @@ pub const ApiId = enum(u5) {
     compression,
     router,
     text_utils,
+    redis,
 };
 
 const Entry = struct {
@@ -96,6 +98,8 @@ const ENTRIES = [_]Entry{
     .{ .name = "Router", .api = .router, .needs_loop = false },
     .{ .name = "URLPattern", .api = .router, .needs_loop = false },
     .{ .name = "escapeHtml", .api = .text_utils, .needs_loop = false },
+    .{ .name = "redis", .api = .redis, .needs_loop = true },
+    .{ .name = "Redis", .api = .redis, .needs_loop = true },
 };
 
 comptime {
@@ -148,6 +152,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .compression => compression_api.setup(ctx),
         .router => router_api.setup(ctx),
         .text_utils => text_utils.setup(ctx),
+        .redis => redis_api.setup(ctx),
     }
 }
 

@@ -152,3 +152,7 @@ test {
 test {
     _ = @import("api/text_utils.zig");
 }
+
+test {
+    _ = @import("net/resp2.zig");
+}

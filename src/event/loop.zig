@@ -8,6 +8,7 @@ const ws_client = @import("../net/ws_client.zig");
 const timers_mod = @import("timers.zig");
 const worker_mod = @import("../worker/worker.zig");
 const pg_client = @import("../net/pg_client.zig");
+const redis_client = @import("../net/redis_client.zig");
 const ffi_api = @import("../api/ffi.zig");
 // C2: async FS completions drain here (Promise settlements on the JS thread).
 const fs_mod = @import("../api/fs.zig");
@@ -105,6 +106,7 @@ pub const EventLoop = struct {
         if (async_fetch.pending.load(.acquire) > 0) return true;
         if (ws_client.pending.load(.acquire) > 0) return true;
         if (pg_client.pending.load(.acquire) > 0) return true;
+        if (redis_client.pending.load(.acquire) > 0) return true;
         if (ffi_api.pending.load(.acquire) > 0) return true;
         if (ffi_api.bridge_pending.load(.acquire) > 0) return true;
         // C2: in-flight async FS jobs keep the process alive (else

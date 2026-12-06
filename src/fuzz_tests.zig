@@ -26,6 +26,7 @@ const Fuzzers = .{
     .router = @import("api/router_fuzz.zig"),
     .binary_native = @import("api/binary_native_fuzz.zig"),
     .text_utils = @import("api/text_utils_fuzz.zig"),
+    .resp2 = @import("net/resp2_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.
