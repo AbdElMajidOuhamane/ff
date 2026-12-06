@@ -555,6 +555,25 @@ pub fn setup(ctx: ?*c.Context) void {
 
     const tf_ctor = c.newCFunction2(ctx, transformConstructor, "TransformStream", 1, c.JS_CFUNC_constructor, 0);
     _ = c.definePropertyValueStr(ctx, global, "TransformStream", tf_ctor, c.PROP_C_W_E);
+
+    const qs_js =
+        \\(() => {
+        \\  function CountQueuingStrategy(init) {
+        \\    if (!init || init.highWaterMark === undefined) throw new TypeError('highWaterMark required');
+        \\    this.highWaterMark = Number(init.highWaterMark);
+        \\  }
+        \\  CountQueuingStrategy.prototype.size = function() { return 1; };
+        \\  function ByteLengthQueuingStrategy(init) {
+        \\    if (!init || init.highWaterMark === undefined) throw new TypeError('highWaterMark required');
+        \\    this.highWaterMark = Number(init.highWaterMark);
+        \\  }
+        \\  ByteLengthQueuingStrategy.prototype.size = function(chunk) { return chunk.byteLength; };
+        \\  globalThis.CountQueuingStrategy = CountQueuingStrategy;
+        \\  globalThis.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
+        \\})();
+    ;
+    const qs_res = c.eval(ctx, qs_js.ptr, qs_js.len, "<qs>", c.EVAL_TYPE_GLOBAL);
+    c.freeValue(ctx, qs_res);
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────

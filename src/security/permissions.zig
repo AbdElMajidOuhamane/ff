@@ -1124,4 +1124,7 @@ test "Config.isAllowed and Config.revoke across all categories" {
         cfg.revoke(k);
         try std.testing.expect(!cfg.isAllowed(k));
     }
+
+    var bare = try Config.parse(arena.allocator(), &.{ "--allow-read", "--allow-write", "--allow-env", "--allow-run" });
+    try std.testing.expect(bare.isAllowed(.read) and bare.isAllowed(.write) and bare.isAllowed(.env) and bare.isAllowed(.run));
 }

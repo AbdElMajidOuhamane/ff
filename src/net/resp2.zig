@@ -349,6 +349,32 @@ test "parseUrl valid and invalid cases" {
     try std.testing.expectEqualStrings("onlypass", url3.password.?);
     try std.testing.expectEqual(@as(u8, 15), url3.db);
 
+    const url4 = try parseUrl("redis://onlypass@127.0.0.1/2?foo=bar");
+    try std.testing.expectEqualStrings("onlypass", url4.password.?);
+    try std.testing.expectEqual(@as(u8, 2), url4.db);
+
+    const url5 = try parseUrl("redis://127.0.0.1?foo=bar");
+    try std.testing.expectEqualStrings("127.0.0.1", url5.host);
+
+    var long_host: [268]u8 = undefined;
+    @memcpy(long_host[0..8], "redis://");
+    @memset(long_host[8..], 'a');
+    var long_auth: [278]u8 = undefined;
+    @memcpy(long_auth[0..8], "redis://");
+    @memset(long_auth[8..268], 'x');
+    @memcpy(long_auth[268..], "@127.0.0.1");
+    try std.testing.expectError(error.HostTooLong, parseUrl(&long_host));
+    try std.testing.expectError(error.AuthTooLong, parseUrl(&long_auth));
+    var long_user_pass: [283]u8 = undefined;
+    @memcpy(long_user_pass[0..13], "redis://user:");
+    @memset(long_user_pass[13..273], 'p');
+    @memcpy(long_user_pass[273..], "@127.0.0.1");
+    try std.testing.expectError(error.AuthTooLong, parseUrl(&long_user_pass));
+    try std.testing.expectError(error.InvalidUrl, parseUrl("redis://[::1"));
+    try std.testing.expectError(error.InvalidUrl, parseUrl("redis://[::1]x"));
+    try std.testing.expectError(error.InvalidPort, parseUrl("redis://[::1]:"));
+    try std.testing.expectError(error.InvalidPort, parseUrl("redis://127.0.0.1:"));
+
     try std.testing.expectError(error.InvalidScheme, parseUrl("http://127.0.0.1"));
     try std.testing.expectError(error.EmptyHost, parseUrl("redis://"));
     try std.testing.expectError(error.InvalidPort, parseUrl("redis://127.0.0.1:0"));
@@ -361,6 +387,7 @@ test "encodeCommand produces exact RESP2 wire bytes" {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
 
+    try std.testing.expectError(error.ArrayTooLarge, encodeCommand(&buf, std.testing.allocator, &.{}));
     try encodeCommand(&buf, std.testing.allocator, &.{ "SET", "mykey", "hello\r\nworld" });
     try std.testing.expectEqualStrings(
         "*3\r\n$3\r\nSET\r\n$5\r\nmykey\r\n$12\r\nhello\r\nworld\r\n",

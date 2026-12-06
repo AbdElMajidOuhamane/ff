@@ -8,6 +8,7 @@ const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
 const loop_mod = @import("../event/loop.zig");
 const http_native = @import("../net/http_native.zig");
+const web_events = @import("web_events.zig");
 const gpa = std.heap.smp_allocator;
 const http = std.http;
 
@@ -59,11 +60,27 @@ pub fn attachServerToSignal(ctx: ?*c.Context, sig_val: c.Value) bool {
 }
 
 fn makeAbortError(ctx: ?*c.Context, name: []const u8, msg: []const u8) c.Value {
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const dom_ex_ctor = c.getPropertyStr(ctx, global, "DOMException");
+    defer c.freeValue(ctx, dom_ex_ctor);
+    if (c.isFunction(ctx, dom_ex_ctor) != 0) {
+        var args = [_]c.Value{ zigStringToJS(ctx, msg), zigStringToJS(ctx, name) };
+        defer c.freeValue(ctx, args[0]);
+        defer c.freeValue(ctx, args[1]);
+        const ex = c.callConstructor(ctx, dom_ex_ctor, 2, &args);
+        if (c.isException(ex) == 0) return ex;
+        c.freeValue(ctx, c.getException(ctx));
+    }
     const err = c.newError(ctx);
     if (c.isException(err) != 0) return err;
     _ = c.definePropertyValueStr(ctx, err, "name", zigStringToJS(ctx, name), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, err, "message", zigStringToJS(ctx, msg), c.PROP_C_W_E);
     return err;
+}
+
+fn abortSignalIllegalCtor(ctx: ?*c.Context, _: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    return c.throwTypeError(ctx, "Illegal constructor");
 }
 
 fn newAbortSignalObject(ctx: ?*c.Context) ?struct { obj: c.Value, data: *AbortSignalData } {
@@ -81,9 +98,15 @@ fn newAbortSignalObject(ctx: ?*c.Context) ?struct { obj: c.Value, data: *AbortSi
     return .{ .obj = obj, .data = data };
 }
 
-pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Value) void {
-    const data = getAbortSignalData(ctx, sig_obj) orelse return;
-    if (data.aborted) return;
+pub const MAX_ABORT_DEPENDENTS: usize = 256;
+
+fn markOneSignalAborted(
+    ctx: ?*c.Context,
+    sig_obj: c.Value,
+    reason: c.Value,
+) bool {
+    const data = getAbortSignalData(ctx, sig_obj) orelse return false;
+    if (data.aborted) return false;
     data.aborted = true;
 
     if (data.self_timer_slot >= 0) {
@@ -92,16 +115,9 @@ pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Valu
         if (loop_mod.timer_mgr) |tm| tm.clear(ts);
     }
 
-    const reason = if (c.isUndefined(reason_arg) != 0)
-        makeAbortError(ctx, "AbortError", "The operation was aborted")
-    else
-        c.dupValue(ctx, reason_arg);
-    defer c.freeValue(ctx, reason);
-
     _ = c.definePropertyValueStr(ctx, sig_obj, "aborted", c.JS_TRUE, c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, sig_obj, "reason", c.dupValue(ctx, reason), c.PROP_C_W_E);
 
-    // 1. Cancel any attached in-flight fetch slots immediately.
     var fmask = data.fetch_mask;
     data.fetch_mask = 0;
     while (fmask != 0) {
@@ -110,9 +126,6 @@ pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Valu
         async_fetch.abortSlot(ctx, s, data.fetch_gens[s], reason);
     }
 
-    // 2. Cancel any attached timers. Only clear if the slot still has the
-    // generation captured at attach time; otherwise the original timer has
-    // already fired and the slot belongs to somebody else.
     for (0..2) |w| {
         var tmask = data.timer_mask[w];
         data.timer_mask[w] = 0;
@@ -128,18 +141,85 @@ pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Valu
         }
     }
 
-    // 3. Close HTTP server if attached via http.serve({ signal }).
     if (data.close_server) {
         data.close_server = false;
         http_native.closeServer();
     }
+    return true;
+}
 
-    // 4. Dispatch abort event to onabort and addEventListener listeners.
-    const ev = c.newObject(ctx);
+fn markAbortIterative(
+    ctx: ?*c.Context,
+    root: c.Value,
+    reason: c.Value,
+    queue: *[MAX_ABORT_DEPENDENTS]c.Value,
+    out_len: *usize,
+) void {
+    var head: usize = 0;
+    var tail: usize = 0;
+    if (!markOneSignalAborted(ctx, root, reason)) {
+        out_len.* = 0;
+        return;
+    }
+    queue[tail] = c.dupValue(ctx, root);
+    tail += 1;
+
+    while (head < tail) {
+        std.debug.assert(head < tail);
+        std.debug.assert(tail <= MAX_ABORT_DEPENDENTS);
+        const cur = queue[head];
+        head += 1;
+
+        const deps = c.getPropertyStr(ctx, cur, "_dependents");
+        defer c.freeValue(ctx, deps);
+        if (c.isArray(ctx, deps) == 0) continue;
+
+        const len_val = c.getPropertyStr(ctx, deps, "length");
+        defer c.freeValue(ctx, len_val);
+        var len: i32 = 0;
+        if (c.toInt32(ctx, &len, len_val) == 0 and len > 0) {
+            var i: u32 = 0;
+            while (i < @as(u32, @intCast(len))) : (i += 1) {
+                if (tail >= MAX_ABORT_DEPENDENTS) break;
+                const dep = c.getPropertyUint32(ctx, deps, i);
+                if (markOneSignalAborted(ctx, dep, reason)) {
+                    queue[tail] = dep;
+                    tail += 1;
+                } else {
+                    c.freeValue(ctx, dep);
+                }
+            }
+        }
+        _ = c.definePropertyValueStr(ctx, cur, "_dependents", c.JS_UNDEFINED, c.PROP_C_W_E);
+    }
+    std.debug.assert(head == tail);
+    out_len.* = tail;
+}
+
+fn dispatchAbortEventOnSignal(ctx: ?*c.Context, sig_obj: c.Value) void {
+    const ev = blk: {
+        const global = c.getGlobalObject(ctx);
+        defer c.freeValue(ctx, global);
+        const ev_ctor = c.getPropertyStr(ctx, global, "Event");
+        defer c.freeValue(ctx, ev_ctor);
+        if (c.isFunction(ctx, ev_ctor) != 0) {
+            var ev_args = [_]c.Value{zigStringToJS(ctx, "abort")};
+            defer c.freeValue(ctx, ev_args[0]);
+            const inst = c.callConstructor(ctx, ev_ctor, 1, &ev_args);
+            if (c.isException(inst) == 0) break :blk inst;
+            c.freeValue(ctx, c.getException(ctx));
+        }
+        const obj = c.newObject(ctx);
+        _ = c.definePropertyValueStr(ctx, obj, "type", zigStringToJS(ctx, "abort"), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, obj, "bubbles", c.JS_FALSE, c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, obj, "cancelable", c.JS_FALSE, c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, obj, "composed", c.JS_FALSE, c.PROP_C_W_E);
+        break :blk obj;
+    };
     defer c.freeValue(ctx, ev);
-    _ = c.definePropertyValueStr(ctx, ev, "type", zigStringToJS(ctx, "abort"), c.PROP_C_W_E);
-    _ = c.definePropertyValueStr(ctx, ev, "target", c.dupValue(ctx, sig_obj), c.PROP_C_W_E);
-    _ = c.definePropertyValueStr(ctx, ev, "currentTarget", c.dupValue(ctx, sig_obj), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, ev, "_trusted", c.JS_TRUE, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+    _ = c.setPropertyStr(ctx, ev, "target", c.dupValue(ctx, sig_obj));
+    _ = c.setPropertyStr(ctx, ev, "currentTarget", c.dupValue(ctx, sig_obj));
 
     const onabort = c.getPropertyStr(ctx, sig_obj, "_onabort");
     defer c.freeValue(ctx, onabort);
@@ -168,6 +248,26 @@ pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Valu
             }
         }
         _ = c.definePropertyValueStr(ctx, sig_obj, "_listeners", c.JS_UNDEFINED, c.PROP_C_W_E);
+    }
+    _ = c.setPropertyStr(ctx, ev, "currentTarget", c.JS_NULL);
+}
+
+pub fn triggerAbortSignal(ctx: ?*c.Context, sig_obj: c.Value, reason_arg: c.Value) void {
+    const data = getAbortSignalData(ctx, sig_obj) orelse return;
+    if (data.aborted) return;
+
+    const reason = if (c.isUndefined(reason_arg) != 0)
+        makeAbortError(ctx, "AbortError", "The operation was aborted")
+    else
+        c.dupValue(ctx, reason_arg);
+    defer c.freeValue(ctx, reason);
+
+    var queue: [MAX_ABORT_DEPENDENTS]c.Value = undefined;
+    var queue_len: usize = 0;
+    defer for (queue[0..queue_len]) |v| c.freeValue(ctx, v);
+    markAbortIterative(ctx, sig_obj, reason, &queue, &queue_len);
+    for (queue[0..queue_len]) |sig| {
+        dispatchAbortEventOnSignal(ctx, sig);
     }
 }
 
@@ -299,6 +399,62 @@ fn signalStaticTimeout(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
     // hold the process open after fetch settles; attaching onabort/addEventListener
     // upgrades it to referenced.
     tm.unrefSlot(@intCast(slot));
+    return created.obj;
+}
+
+fn signalStaticAny(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 1) return c.throwTypeError(ctx, "AbortSignal.any requires an iterable of AbortSignals");
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const array_ctor = c.getPropertyStr(ctx, global, "Array");
+    defer c.freeValue(ctx, array_ctor);
+    const from_fn = c.getPropertyStr(ctx, array_ctor, "from");
+    defer c.freeValue(ctx, from_fn);
+    var from_args = [_]c.Value{argv[0]};
+    const arr = c.call(ctx, from_fn, array_ctor, 1, &from_args);
+    if (c.isException(arr) != 0) return arr;
+    defer c.freeValue(ctx, arr);
+
+    const len_val = c.getPropertyStr(ctx, arr, "length");
+    defer c.freeValue(ctx, len_val);
+    var len_i32: i32 = 0;
+    if (c.toInt32(ctx, &len_i32, len_val) != 0 or len_i32 < 0) {
+        return c.throwTypeError(ctx, "AbortSignal.any: invalid iterable");
+    }
+    const len: u32 = @intCast(len_i32);
+
+    const created = newAbortSignalObject(ctx) orelse return c.throwOutOfMemory(ctx);
+    for (0..len) |i| {
+        const sig_i = c.getPropertyUint32(ctx, arr, @intCast(i));
+        defer c.freeValue(ctx, sig_i);
+        const sdata = getAbortSignalData(ctx, sig_i) orelse {
+            c.freeValue(ctx, created.obj);
+            return c.throwTypeError(ctx, "AbortSignal.any: all elements must be AbortSignal instances");
+        };
+        if (sdata.aborted) {
+            const reason = c.getPropertyStr(ctx, sig_i, "reason");
+            defer c.freeValue(ctx, reason);
+            triggerAbortSignal(ctx, created.obj, reason);
+            return created.obj;
+        }
+    }
+
+    for (0..len) |i| {
+        const sig_i = c.getPropertyUint32(ctx, arr, @intCast(i));
+        defer c.freeValue(ctx, sig_i);
+        var deps = c.getPropertyStr(ctx, sig_i, "_dependents");
+        if (c.isArray(ctx, deps) == 0) {
+            c.freeValue(ctx, deps);
+            deps = c.newArray(ctx);
+            _ = c.definePropertyValueStr(ctx, sig_i, "_dependents", c.dupValue(ctx, deps), c.PROP_C_W_E);
+        }
+        defer c.freeValue(ctx, deps);
+        const push_fn = c.getPropertyStr(ctx, deps, "push");
+        defer c.freeValue(ctx, push_fn);
+        var pargs = [_]c.Value{created.obj};
+        const pr = c.call(ctx, push_fn, deps, 1, &pargs);
+        c.freeValue(ctx, pr);
+    }
     return created.obj;
 }
 
@@ -707,16 +863,20 @@ pub fn setup(ctx: ?*c.Context) void {
     const set_onabort = c.newCFunction(ctx, signalSetOnabort, "set onabort", 1);
     _ = c.definePropertyGetSet(ctx, sig_proto, onabort_atom, get_onabort, set_onabort, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     c.freeAtom(ctx, onabort_atom);
-    c.setClassProto(ctx, abort_signal_class_id, sig_proto);
+    web_events.setToStringTag(ctx, sig_proto, "AbortSignal");
 
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);
 
-    const sig_ctor = c.newObject(ctx);
+    const sig_ctor = c.newCFunction2(ctx, abortSignalIllegalCtor, "AbortSignal", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, sig_ctor, sig_proto);
+    c.setClassProto(ctx, abort_signal_class_id, sig_proto);
     const abort_static = c.newCFunction(ctx, signalStaticAbort, "abort", 1);
     _ = c.definePropertyValueStr(ctx, sig_ctor, "abort", abort_static, c.PROP_C_W_E);
     const timeout_static = c.newCFunction(ctx, signalStaticTimeout, "timeout", 1);
     _ = c.definePropertyValueStr(ctx, sig_ctor, "timeout", timeout_static, c.PROP_C_W_E);
+    const any_static = c.newCFunction(ctx, signalStaticAny, "any", 1);
+    _ = c.definePropertyValueStr(ctx, sig_ctor, "any", any_static, c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, global, "AbortSignal", sig_ctor, c.PROP_C_W_E);
 
     const ctrl_ctor = c.newCFunction2(ctx, abortControllerConstructor, "AbortController", 0, c.JS_CFUNC_constructor, 0);

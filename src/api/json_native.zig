@@ -1219,11 +1219,12 @@ test "json_native: SIMD boundary lengths, fallbacks, boxed primitives, BigInt, t
         \\try { JSON.parse(); } catch (e) { p0 = true; }
         \\const o = {}; o.self = o;
         \\try { JSON.stringify(o); } catch (e) { circ = true; }
-        \\`${p0}:${circ}:${JSON.stringify(undefined)}:${JSON.parse('{"a":1}').a}`;
+        \\const toJsonUndef = { a: { toJSON() { return undefined; } }, b: 2 };
+        \\`${p0}:${circ}:${JSON.stringify(undefined)}:${JSON.stringify(toJsonUndef)}:${JSON.parse('{"a":1}').a}`;
     ;
     const res2 = c.eval(ctx, js2.ptr, js2.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, res2);
     const s2 = c.toCString(ctx, res2).?;
     defer c.freeCString(ctx, s2);
-    try std.testing.expectEqualStrings("true:true:undefined:1", std.mem.span(s2));
+    try std.testing.expectEqualStrings("true:true:undefined:{\"b\":2}:1", std.mem.span(s2));
 }

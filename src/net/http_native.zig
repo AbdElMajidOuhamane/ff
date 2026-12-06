@@ -4371,13 +4371,14 @@ test "TigerStyle StaticSlotPool, ensureTables(20000), write_pool, body_pool, and
     for (acquired) |s| pool.release(s);
     try std.testing.expectEqual(@as(usize, 0), pool.inUseCount());
 
-    // Scale startup SoA tables to 20,000 connections and exercise high slot IDs.
+    // Scale startup SoA tables up (exercising arena re-init) and then to 20,000.
+    try ensureTables(16);
     try ensureTables(20_000);
     defer ensureTables(DEFAULT_MAX_CONN) catch {};
     try std.testing.expectEqual(@as(usize, 20_000), max_conn);
     try std.testing.expectEqual(@as(usize, 20_000), states.len);
 
-    // write_pool: acquire, reuse on same slot, pointer lookup, and release.
+    // write_pool: acquire, reuse on same slot, pointer lookup, exhaust fallback, and release.
     const w_id: usize = 19_999;
     const wb1 = acquireWriteBuf(w_id).?;
     try std.testing.expectEqual(@as(usize, 1), write_pool.inUseCount());
@@ -4387,7 +4388,12 @@ test "TigerStyle StaticSlotPool, ensureTables(20000), write_pool, body_pool, and
     releaseWriteBuf(w_id);
     try std.testing.expectEqual(@as(usize, 0), write_pool.inUseCount());
 
-    // body_pool: acquire, release, and heap-spill fallback when exhausted.
+    for (0..MAX_WRITE_BUFS) |s| try std.testing.expect(acquireWriteBuf(s) != null);
+    buildResponse(MAX_WRITE_BUFS, 200, "ok");
+    try std.testing.expectEqual(@as(usize, 0), write_lens[MAX_WRITE_BUFS]);
+    for (0..MAX_WRITE_BUFS) |s| releaseWriteBuf(s);
+
+    // body_pool: acquire, release, and heap-spill fallback + reuse when exhausted.
     const b_id: usize = 19_998;
     const staged = stageBodyBytes(b_id, "pooled-body").?;
     try std.testing.expectEqualStrings("pooled-body", staged);
@@ -4399,8 +4405,10 @@ test "TigerStyle StaticSlotPool, ensureTables(20000), write_pool, body_pool, and
         try std.testing.expect(acquireBodyBuf(s) != null);
     }
     try std.testing.expectEqual(MAX_BODY_BUFS, body_pool.inUseCount());
-    const fb = stageBodyBytes(MAX_BODY_BUFS, "fallback-body").?;
-    try std.testing.expectEqualStrings("fallback-body", fb);
+    const fb = stageBodyBytes(MAX_BODY_BUFS, "fallback-body-longer").?;
+    try std.testing.expectEqualStrings("fallback-body-longer", fb);
+    const fb2 = stageBodyBytes(MAX_BODY_BUFS, "shorter").?;
+    try std.testing.expectEqualStrings("shorter", fb2);
     try std.testing.expect(cflags[MAX_BODY_BUFS].body_from_heap);
     freeBodySpill(MAX_BODY_BUFS);
     cflags[MAX_BODY_BUFS].body_from_heap = false;

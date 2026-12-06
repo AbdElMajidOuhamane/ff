@@ -47,6 +47,49 @@ const tcp_api = @import("../net/tcp_api.zig");
 var boot_arena: std.heap.ArenaAllocator = undefined;
 var boot_inited: bool = false;
 
+const SabHeader = extern struct {
+    refs: std.atomic.Value(u32),
+    total_len: usize,
+};
+
+fn sabAlloc(_: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const total = std.math.add(usize, hdr_size, size) catch return null;
+    const mem = gpa.alignedAlloc(u8, .@"16", total) catch return null;
+    @memset(mem, 0);
+    const hdr: *SabHeader = @ptrCast(@alignCast(mem.ptr));
+    hdr.* = .{
+        .refs = std.atomic.Value(u32).init(1),
+        .total_len = total,
+    };
+    return mem.ptr + hdr_size;
+}
+
+fn sabDup(_: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const base: [*]u8 = @as([*]u8, @ptrCast(p)) - hdr_size;
+    const hdr: *SabHeader = @ptrCast(@alignCast(base));
+    _ = hdr.refs.fetchAdd(1, .acq_rel);
+}
+
+fn sabFree(_: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const base: [*]u8 = @as([*]u8, @ptrCast(p)) - hdr_size;
+    const hdr: *SabHeader = @ptrCast(@alignCast(base));
+    if (hdr.refs.fetchSub(1, .acq_rel) == 1) {
+        gpa.free(@as([*]align(16) u8, @alignCast(base))[0..hdr.total_len]);
+    }
+}
+
+const sab_functions = qjs.SharedArrayBufferFunctions{
+    .sab_alloc = sabAlloc,
+    .sab_free = sabFree,
+    .sab_dup = sabDup,
+    .sab_opaque = null,
+};
+
 pub fn getEventLoop() ?*EventLoop {
     const rt = g_runtime orelse return null;
     return rt.ensureEventLoop() catch return null;
@@ -231,6 +274,7 @@ pub const Runtime = struct {
         const lim = limits.get();
 
         const rt = qjs.newRuntime() orelse return error.InitFailed;
+        qjs.setSharedArrayBufferFunctions(rt, &sab_functions);
         // Invariant (quickjs-ng PR #1700): thread native stack reservation is at
         // least 2 * stack_bytes, ensuring QuickJS triggers RangeError before native
         // stack exhaustion (SIGSEGV/SIGBUS).
@@ -519,13 +563,41 @@ pub const Runtime = struct {
         return qjs.newFloat64(ctx, ms);
     }
 
+    fn reportErrorCallback(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        if (argc >= 1) {
+            const msg_val = if (qjs.isObject(argv[0]) != 0) blk: {
+                const m = qjs.getPropertyStr(ctx, argv[0], "message");
+                if (qjs.isUndefined(m) == 0) break :blk m;
+                qjs.freeValue(ctx, m);
+                break :blk qjs.toString(ctx, argv[0]);
+            } else qjs.toString(ctx, argv[0]);
+            defer qjs.freeValue(ctx, msg_val);
+            if (qjs.toCString(ctx, msg_val)) |cstr| {
+                defer qjs.freeCString(ctx, cstr);
+                std.debug.print("reportError: {s}\n", .{std.mem.span(cstr)});
+            }
+        }
+        return qjs.JS_UNDEFINED;
+    }
+
     fn setupPerformance(ctx: ?*qjs.Context) void {
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);
         const perf = qjs.newObject(ctx);
         const now_fn = qjs.newCFunction(ctx, performanceNow, "now", 0);
         _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+        var ts_now: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
+        const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
+        _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
         _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
+
+        const nav = qjs.newObject(ctx);
+        _ = qjs.definePropertyValueStr(ctx, nav, "userAgent", qjs.newStringLen(ctx, "fairyfly/0.4.0", 14), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "navigator", nav, qjs.PROP_C_W_E);
+
+        const rep_fn = qjs.newCFunction(ctx, reportErrorCallback, "reportError", 1);
+        _ = qjs.definePropertyValueStr(ctx, global, "reportError", rep_fn, qjs.PROP_C_W_E);
     }
 
     fn microtaskJob(ctx: ?*qjs.Context, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {

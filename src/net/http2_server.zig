@@ -1327,4 +1327,40 @@ test "h2 appendReqHeader handles pseudo-headers, regular headers, and 64 KiB cap
     // 5. Subsequent append while tooLargeHeaders is a no-op
     appendReqHeader(st, "x-after-cap", "ignored");
     try std.testing.expect(st.p.req_hdrs == null);
+
+    // 6. Re-init capacity frees prior arena cleanly + error/stream paths
+    try http_native.ensureTables(32);
+    defer http_native.ensureTables(http_native.DEFAULT_MAX_CONN) catch {};
+    try initCapacity(32);
+    try std.testing.expectEqual(@as(usize, 32), sessions.len);
+
+    var s0: Session = .{};
+    try std.testing.expect(s0.allocStream(1) != null);
+    resetStream(&s0, 1);
+    try std.testing.expect(s0.findStream(1) == null);
+
+    // Exhaust stream slots
+    var sid: i32 = 3;
+    while (s0.allocStream(sid) != null) : (sid += 2) {}
+    try std.testing.expect(s0.allocStream(sid + 2) == null);
+
+    // Trigger dispatchRequest 413 / 431 / 503 branches
+    sessions[0] = &s0;
+    defer sessions[0] = null;
+    if (s0.findStream(3)) |st3| {
+        st3.f.complete = true;
+        st3.f.too_large = true;
+        dispatchRequest(0, 3);
+    }
+    if (s0.findStream(5)) |st5| {
+        st5.f.complete = true;
+        st5.f.too_large_headers = true;
+        dispatchRequest(0, 5);
+    }
+    if (s0.findStream(7)) |st7| {
+        st7.f.complete = true;
+        st7.f.internal_error = true;
+        dispatchRequest(0, 7);
+    }
+    s0.output.deinit(gpa);
 }

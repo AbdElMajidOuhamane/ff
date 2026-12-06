@@ -333,11 +333,17 @@ test "binary_native: SIMD alignments 0..48 and error paths" {
         \\const noNeedle = a.indexOfBytes();
         \\const fromIdx = j.indexOfBytes('be', 3);
         \\const u16Hex = Uint8Array.prototype.toHex.call(new Uint16Array([0x0102]));
-        \\`${errHex}:${errOdd}:${errB64}:${empty.length}:${a.toHex()}:${b.toBase64()}:${j.length}:${idx}:${sidx}:${e0.toHex()}:${e0.toBase64()}:${Uint8Array.fromHex('').length}:${Uint8Array.fromBase64('').length}:${invErrs}:${noNeedle}:${fromIdx}:${u16Hex.length}`;
+        \\const upperHex = Uint8Array.fromHex('DEADBEEF');
+        \\const bigU8 = new Uint8Array(3000);
+        \\bigU8.fill(0xab);
+        \\const bigHex = Uint8Array.fromHex(bigU8.toHex());
+        \\const bigB64 = Uint8Array.fromBase64(bigU8.toBase64());
+        \\const bigCat = Uint8Array.concat([bigHex, bigB64]);
+        \\`${errHex}:${errOdd}:${errB64}:${empty.length}:${a.toHex()}:${b.toBase64()}:${j.length}:${idx}:${sidx}:${e0.toHex()}:${e0.toBase64()}:${Uint8Array.fromHex('').length}:${Uint8Array.fromBase64('').length}:${invErrs}:${noNeedle}:${fromIdx}:${u16Hex.length}:${upperHex.length}:${bigCat.length}`;
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, res);
     const s = c.toCString(ctx, res).?;
     defer c.freeCString(ctx, s);
-    try std.testing.expectEqualStrings("true:true:true:0:deadbeef:AQID:7:2:1:::0:0:7:-1:-1:4", std.mem.span(s));
+    try std.testing.expectEqualStrings("true:true:true:0:deadbeef:AQID:7:2:1:::0:0:7:-1:-1:4:4:6000", std.mem.span(s));
 }

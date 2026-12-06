@@ -23,6 +23,7 @@ const compression_api = @import("../api/compression.zig");
 const router_api = @import("../api/router.zig");
 const text_utils = @import("../api/text_utils.zig");
 const redis_api = @import("../api/redis.zig");
+const web_events = @import("../api/web_events.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -53,6 +54,7 @@ pub const ApiId = enum(u5) {
     router,
     text_utils,
     redis,
+    web_events,
 };
 
 const Entry = struct {
@@ -86,6 +88,8 @@ const ENTRIES = [_]Entry{
     .{ .name = "URLSearchParams", .api = .url, .needs_loop = false },
     .{ .name = "TextEncoder", .api = .text_encoding, .needs_loop = false },
     .{ .name = "TextDecoder", .api = .text_encoding, .needs_loop = false },
+    .{ .name = "TextEncoderStream", .api = .text_encoding, .needs_loop = false },
+    .{ .name = "TextDecoderStream", .api = .text_encoding, .needs_loop = false },
     .{ .name = "fetch", .api = .fetch, .needs_loop = true },
     .{ .name = "AbortController", .api = .fetch, .needs_loop = true },
     .{ .name = "AbortSignal", .api = .fetch, .needs_loop = true },
@@ -93,6 +97,8 @@ const ENTRIES = [_]Entry{
     .{ .name = "permissions", .api = .permissions, .needs_loop = false },
     .{ .name = "WritableStream", .api = .writable_stream, .needs_loop = false },
     .{ .name = "TransformStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "CountQueuingStrategy", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "ByteLengthQueuingStrategy", .api = .writable_stream, .needs_loop = false },
     .{ .name = "CompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "DecompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "Router", .api = .router, .needs_loop = false },
@@ -100,6 +106,10 @@ const ENTRIES = [_]Entry{
     .{ .name = "escapeHtml", .api = .text_utils, .needs_loop = false },
     .{ .name = "redis", .api = .redis, .needs_loop = true },
     .{ .name = "Redis", .api = .redis, .needs_loop = true },
+    .{ .name = "DOMException", .api = .web_events, .needs_loop = false },
+    .{ .name = "Event", .api = .web_events, .needs_loop = false },
+    .{ .name = "CustomEvent", .api = .web_events, .needs_loop = false },
+    .{ .name = "EventTarget", .api = .web_events, .needs_loop = false },
 };
 
 comptime {
@@ -153,6 +163,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .router => router_api.setup(ctx),
         .text_utils => text_utils.setup(ctx),
         .redis => redis_api.setup(ctx),
+        .web_events => web_events.setup(ctx),
     }
 }
 

@@ -179,7 +179,7 @@ fn formDataAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     if (c.isObject(argv[1]) != 0) {
         if (blob_mod.dataFromJS(ctx, argv[1])) |b| {
             var fbuf: [256]u8 = undefined;
-            var fname: []const u8 = "";
+            var fname: []const u8 = b.fileName();
             var fheld: ?ExtractedStr = null;
             if (argc > 2 and c.isString(argv[2]) != 0) {
                 if (extractStringAuto(ctx, argv[2], &fbuf)) |f| {
@@ -212,7 +212,7 @@ fn formDataSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Val
     if (c.isObject(argv[1]) != 0) {
         if (blob_mod.dataFromJS(ctx, argv[1])) |b| {
             fd.deleteAll(n.slice);
-            fd.appendFile(n.slice, b.bytes(), "", b.mimeType());
+            fd.appendFile(n.slice, b.bytes(), b.fileName(), b.mimeType());
             return c.JS_UNDEFINED;
         }
     }
@@ -267,8 +267,16 @@ fn formDataDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     return c.JS_UNDEFINED;
 }
 
+fn arrayToIterator(ctx: ?*c.Context, arr: c.Value) c.Value {
+    defer c.freeValue(ctx, arr);
+    const values_fn = c.getPropertyStr(ctx, arr, "values");
+    if (c.isException(values_fn) != 0) return values_fn;
+    defer c.freeValue(ctx, values_fn);
+    return c.call(ctx, values_fn, arr, 0, null);
+}
+
 fn formDataEntries(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const fd = extractFormData(ctx, this_val) orelse return c.newArray(ctx);
+    const fd = extractFormData(ctx, this_val) orelse return arrayToIterator(ctx, c.newArray(ctx));
     const pairs_arr = c.newArray(ctx);
     for (fd.entries.items, 0..) |e, i| {
         const inner = c.newArray(ctx);
@@ -276,25 +284,25 @@ fn formDataEntries(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value
         _ = c.definePropertyValueUint32(ctx, inner, 1, entryValueToJS(ctx, fd, e), c.PROP_C_W_E);
         _ = c.definePropertyValueUint32(ctx, pairs_arr, @intCast(i), inner, c.PROP_C_W_E);
     }
-    return pairs_arr;
+    return arrayToIterator(ctx, pairs_arr);
 }
 
 fn formDataKeys(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const fd = extractFormData(ctx, this_val) orelse return c.newArray(ctx);
+    const fd = extractFormData(ctx, this_val) orelse return arrayToIterator(ctx, c.newArray(ctx));
     const arr = c.newArray(ctx);
     for (fd.entries.items, 0..) |e, i| {
         _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), zigStringToJS(ctx, fd.nameOf(e)), c.PROP_C_W_E);
     }
-    return arr;
+    return arrayToIterator(ctx, arr);
 }
 
 fn formDataValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const fd = extractFormData(ctx, this_val) orelse return c.newArray(ctx);
+    const fd = extractFormData(ctx, this_val) orelse return arrayToIterator(ctx, c.newArray(ctx));
     const arr = c.newArray(ctx);
     for (fd.entries.items, 0..) |e, i| {
         _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), entryValueToJS(ctx, fd, e), c.PROP_C_W_E);
     }
-    return arr;
+    return arrayToIterator(ctx, arr);
 }
 
 fn formDataForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -366,10 +374,21 @@ pub fn setup(ctx: ?*c.Context) void {
         const fn_val = c.newCFunction(ctx, m.func, m.name, m.len);
         _ = c.definePropertyValueStr(ctx, proto, m.name, fn_val, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
     }
-    c.setClassProto(ctx, formdata_class_id, proto);
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);
+    const sym_obj = c.getPropertyStr(ctx, global, "Symbol");
+    defer c.freeValue(ctx, sym_obj);
+    const sym_iter = c.getPropertyStr(ctx, sym_obj, "iterator");
+    defer c.freeValue(ctx, sym_iter);
+    const sym_atom = c.valueToAtom(ctx, sym_iter);
+    defer c.freeAtom(ctx, sym_atom);
+    const entries_fn = c.getPropertyStr(ctx, proto, "entries");
+    _ = c.definePropertyValue(ctx, proto, sym_atom, entries_fn, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+
+    c.setClassProto(ctx, formdata_class_id, c.dupValue(ctx, proto));
     const ctor = c.newCFunction2(ctx, &formDataConstructor, "FormData", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, ctor, proto);
+    c.freeValue(ctx, proto);
     _ = c.definePropertyValueStr(ctx, global, "FormData", ctor, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
 }
 

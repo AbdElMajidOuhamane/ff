@@ -1,0 +1,422 @@
+{
+  "wptRoot": "/tmp/wpt",
+  "ffBin": "/Users/majid/Desktop/allPro/back/fairyfly/zig-out/bin/ff",
+  "grandPct": "93.7",
+  "grandSubPassed": 13897,
+  "grandSubTotal": 14825,
+  "summary": [
+    {
+      "suite": "dom/abort",
+      "files": 4,
+      "filesPassed": 3,
+      "subTotal": 22,
+      "subPassed": 21,
+      "subFailed": 1,
+      "pct": "95.5"
+    },
+    {
+      "suite": "dom/events",
+      "files": 9,
+      "filesPassed": 6,
+      "subTotal": 41,
+      "subPassed": 37,
+      "subFailed": 4,
+      "pct": "90.2"
+    },
+    {
+      "suite": "encoding",
+      "files": 37,
+      "filesPassed": 18,
+      "subTotal": 11747,
+      "subPassed": 11232,
+      "subFailed": 515,
+      "pct": "95.6"
+    },
+    {
+      "suite": "compression",
+      "files": 20,
+      "filesPassed": 4,
+      "subTotal": 284,
+      "subPassed": 172,
+      "subFailed": 112,
+      "pct": "60.6"
+    },
+    {
+      "suite": "streams/queuing-strategies",
+      "files": 0,
+      "filesPassed": 0,
+      "subTotal": 0,
+      "subPassed": 0,
+      "subFailed": 0,
+      "pct": "0.0"
+    },
+    {
+      "suite": "FileAPI/blob",
+      "files": 11,
+      "filesPassed": 7,
+      "subTotal": 286,
+      "subPassed": 244,
+      "subFailed": 42,
+      "pct": "85.3"
+    },
+    {
+      "suite": "FileAPI/file",
+      "files": 6,
+      "filesPassed": 1,
+      "subTotal": 106,
+      "subPassed": 52,
+      "subFailed": 54,
+      "pct": "49.1"
+    },
+    {
+      "suite": "url",
+      "files": 23,
+      "filesPassed": 13,
+      "subTotal": 2192,
+      "subPassed": 2004,
+      "subFailed": 188,
+      "pct": "91.4"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "files": 12,
+      "filesPassed": 4,
+      "subTotal": 147,
+      "subPassed": 135,
+      "subFailed": 12,
+      "pct": "91.8"
+    }
+  ],
+  "failures": [
+    {
+      "suite": "dom/abort",
+      "file": "dom/abort/abort-signal-any.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "dom/events",
+      "file": "dom/events/AddEventListenerOptions-passive.any.js",
+      "reason": "returnValue should be ignored if-and-only-if the passive option is true: assert_equals: Incorrect defaultPrevented for options: undefined expected true but got false"
+    },
+    {
+      "suite": "dom/events",
+      "file": "dom/events/Event-constructors.any.js",
+      "reason": "Event-constructors 3: assert_equals: expected (undefined) undefined but got (number) 0"
+    },
+    {
+      "suite": "dom/events",
+      "file": "dom/events/EventTarget-removeEventListener.any.js",
+      "reason": "removing a null event listener should succeed: not a function"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/encodeInto.any.js",
+      "reason": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 0, filler 0: not a function"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/idlharness.any.js",
+      "reason": "idl_test setup: promise_test: Unhandled rejection with value: object \"Error fetching /interfaces/encoding.idl.\""
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/iso-2022-jp-decoder.any.js",
+      "reason": "iso-2022-jp decoder: Katakana ESC, multibyte ESC, character: assert_equals: expected \"\\ufffd佩\" but got \"\\ufffd\\ufffd\""
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/legacy-mb-schinese/gb18030/gb18030-decoder.any.js",
+      "reason": "gb18030 decoder: euro: assert_equals: expected \"€\" but got \"\\ufffd\""
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/legacy-mb-schinese/gbk/gbk-decoder.any.js",
+      "reason": "gbk pointer: 6432: assert_equals: expected 8364 but got 65533"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/replacement-encodings.any.js",
+      "reason": "csiso2022kr - non-empty input decodes to one replacement character.: promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/backpressure.any.js",
+      "reason": "write() should not complete until read relieves backpressure for TextDecoderStream: assert_array_equals: write should happen after read expected property 0 to be \"paused\" but got \"write\" (expected array [\"paused\", \"read\", \"write\"] got [\"write\", \"paused\", \"read\"])"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/decode-bad-chunks.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/decode-incomplete-input.any.js",
+      "reason": "crash/exit=1: Uncaught (in promise): TypeError: The encoded data was not valid\n    at pipeThrough (native)\n    at <anonymous> (<input>:48:40)\n    at apply (native)\n    at <anonymous> (<input>:2869:68)\n    at <anony"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/decode-non-utf8.any.js",
+      "reason": "crash/exit=1: Uncaught (in promise): TypeError: The encoded data was not valid\n    at close (native)\n    at <anonymous> (<input>:75:33)\n    at apply (native)\n    at <anonymous> (<input>:2869:68)\n    at <anonymous> "
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/decode-utf8.any.js",
+      "reason": "eval: TypeError: not a function"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/streams/encode-bad-chunks.any.js",
+      "reason": "a chunk that cannot be converted to a string should error the streams: cannot read property 'then' of undefined"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-arguments.any.js",
+      "reason": "TextDecoder decode() with array buffer detached during arg conversion: TextDecoder.decode requires ArrayBuffer or ArrayBufferView input"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-copy.any.js",
+      "reason": "Modify buffer after passing it in (SharedArrayBuffer): not a function"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-eof.any.js",
+      "reason": "TextDecoder end-of-queue handling: assert_equals: expected \"\\ufffd\" but got \"\\ufffd\\ufffd\""
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-fatal.any.js",
+      "reason": "Error seen with fatal does not prevent future decodes: TextDecoder.decode requires ArrayBuffer or ArrayBufferView input"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-mistakes.any.js",
+      "reason": "Concatenating two ISO-2022-JP outputs is not always valid: The encoded data was not valid"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/textdecoder-streaming.any.js",
+      "reason": "Streaming decode: utf-8, 1 byte window (SharedArrayBuffer): not a function"
+    },
+    {
+      "suite": "encoding",
+      "file": "encoding/unsupported-encodings.any.js",
+      "reason": "UTF-7 should not be supported: promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-bad-chunks.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-including-empty-chunk.any.js",
+      "reason": "the result of compressing [,Hello,Hello] with brotli should be 'HelloHello': promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-large-flush-output.any.js",
+      "reason": "brotli compression with large flush output: promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-multiple-chunks.any.js",
+      "reason": "compressing 2 chunks with brotli should work: promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-output-length.any.js",
+      "reason": "the length of deflate data should be shorter than that of the original data: assert_less_than: output should be smaller expected a number less than 9 but got 17"
+    },
+    {
+      "suite": "compression",
+      "file": "compression/compression-stream.any.js",
+      "reason": "deflate small amount data should be reinflated back to its origin: assert_array_equals: value should match lengths differ, expected array object \"[object ArrayBuffer]\" length undefined, got object \"78,111,116,32,70,111,117,110,100\" length 9"
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-bad-chunks.any.js",
+      "reason": "chunk of type undefined should error the stream for deflate: promise_test: Unhandled rejection with value: object \"TypeError: cannot read property 'then' of undefined\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-brotli-large-window.tentative.any.js",
+      "reason": "DecompressionStream should support brotli large window: promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-buffersource.any.js",
+      "reason": "chunk of type DataView should work for deflate: promise_test: Unhandled rejection with value: object \"TypeError: DecompressionStream: invalid compressed data\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-correct-input.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-corrupt-input.any.js",
+      "reason": "format 'deflate' field FLG should be error for 157: assert_equals: result should match expected \"error\" but got \"success\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-empty-input.any.js",
+      "reason": "decompressing brotli empty input should work: promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-extra-input.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-split-chunk.any.js",
+      "reason": "decompressing splitted chunk into pieces of size 1 should work in brotli: promise_test: Unhandled rejection with value: object \"TypeError: Unsupported compression format\""
+    },
+    {
+      "suite": "compression",
+      "file": "compression/decompression-uint8array-output.any.js",
+      "reason": "crash/exit=0: "
+    },
+    {
+      "suite": "compression",
+      "file": "compression/idlharness.https.any.js",
+      "reason": "idl_test setup: promise_test: Unhandled rejection with value: object \"Error fetching /interfaces/compression.idl.\""
+    },
+    {
+      "suite": "FileAPI/blob",
+      "file": "FileAPI/blob/Blob-constructor-detached-buffer.any.js",
+      "reason": "Blob from a detached ArrayBufferView should be empty: promise_test: Unhandled rejection with value: object \"ReferenceError: MessageChannel is not defined\""
+    },
+    {
+      "suite": "FileAPI/blob",
+      "file": "FileAPI/blob/Blob-constructor.any.js",
+      "reason": "Passing non-objects, Dates and RegExps for blobParts should throw a TypeError.: assert_throws_js: Should throw for argument object \"Sun Dec 06 2026 13:09:49 GMT+0000\". function \"function() {\n      new Blob(arg);\n    }\" did not throw"
+    },
+    {
+      "suite": "FileAPI/blob",
+      "file": "FileAPI/blob/Blob-slice.any.js",
+      "reason": "Slicing test: slice (1,1).: assert_equals: expected 2 but got 3"
+    },
+    {
+      "suite": "FileAPI/blob",
+      "file": "FileAPI/blob/Blob-textStream.any.js",
+      "reason": "textStream method existence: assert_true: textStream exists on Blob.prototype expected true got false"
+    },
+    {
+      "suite": "FileAPI/file",
+      "file": "FileAPI/file/File-constructor.any.js",
+      "reason": "Bits argument: object that throws: assert_throws_js: Constructor should propagate exceptions function \"() => new File([to_string_throws], 'name.txt')\" did not throw"
+    },
+    {
+      "suite": "FileAPI/file",
+      "file": "FileAPI/file/send-file-formdata-controls.any.js",
+      "reason": "Upload file-for-upload-in-form-NUL-[\u0000].txt (ASCII) in fetch with FormData: assert_greater_than: file-for-upload-in-form-NUL-[\u0000].txt: multipart form data must have at least 3 lines: \"Not Found\" expected a number greater than 2 but got 1"
+    },
+    {
+      "suite": "FileAPI/file",
+      "file": "FileAPI/file/send-file-formdata-punctuation.any.js",
+      "reason": "Upload file-for-upload-in-form-QUOTATION-MARK-[\"].txt (ASCII) in fetch with FormData: assert_greater_than: file-for-upload-in-form-QUOTATION-MARK-[\"].txt: multipart form data must have at least 3 lines: \"Not Found\" expected a number greater than 2 but got 1"
+    },
+    {
+      "suite": "FileAPI/file",
+      "file": "FileAPI/file/send-file-formdata-utf-8.any.js",
+      "reason": "Upload file-for-upload-in-form.txt (ASCII) in fetch with FormData: assert_greater_than: file-for-upload-in-form.txt: multipart form data must have at least 3 lines: \"Not Found\" expected a number greater than 2 but got 1"
+    },
+    {
+      "suite": "FileAPI/file",
+      "file": "FileAPI/file/send-file-formdata.any.js",
+      "reason": "Upload file-for-upload-in-form.txt (ASCII) in fetch with FormData: assert_greater_than: file-for-upload-in-form.txt: multipart form data must have at least 3 lines: \"Not Found\" expected a number greater than 2 but got 1"
+    },
+    {
+      "suite": "url",
+      "file": "url/historical.any.js",
+      "reason": "searchParams on location object: assert_false: location object should not have a searchParams attribute expected false got true"
+    },
+    {
+      "suite": "url",
+      "file": "url/idlharness.any.js",
+      "reason": "idl_test setup: promise_test: Unhandled rejection with value: object \"Error fetching /interfaces/url.idl.\""
+    },
+    {
+      "suite": "url",
+      "file": "url/url-constructor.any.js",
+      "reason": "Parsing: <http://é@é> without base: assert_equals: href expected \"http://%C3%A9@xn--9ca/\" but got \"http://%C3%A9@é/\""
+    },
+    {
+      "suite": "url",
+      "file": "url/url-origin.any.js",
+      "reason": "Origin parsing: <http://é@é> without base: assert_equals: origin expected \"http://xn--9ca\" but got \"http://é\""
+    },
+    {
+      "suite": "url",
+      "file": "url/url-searchparams.any.js",
+      "reason": "URL.searchParams and URL.search setters, update propagation: assert_equals: expected \"%3Fa=b&c=d\" but got \"a=b&c=d\""
+    },
+    {
+      "suite": "url",
+      "file": "url/url-setters-lone-surrogates.any.js",
+      "reason": "Setting host to a value with lone surrogates: assert_equals: href expected \"http://example.net/\" but got \"http://exa\\ufffd\\ufffdmple.com/\""
+    },
+    {
+      "suite": "url",
+      "file": "url/url-setters.any.js",
+      "reason": "URL: Setting <https://x/>.host = 'ß' IDNA Nontransitional_Processing: assert_equals: expected \"https://xn--zca/\" but got \"https://ß/\""
+    },
+    {
+      "suite": "url",
+      "file": "url/urlsearchparams-constructor.any.js",
+      "reason": "Construct with 2 unpaired surrogates (no trailing): assert_array_equals: expected property 1 to be \"3\" but got \"1\" (expected array [\"\\ufffdx\", \"3\"] got [\"\\ufffdx\", \"1\"])"
+    },
+    {
+      "suite": "url",
+      "file": "url/urlsearchparams-delete.any.js",
+      "reason": "Changing the query of a URL with an opaque path with trailing spaces: assert_equals: expected \"space   %20\" but got \"space    \""
+    },
+    {
+      "suite": "url",
+      "file": "url/urlsearchparams-foreach.any.js",
+      "reason": "For-of Check: assert_array_equals: expected property 0 to be \"y\" but got \"b\" (expected array [\"y\", \"2\"] got [\"b\", \"2\"])"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/builtin-function-properties.any.js",
+      "reason": "Getter property enumeration order of \"length\" and \"name\": assert_own_property: expected property \"size\" missing"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/class-string-iterator-prototype-object.any.js",
+      "reason": "@@toStringTag exists with the appropriate descriptor: assert_equals: value expected \"URLSearchParams Iterator\" but got \"Array Iterator\""
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/es-exceptions/DOMException-constructor-and-prototype.any.js",
+      "reason": "existence and property descriptor of DOMException: assert_false: get expected false got true"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.js",
+      "reason": "new DOMexception(\"msg\", \"NoDataAllowedError\"): assert_equals: Should have matching legacy code from error names table expected 0 but got 6"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/es-exceptions/DOMException-stack-accessor.any.js",
+      "reason": "Error.prototype.stack setter ignores Error.prototype itself: Error.prototype.stack setter called on the home object"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/global-immutable-prototype.any.js",
+      "reason": "Setting to a different prototype: assert_throws_js: function \"() => {\n      Object.setPrototypeOf(object, {});\n    }\" did not throw"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/global-object-implicit-this-value.any.js",
+      "reason": "eval: ReferenceError: addEventListener is not defined"
+    },
+    {
+      "suite": "webidl/ecmascript-binding",
+      "file": "webidl/ecmascript-binding/no-regexp-special-casing.any.js",
+      "reason": "Conversion to a dictionary works: ErrorEvent is not defined"
+    }
+  ]
+}

@@ -56,6 +56,7 @@ pub fn compressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) !
 
 pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) ![]u8 {
     assert(input.len <= MAX_OUTPUT_BYTES);
+    if (input.len == 0) return error.InvalidCompressedData;
     var out: std.Io.Writer.Allocating = try .initCapacity(alloc, 4096);
     errdefer out.deinit();
 
@@ -68,6 +69,7 @@ pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8)
         var dec: flate.Decompress = .init(&in_reader, container, &.{});
         _ = dec.reader.streamRemaining(&out.writer) catch return error.InvalidCompressedData;
     }
+    if (in_reader.seek < input.len) return error.InvalidCompressedData;
 
     if (out.written().len > MAX_OUTPUT_BYTES) return error.OutputTooLarge;
     return try out.toOwnedSlice();
@@ -131,11 +133,12 @@ const DecompressCtx = struct {
     }
 };
 
-fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value, scratch: *?[]u8) ?[]const u8 {
+fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
     var ab_len: usize = 0;
     if (c.getUint8Array(ctx, &ab_len, chunk)) |ptr| {
-        return ptr[0..ab_len];
+        return if (ab_len == 0) "" else ptr[0..ab_len];
     }
+    if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
     var byte_offset: usize = 0;
     var byte_len: usize = 0;
     var bpe: usize = 0;
@@ -144,21 +147,17 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value, scratch: *?[]u8) ?[]const
         defer c.freeValue(ctx, ab_val);
         var total_len: usize = 0;
         if (c.getArrayBuffer(ctx, &total_len, ab_val)) |ptr| {
-            return ptr[byte_offset .. byte_offset + byte_len];
+            return if (byte_len == 0) "" else ptr[byte_offset .. byte_offset + byte_len];
         }
     } else {
-        const exc = c.getException(ctx);
-        c.freeValue(ctx, exc);
+        c.freeValue(ctx, c.getException(ctx));
     }
     if (c.getArrayBuffer(ctx, &ab_len, chunk)) |ptr| {
-        return ptr[0..ab_len];
+        return if (ab_len == 0) "" else ptr[0..ab_len];
     }
-    var slen: usize = 0;
-    const cstr = c.toCStringLen(ctx, &slen, chunk) orelse return null;
-    defer c.freeCString(ctx, cstr);
-    const copy = gpa.dupe(u8, cstr[0..slen]) catch return null;
-    scratch.* = copy;
-    return copy;
+    if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+    _ = c.throwTypeError(ctx, "Chunk must be a BufferSource");
+    return null;
 }
 
 fn pushUint8ArrayChunk(ctx: ?*c.Context, r_slot: u16, bytes: []const u8) bool {
@@ -178,9 +177,7 @@ fn compressWriteHook(
     const cc: *CompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
     if (cc.finished) return false;
 
-    var owned: ?[]u8 = null;
-    defer if (owned) |o| gpa.free(o);
-    const bytes = extractChunkBytes(ctx, chunk, &owned) orelse return false;
+    const bytes = extractChunkBytes(ctx, chunk) orelse return false;
 
     cc.comp.writer.writeAll(bytes) catch {
         _ = c.throwInternalError(ctx, "Compression failed");
@@ -242,9 +239,7 @@ fn decompressWriteHook(
     const dc: *DecompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
     if (dc.finished) return false;
 
-    var owned: ?[]u8 = null;
-    defer if (owned) |o| gpa.free(o);
-    const bytes = extractChunkBytes(ctx, chunk, &owned) orelse return false;
+    const bytes = extractChunkBytes(ctx, chunk) orelse return false;
 
     if (dc.in_buf.items.len + bytes.len > MAX_OUTPUT_BYTES) {
         _ = c.throwRangeError(ctx, "DecompressionStream input exceeds 64 MiB limit");
@@ -273,19 +268,16 @@ fn decompressCloseHook(
         return true;
     }
 
-    const out = decompressBytes(gpa, dc.fmt, dc.in_buf.items) catch |err| switch (err) {
-        error.OutOfMemory => {
-            _ = c.throwOutOfMemory(ctx);
-            return false;
-        },
-        error.OutputTooLarge => {
-            _ = c.throwRangeError(ctx, "DecompressionStream output exceeds 64 MiB limit");
-            return false;
-        },
-        else => {
-            _ = c.throwTypeError(ctx, "DecompressionStream: invalid compressed data");
-            return false;
-        },
+    const out = decompressBytes(gpa, dc.fmt, dc.in_buf.items) catch |err| {
+        switch (err) {
+            error.OutOfMemory => _ = c.throwOutOfMemory(ctx),
+            error.OutputTooLarge => _ = c.throwRangeError(ctx, "DecompressionStream output exceeds 64 MiB limit"),
+            else => _ = c.throwTypeError(ctx, "DecompressionStream: invalid compressed data"),
+        }
+        const exc = c.getException(ctx);
+        rs.errorStream(ctx, readable_slot, exc);
+        _ = c.throw(ctx, exc);
+        return false;
     };
     defer gpa.free(out);
 
@@ -438,7 +430,7 @@ test "compression: empty input, >64KiB multi-block, corrupt formats, and JS inva
         \\w.write(new Uint8Array([65, 66, 67]));
         \\w.write(new Uint16Array([0x4445]));
         \\w.write(new Uint8Array([70, 71]).buffer);
-        \\w.write('HIJ'.repeat(200));
+        \\w.write(new Uint8Array(600).fill(72));
         \\w.close();
         \\const cr = cs.readable.getReader();
         \\const ds = new DecompressionStream('gzip');
@@ -471,7 +463,7 @@ test "compression: empty input, >64KiB multi-block, corrupt formats, and JS inva
         \\const csDone = new CompressionStream('gzip');
         \\const csDoneW = csDone.writable.getWriter();
         \\csDoneW.close();
-        \\csDoneW.write('late').catch(() => {});
+        \\csDoneW.write(new Uint8Array([1])).catch(() => {});
         \\bad && noArgC && noArgD && badD;
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);

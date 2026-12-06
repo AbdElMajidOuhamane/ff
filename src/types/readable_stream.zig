@@ -147,6 +147,26 @@ pub fn closeStream(ctx: ?*c.Context, idx: u16) void {
     }
 }
 
+pub fn errorStream(ctx: ?*c.Context, idx: u16, err_val: c.Value) void {
+    if (idx >= MAX_STREAMS or st_state[idx] == .free or st_state[idx] == .errored) return;
+    if (c.isUndefined(st_error[idx]) == 0) {
+        c.freeValue(ctx, st_error[idx]);
+    }
+    st_error[idx] = c.dupValue(ctx, err_val);
+    st_state[idx] = .errored;
+
+    while (st_r_len[idx] > 0) {
+        const pr = st_readers[idx][st_r_head[idx]];
+        st_r_head[idx] = (st_r_head[idx] + 1) % MAX_PENDING_READERS;
+        st_r_len[idx] -= 1;
+        defer c.freeValue(ctx, pr.resolve);
+        defer c.freeValue(ctx, pr.reject);
+
+        var r_argv = [_]c.Value{st_error[idx]};
+        _ = c.call(ctx, pr.reject, c.JS_UNDEFINED, 1, &r_argv);
+    }
+}
+
 pub fn pushChunk(ctx: ?*c.Context, idx: u16, val: c.Value) bool {
     if (idx >= MAX_STREAMS or st_state[idx] != .readable) return false;
 
@@ -696,6 +716,48 @@ pub fn setup(ctx: *c.Context) void {
     const ctor = c.newCFunction2(ctx, streamConstructor, "ReadableStream", 1, c.JS_CFUNC_constructor, 0);
     _ = c.definePropertyValueStr(ctx, ctor, "prototype", c.dupValue(ctx, proto), c.PROP_CONFIGURABLE);
     _ = c.definePropertyValueStr(ctx, global, "ReadableStream", ctor, c.PROP_C_W_E);
+
+    const ext_js =
+        \\(() => {
+        \\  const p = ReadableStream.prototype;
+        \\  p.values = function() {
+        \\    const self = this;
+        \\    const r = self.getReader();
+        \\    return {
+        \\      next() { void self; return r.read().then(v => { if (v.done) r.releaseLock(); return v; }, e => { r.releaseLock(); throw e; }); },
+        \\      return() { void self; r.releaseLock(); return Promise.resolve({ done: true, value: undefined }); },
+        \\      [Symbol.asyncIterator]() { return this; }
+        \\    };
+        \\  };
+        \\  p[Symbol.asyncIterator] = p.values;
+        \\  p.tee = function() {
+        \\    const self = this;
+        \\    const reader = self.getReader();
+        \\    let c1, c2, closed = false, reading = false;
+        \\    function pull() {
+        \\      void self;
+        \\      if (reading || closed) return;
+        \\      reading = true;
+        \\      reader.read().then(r => {
+        \\        reading = false;
+        \\        if (r.done) { if (!closed) { closed = true; c1.close(); c2.close(); } return; }
+        \\        c1.enqueue(r.value);
+        \\        c2.enqueue(r.value);
+        \\        pull();
+        \\      }, e => {
+        \\        reading = false;
+        \\        if (!closed) { closed = true; c1.error(e); c2.error(e); }
+        \\      });
+        \\    }
+        \\    return [
+        \\      new ReadableStream({ start(c) { c1 = c; }, pull, cancel() { void self; if (!closed) { closed = true; return reader.cancel(); } } }),
+        \\      new ReadableStream({ start(c) { c2 = c; }, pull, cancel() { void self; if (!closed) { closed = true; return reader.cancel(); } } }),
+        \\    ];
+        \\  };
+        \\})();
+    ;
+    const ext_res = c.eval(ctx, ext_js.ptr, ext_js.len, "<rs-ext>", c.EVAL_TYPE_GLOBAL);
+    c.freeValue(ctx, ext_res);
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────

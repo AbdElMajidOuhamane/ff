@@ -258,6 +258,7 @@ pub const newAtom = qjs_c.JS_NewAtom;
 pub const newAtomUInt32 = qjs_c.JS_NewAtomUInt32;
 pub const dupAtom = qjs_c.JS_DupAtom;
 pub const freeAtom = qjs_c.JS_FreeAtom;
+pub const freeAtomRT = qjs_c.JS_FreeAtomRT;
 pub const atomToValue = qjs_c.JS_AtomToValue;
 pub const atomToString = qjs_c.JS_AtomToString;
 pub const atomToCStringLen = qjs_c.JS_AtomToCStringLen;
@@ -367,6 +368,7 @@ pub const setPropertyFunctionList = qjs_c.JS_SetPropertyFunctionList;
 pub const setInterruptHandler = qjs_c.JS_SetInterruptHandler;
 
 // ─── SharedArrayBuffer ──────────────────────────────────────────
+pub const SharedArrayBufferFunctions = qjs_c.JSSharedArrayBufferFunctions;
 pub const setSharedArrayBufferFunctions = qjs_c.JS_SetSharedArrayBufferFunctions;
 
 // ─── Bytecode write/read ────────────────────────────────────────

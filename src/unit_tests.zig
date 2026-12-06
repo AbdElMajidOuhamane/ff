@@ -156,3 +156,19 @@ test {
 test {
     _ = @import("net/resp2.zig");
 }
+
+test {
+    _ = @import("api/web_events.zig");
+}
+
+test {
+    _ = @import("api/text_encoding.zig");
+}
+
+test {
+    _ = @import("api/encoding_tables.zig");
+}
+
+test {
+    _ = @import("api/whatwg_url.zig");
+}
