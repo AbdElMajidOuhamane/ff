@@ -73,6 +73,7 @@ const Scanner = struct {
     prev_word: []const u8 = "",
     prev_kw_start: usize = 0,
     pending_class: bool = false,
+    in_case: bool = false,
     ternary_depth: u16 = 0,
     stack: [MAX_NEST_DEPTH]ContextKind = undefined,
     depth: usize = 0,
@@ -383,6 +384,7 @@ const Scanner = struct {
             const kw = classifyKeyword(word);
             if (!self.handleKeyword(start, kw)) {
                 if (kw == .kw_class) self.pending_class = true;
+                if (std.mem.eql(u8, word, "case")) self.in_case = true;
                 if (kw == .kw_export or kw == .kw_import or kw == .kw_declare) {
                     self.prev_kw_start = start;
                 }
@@ -430,6 +432,7 @@ const Scanner = struct {
             },
             ';' => {
                 self.ternary_depth = 0;
+                self.in_case = false;
                 self.prev_tok = .semi;
             },
             ',' => self.prev_tok = .comma,
@@ -463,6 +466,11 @@ const Scanner = struct {
                 }
             },
             ':' => {
+                if (self.in_case) {
+                    self.in_case = false;
+                    self.prev_tok = .colon;
+                    return;
+                }
                 if (self.ternary_depth > 0) {
                     self.ternary_depth -= 1;
                     self.prev_tok = .colon;
@@ -625,4 +633,20 @@ test "stripTypesInPlace handles object type literals in as assertions" {
     try std.testing.expect(std.mem.indexOf(u8, &src, "url: string") == null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "a: number") == null);
     try std.testing.expect(std.mem.indexOf(u8, &src, ").url;") != null);
+}
+
+test "stripTypesInPlace preserves switch case colons" {
+    var src = (
+        \\function f(cmd: string): number {
+        \\  switch (cmd) {
+        \\    case "help": return 1;
+        \\    case FOO: return 2;
+        \\    default: return 3;
+        \\  }
+        \\}
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "case \"help\": return 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "case FOO: return 2;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "default: return 3;") != null);
 }
