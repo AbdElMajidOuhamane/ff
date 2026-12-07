@@ -39,6 +39,7 @@ const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
+const ts_strip = @import("../util/ts_strip.zig");
 const interrupt = @import("interrupt.zig");
 const rstream = @import("../types/readable_stream.zig");
 const cron_api = @import("../api/cron.zig");
@@ -174,17 +175,31 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
     const has_ext = std.mem.lastIndexOfScalar(u8, std.fs.path.basename(resolved), '.') != null;
     var path_z: [:0]u8 = undefined;
     if (has_ext) {
-        path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
-        @memcpy(path_z[0..resolved.len], resolved);
+        if (std.mem.endsWith(u8, resolved, ".js") and !mod.pathExists(gpa, resolved)) {
+            const ts_alt = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved[0 .. resolved.len - 3]}) catch return null;
+            defer gpa.free(ts_alt);
+            const chosen = if (mod.pathExists(gpa, ts_alt)) ts_alt else resolved;
+            path_z = gpa.allocSentinel(u8, chosen.len, 0) catch return null;
+            @memcpy(path_z[0..chosen.len], chosen);
+        } else {
+            path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
+            @memcpy(path_z[0..resolved.len], resolved);
+        }
     } else {
-        // Extensionless import: try P.js, then P/index.js (directory import).
-        // Fall back to P.js so the loader error names a concrete file.
+        const ts_path = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved}) catch return null;
+        defer gpa.free(ts_path);
         const js_path = std.fmt.allocPrint(gpa, "{s}.js", .{resolved}) catch return null;
         defer gpa.free(js_path);
+        const idx_ts = std.fmt.allocPrint(gpa, "{s}/index.ts", .{resolved}) catch return null;
+        defer gpa.free(idx_ts);
         const idx_path = std.fmt.allocPrint(gpa, "{s}/index.js", .{resolved}) catch return null;
         defer gpa.free(idx_path);
-        const chosen: []const u8 = if (mod.pathExists(gpa, js_path))
+        const chosen: []const u8 = if (mod.pathExists(gpa, ts_path))
+            ts_path
+        else if (mod.pathExists(gpa, js_path))
             js_path
+        else if (mod.pathExists(gpa, idx_ts))
+            idx_ts
         else if (mod.pathExists(gpa, idx_path))
             idx_path
         else
@@ -212,6 +227,9 @@ fn moduleLoader(ctx: ?*qjs.Context, module_name: [*c]const u8, opaque_: ?*anyopa
         return null;
     };
     defer gpa.free(src_z);
+    if (ts_strip.isTypeScriptPath(name)) {
+        ts_strip.stripTypesInPlace(src_z[0..src.len]);
+    }
     // FIX: blocking stdout write on every module load is Debug-only.
     // In release it stalls the loader path for zero user benefit.
     if (builtin.mode == .debug) {
@@ -665,14 +683,23 @@ pub const Runtime = struct {
     // script parsing fails — import/export cannot parse as a script. The cost
     // is one extra parse for modules, zero for scripts, and only at startup.
     pub fn evalModule(self: *Runtime, source: []const u8, filename: [:0]const u8) bool {
-        const forced_module = std.mem.endsWith(u8, filename, ".mjs");
+        var stripped_heap: ?[:0]u8 = null;
+        defer if (stripped_heap) |h| gpa.free(h);
+        const effective_src: []const u8 = if (ts_strip.isTypeScriptPath(filename)) blk: {
+            const copy = gpa.dupeSentinel(u8, source, 0) catch return false;
+            ts_strip.stripTypesInPlace(copy[0..source.len]);
+            stripped_heap = copy;
+            break :blk copy[0..source.len];
+        } else source;
+
+        const forced_module = std.mem.endsWith(u8, filename, ".mjs") or std.mem.endsWith(u8, filename, ".mts");
         var is_module = forced_module;
         var flags: c_int = if (forced_module) qjs.EVAL_TYPE_MODULE else qjs.EVAL_TYPE_GLOBAL;
 
         var fun = qjs.eval(
             self.ctx,
-            source.ptr,
-            source.len,
+            effective_src.ptr,
+            effective_src.len,
             filename.ptr,
             flags | qjs.EVAL_FLAG_COMPILE_ONLY,
         );
@@ -683,8 +710,8 @@ pub const Runtime = struct {
             flags = qjs.EVAL_TYPE_MODULE;
             fun = qjs.eval(
                 self.ctx,
-                source.ptr,
-                source.len,
+                effective_src.ptr,
+                effective_src.len,
                 filename.ptr,
                 flags | qjs.EVAL_FLAG_COMPILE_ONLY,
             );

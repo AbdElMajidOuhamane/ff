@@ -2,6 +2,7 @@ const std = @import("std");
 const cli = @import("../util/cli.zig");
 const engine = @import("../engine/engine.zig");
 const qjs = @import("../engine/quickjs_shim.zig");
+const ts_strip = @import("../util/ts_strip.zig");
 
 // ff compile <file.js> [-o out.ffbc] — JS -> bytecode (source stripped).
 // Run back with: ff <file.ffbc> (loader detects .ffbc magic).
@@ -43,8 +44,11 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         cli.failWithHint("cannot open '{s}': {s}", .{ in_path, cli.fileErrText(err) }, "check the path and try again", .{});
     };
     defer allocator.free(js);
-    const src: [:0]const u8 = try allocator.dupeSentinel(u8, js, 0);
+    const src: [:0]u8 = try allocator.dupeSentinel(u8, js, 0);
     defer allocator.free(src);
+    if (ts_strip.isTypeScriptPath(in_path)) {
+        ts_strip.stripTypesInPlace(src[0..js.len]);
+    }
 
     const runtime = try engine.Runtime.init(init.minimal.args);
     defer {
