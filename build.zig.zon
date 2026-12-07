@@ -36,7 +36,8 @@
         // mitchellh/libxev base: 9ce8e8e6ff89e583258a7f8e7adeeeaeae8611bf.
         // Trust the Fairyfly maintainer for this patch; commit/hash pins bound updates.
         .libxev = .{
-            .path = "../libxev",
+            .url = "https://github.com/AbdElMajidOuhamane/libxev/archive/c9318e966ec9548c870ec53bb61532e30217d96d.tar.gz",
+            .hash = "libxev-0.0.0-86vtc0kQFADdCBL3N4J5Gcd1nNxXY0zh5s0UwuAugjGh",
         },
     },
     .paths = .{
