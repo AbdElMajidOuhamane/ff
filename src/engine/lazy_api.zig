@@ -24,6 +24,11 @@ const router_api = @import("../api/router.zig");
 const text_utils = @import("../api/text_utils.zig");
 const redis_api = @import("../api/redis.zig");
 const web_events = @import("../api/web_events.zig");
+const jwt = @import("../api/jwt.zig");
+const s3 = @import("../api/s3.zig");
+const schema = @import("../api/schema.zig");
+const web_store = @import("../api/web_store.zig");
+const logger = @import("../api/logger.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -55,6 +60,11 @@ pub const ApiId = enum(u5) {
     text_utils,
     redis,
     web_events,
+    jwt,
+    s3,
+    schema,
+    web_store,
+    logger,
 };
 
 const Entry = struct {
@@ -110,6 +120,15 @@ const ENTRIES = [_]Entry{
     .{ .name = "Event", .api = .web_events, .needs_loop = false },
     .{ .name = "CustomEvent", .api = .web_events, .needs_loop = false },
     .{ .name = "EventTarget", .api = .web_events, .needs_loop = false },
+    .{ .name = "jwt", .api = .jwt, .needs_loop = false },
+    .{ .name = "S3Client", .api = .s3, .needs_loop = false },
+    .{ .name = "validate", .api = .schema, .needs_loop = false },
+    .{ .name = "Schema", .api = .schema, .needs_loop = false },
+    .{ .name = "cookies", .api = .web_store, .needs_loop = false },
+    .{ .name = "Cache", .api = .web_store, .needs_loop = false },
+    .{ .name = "RateLimiter", .api = .web_store, .needs_loop = false },
+    .{ .name = "log", .api = .logger, .needs_loop = false },
+    .{ .name = "Logger", .api = .logger, .needs_loop = false },
 };
 
 comptime {
@@ -164,6 +183,11 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .text_utils => text_utils.setup(ctx),
         .redis => redis_api.setup(ctx),
         .web_events => web_events.setup(ctx),
+        .jwt => jwt.setup(ctx),
+        .s3 => s3.setup(ctx),
+        .schema => schema.setup(ctx),
+        .web_store => web_store.setup(ctx),
+        .logger => logger.setup(ctx),
     }
 }
 

@@ -171,4 +171,10 @@ test {
 
 test {
     _ = @import("api/whatwg_url.zig");
+    _ = @import("util/ts_strip.zig");
+    _ = @import("api/jwt.zig");
+    _ = @import("api/s3.zig");
+    _ = @import("api/schema.zig");
+    _ = @import("api/web_store.zig");
+    _ = @import("api/logger.zig");
 }
