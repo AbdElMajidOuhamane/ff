@@ -107,6 +107,19 @@ parsing for handlers with arity >= 4 allocates a pooled `HeadersData`,
 request bodies above 4 KB spill to the heap, response bodies above 64 KB
 spill to the heap, and every HTTP/2 connection allocates a `Session`.
 
+## Lazy Global API Registry
+
+To keep cold starts fast even with 27 built-in subsystems, `src/engine/lazy_api.zig` registers 50 globals on `globalThis` as lightweight, self-replacing getter/setter accessors backed by a single shared C callback (`magic` index into a `comptime` table):
+
+- **Zero eager setup** — unused APIs allocate no prototypes, C function tables, or sockets at boot.
+- **Deferred event loop** — entries mark `needs_loop: bool`; purely synchronous scripts never even initialize `libxev`.
+- **Self-replacing** — first property read deletes the lazy accessor for that `ApiId`, runs `setup(ctx)` once, sets a bit in a `u32` `initialized_mask`, and installs the real data property so subsequent accesses have zero indirection.
+- **Mock-friendly** — assigning to an uninitialized global (e.g. `globalThis.fetch = mock`) triggers `lazySetter`, replacing the accessor without booting the native subsystem.
+
+## Zero-Dep TypeScript Stripping
+
+Before passing `.ts` or `.mts` source to QuickJS-ng (in both `ff <file.ts>` and `ff compile`), `src/util/ts_strip.zig` performs a single-pass, in-place scan that blanks TypeScript-only syntax (`interface`, `type`, `import type`, `export type`/`interface`, type annotations, generics, `as`, `satisfies`, `?`, `!`) with ASCII spaces, preserving line and column numbers without an external transpiler.
+
 ## Build options
 
 ```sh

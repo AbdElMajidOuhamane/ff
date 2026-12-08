@@ -5,11 +5,11 @@ hidden: "true"
 
 # Documentation
 
-Fairyfly is a fast backend JavaScript runtime — one `ff` binary, batteries
-included (HTTP, fetch, WebSocket, SQLite, Postgres, workers). Scripts and
-ES modules both work — the runtime auto-detects per file.
+Fairyfly is a fast backend JavaScript and TypeScript runtime — one `ff` binary, batteries
+included (HTTP, fetch, WebSocket, SQLite, Postgres, Redis, JWT, S3, Schema, Logger, workers). Scripts, `.ts` files, and
+ES modules all work — the runtime auto-detects per file.
 
-49 pages in five sections. If you're new: read the three getting-started
+56 pages in five sections. If you're new: read the three getting-started
 pages in order, then read [Permissions](/docs/concepts/permissions) before
 your first server — it explains the deny-by-default flags. Keep **Concepts**
 open while you build; it explains *why* the runtime behaves the way it does.
@@ -57,6 +57,7 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | [Environment variables](/docs/guides/env) | Every `FF_` variable, `--env-file`, and `process.env` |
 | [Packages](/docs/guides/packages) | `ff imprint` / `ff sever` for ESM dependencies |
 | [Bytecode](/docs/guides/bytecode) | Ship without source via `ff compile` / `--standalone` |
+| [TypeScript](/docs/guides/typescript) | Native `.ts`/`.mts` execution, type stripping, and `ff compile` |
 | [Testing](/docs/guides/testing) | `ff test` + `test/run.sh` with the `check`/`done` pattern |
 | [Deploy](/docs/guides/deploy) | Build, Docker, `ff start`, smoke-test, production TLS |
 
@@ -85,6 +86,12 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | [Blob and FormData](/docs/api/blobs-formdata) | Binary payloads and HTML forms |
 | [SQLite](/docs/api/sqlite) | `Database` — open, query, write, transactions |
 | [Postgres](/docs/api/postgres) | `SQL`/`sql` — queries, types, errors, transactions |
+| [Redis](/docs/api/redis) | `Redis` — RESP2 client, TTL, hashes, lists, sets, pipelines |
+| [JWT](/docs/api/jwt) | `jwt` — HS256/HS384/HS512 `sign`, `verify`, `decode` |
+| [S3 / Object Storage](/docs/api/s3) | `S3Client` — AWS SigV4 signing, presigned URLs, S3/R2/MinIO ops |
+| [Schema Validation](/docs/api/schema) | `Schema`, `validate` — zero-dep payload validation |
+| [Cookies, Cache & RateLimiter](/docs/api/web-store) | `cookies`, LRU+TTL `Cache`, fixed-window `RateLimiter` |
+| [Structured Logger](/docs/api/logger) | `Logger`, `log` — JSON logs, child bindings, levels |
 | [FFI](/docs/api/ffi) | Load C-ABI shared libraries and call them from JS |
 
 ## Reference
@@ -110,6 +117,13 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | `fs` sync + `*Async` | [API: fs](/docs/api/fs) |
 | `Database` (SQLite) | [API: SQLite](/docs/api/sqlite) |
 | `sql` / `SQL` / `Tx` (Postgres) | [API: Postgres](/docs/api/postgres) |
+| `Redis` / `redis` | [API: Redis](/docs/api/redis) |
+| `jwt` (`sign`, `verify`, `decode`) | [API: JWT](/docs/api/jwt) |
+| `S3Client` (S3 / R2 / MinIO) | [API: S3 / Object Storage](/docs/api/s3) |
+| `Schema` / `validate` | [API: Schema Validation](/docs/api/schema) |
+| `cookies`, `Cache`, `RateLimiter` | [API: Cookies, Cache & RateLimiter](/docs/api/web-store) |
+| `Logger` / `log` | [API: Structured Logger](/docs/api/logger) |
+| Native `.ts` / `.mts` execution | [TypeScript](/docs/guides/typescript) · [Bytecode](/docs/guides/bytecode) |
 | `Worker` | [API: Worker](/docs/api/worker) · [Workers](/docs/guides/workers) |
 | `URL` / `URLSearchParams` | [API: URL](/docs/api/url) |
 | `crypto` (including `bcrypt`), `btoa`, `atob` | [API: crypto](/docs/api/crypto) |
