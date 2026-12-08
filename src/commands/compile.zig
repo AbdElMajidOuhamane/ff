@@ -3,6 +3,7 @@ const cli = @import("../util/cli.zig");
 const engine = @import("../engine/engine.zig");
 const qjs = @import("../engine/quickjs_shim.zig");
 const ts_strip = @import("../util/ts_strip.zig");
+const permissions = @import("../security/permissions.zig");
 
 // ff compile <file.js> [-o out.ffbc] — JS -> bytecode (source stripped).
 // Run back with: ff <file.ffbc> (loader detects .ffbc magic).
@@ -23,6 +24,8 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, a, "--standalone")) {
             standalone = true;
+        } else if (permissions.isPermissionFlag(a)) {
+            // Permission flags apply at runtime; ignore during compile arg parsing.
         } else if (input == null) {
             input = a;
         }
@@ -78,7 +81,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     defer qjs.js_free(runtime.ctx, buf);
 
     if (standalone) {
-        if (std.mem.indexOf(u8, js, "import ") != null or std.mem.indexOf(u8, js, "import(") != null) {
+        if (std.mem.indexOf(u8, src, "import ") != null or std.mem.indexOf(u8, src, "import(") != null) {
             cli.failWithHint("standalone compilation does not support imports yet", .{}, "bundle your application into a single self-contained file first", .{});
         }
         var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
