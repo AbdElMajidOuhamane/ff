@@ -74,7 +74,7 @@ const Scanner = struct {
     prev_kw_start: usize = 0,
     pending_class: bool = false,
     in_case: bool = false,
-    ternary_depth: u16 = 0,
+    ternary_stack: [MAX_NEST_DEPTH + 1]u16 = @splat(0),
     stack: [MAX_NEST_DEPTH]ContextKind = undefined,
     depth: usize = 0,
 
@@ -87,6 +87,7 @@ const Scanner = struct {
         if (self.depth < MAX_NEST_DEPTH) {
             self.stack[self.depth] = kind;
             self.depth += 1;
+            self.ternary_stack[self.depth] = 0;
         }
     }
 
@@ -196,19 +197,89 @@ const Scanner = struct {
         }
     }
 
+    fn skipGenericAngles(self: *Scanner) bool {
+        assert(self.pos < self.buf.len and self.buf[self.pos] == '<');
+        var nest: usize = 0;
+        while (self.pos < self.buf.len) {
+            const b = self.buf[self.pos];
+            if (b == '\'' or b == '"') {
+                self.skipString(b);
+            } else if (b == '`') {
+                self.skipTemplate();
+            } else if (b == '/' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '/') {
+                self.skipLineComment();
+            } else if (b == '/' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '*') {
+                self.skipBlockComment();
+            } else if (b == ';' or b == '\n') {
+                return false;
+            } else if (b == '=' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '>') {
+                self.pos += 2;
+            } else if (b == '<') {
+                nest += 1;
+                self.pos += 1;
+            } else if (b == '>') {
+                nest -= 1;
+                self.pos += 1;
+                if (nest == 0) return true;
+            } else {
+                self.pos += 1;
+            }
+        }
+        return false;
+    }
+
+    fn isTypeBraceLookahead(self: *Scanner) bool {
+        const saved = self.pos;
+        defer self.pos = saved;
+        self.pos += 1;
+        var d: usize = 1;
+        while (self.pos < self.buf.len and d > 0) {
+            const c = self.buf[self.pos];
+            if (c == '\'' or c == '"') {
+                self.skipString(c);
+                continue;
+            }
+            if (c == '`') {
+                self.skipTemplate();
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '/') {
+                self.skipLineComment();
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '*') {
+                self.skipBlockComment();
+                continue;
+            }
+            if (c == '{') d += 1 else if (c == '}') d -= 1;
+            self.pos += 1;
+        }
+        if (d != 0) return false;
+        while (self.pos < self.buf.len and (self.buf[self.pos] == ' ' or self.buf[self.pos] == '\t' or self.buf[self.pos] == '\r' or self.buf[self.pos] == '\n')) {
+            self.pos += 1;
+        }
+        if (self.pos >= self.buf.len) return false;
+        const nxt = self.buf[self.pos];
+        if (nxt == '{' or nxt == '|' or nxt == '&' or nxt == '[') return true;
+        return nxt == '=' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '>';
+    }
+
     fn skipTypeExpr(self: *Scanner, stop_on_eq: bool, stop_on_brace: bool) void {
         var angle_depth: usize = 0;
         var paren_depth: usize = 0;
         var bracket_depth: usize = 0;
         var brace_depth: usize = 0;
+        var expecting_type = true;
         while (self.pos < self.buf.len) {
             const b = self.buf[self.pos];
             if (b == '\'' or b == '"') {
                 self.skipString(b);
+                expecting_type = false;
                 continue;
             }
             if (b == '`') {
                 self.skipTemplate();
+                expecting_type = false;
                 continue;
             }
             if (b == '/' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '/') {
@@ -222,15 +293,23 @@ const Scanner = struct {
             if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
                 if (b == ',' or b == ';' or b == ')' or b == ']') break;
                 if (b == '}') break;
-                if (b == '{' and stop_on_brace) break;
+                if (b == '{' and stop_on_brace) {
+                    if (!expecting_type or !self.isTypeBraceLookahead()) break;
+                }
                 if (b == '=' and self.pos + 1 < self.buf.len and self.buf[self.pos + 1] == '>') {
                     // `=>` inside type expression is a function type unless this is an arrow return type `): T => {`
-                    if (stop_on_eq) break;
+                    if (stop_on_brace) break;
                     self.pos += 2;
+                    expecting_type = true;
                     continue;
                 }
                 if (b == '=' and stop_on_eq) break;
                 if (b == '\n' and !stop_on_eq and !stop_on_brace) break;
+                if (b == '|' or b == '&') {
+                    expecting_type = true;
+                } else if (b != ' ' and b != '\t' and b != '\r' and b != '\n') {
+                    expecting_type = false;
+                }
             }
             switch (b) {
                 '<' => angle_depth += 1,
@@ -402,7 +481,8 @@ const Scanner = struct {
                 const kind: ContextKind = if (self.pending_class or self.prev_tok == .kw_class or self.curCtx() == .class_body) blk: {
                     self.pending_class = false;
                     break :blk .class_body;
-                } else if (self.prev_tok == .rparen or self.prev_tok == .arrow or self.prev_tok == .semi or self.prev_tok == .none or self.prev_tok == .lbrace or self.prev_tok == .rbrace)
+                } else if (self.prev_tok == .rparen or self.prev_tok == .arrow or self.prev_tok == .semi or self.prev_tok == .none or self.prev_tok == .lbrace or self.prev_tok == .rbrace or
+                    (self.prev_tok == .ident and (std.mem.eql(u8, self.prev_word, "try") or std.mem.eql(u8, self.prev_word, "catch") or std.mem.eql(u8, self.prev_word, "else") or std.mem.eql(u8, self.prev_word, "finally") or std.mem.eql(u8, self.prev_word, "do"))))
                     .block
                 else
                     .object_lit;
@@ -431,7 +511,7 @@ const Scanner = struct {
                 self.prev_tok = .rbracket;
             },
             ';' => {
-                self.ternary_depth = 0;
+                self.ternary_stack[self.depth] = 0;
                 self.in_case = false;
                 self.prev_tok = .semi;
             },
@@ -442,11 +522,13 @@ const Scanner = struct {
                     self.prev_tok = .other;
                 } else if (self.pos < self.buf.len and self.buf[self.pos] == '.') {
                     self.prev_tok = .other;
-                } else if (self.curCtx() == .paren_params and self.prev_tok == .ident) {
+                } else if (self.curCtx() == .paren_params and self.prev_tok == .ident and
+                    (self.peekNonWs() == ':' or self.peekNonWs() == ',' or self.peekNonWs() == ')' or self.peekNonWs() == '='))
+                {
                     blankRange(self.buf, start, self.pos);
                     self.prev_tok = .qmark;
                 } else {
-                    self.ternary_depth +|= 1;
+                    self.ternary_stack[self.depth] +|= 1;
                     self.prev_tok = .qmark;
                 }
             },
@@ -466,13 +548,17 @@ const Scanner = struct {
                 }
             },
             ':' => {
+                if (self.curCtx() == .object_lit) {
+                    self.prev_tok = .colon;
+                    return;
+                }
                 if (self.in_case) {
                     self.in_case = false;
                     self.prev_tok = .colon;
                     return;
                 }
-                if (self.ternary_depth > 0) {
-                    self.ternary_depth -= 1;
+                if (self.ternary_stack[self.depth] > 0) {
+                    self.ternary_stack[self.depth] -= 1;
                     self.prev_tok = .colon;
                     return;
                 }
@@ -490,11 +576,12 @@ const Scanner = struct {
                 if (self.prev_tok == .ident or self.prev_tok == .kw_function or self.prev_tok == .kw_class or self.prev_tok == .eq) {
                     const save = self.pos - 1;
                     self.pos = save;
-                    self.skipBalanced('<', '>');
-                    const nxt = self.peekNonWs();
-                    if (nxt == '(' or nxt == '{') {
-                        blankRange(self.buf, save, self.pos);
-                        return;
+                    if (self.skipGenericAngles()) {
+                        const nxt = self.peekNonWs();
+                        if (nxt == '(' or nxt == '{') {
+                            blankRange(self.buf, save, self.pos);
+                            return;
+                        }
                     }
                     self.pos = save + 1;
                 }
@@ -649,4 +736,48 @@ test "stripTypesInPlace preserves switch case colons" {
     try std.testing.expect(std.mem.indexOf(u8, &src, "case \"help\": return 1;") != null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "case FOO: return 2;") != null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "default: return 3;") != null);
+}
+
+test "stripTypesInPlace does not confuse < comparison with generic before =>" {
+    var src = (
+        \\for (let i = 0; i < n; i++) {}
+        \\const f = (x: number): void => {};
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "for (let i = 0; i < n; i++) {}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "=> {};") != null);
+}
+
+test "stripTypesInPlace preserves ternary ? inside parenthesized expressions" {
+    var src = (
+        \\const out = (a.b ? c() : "") + (d ? e : "");
+        \\function f(x?: number, y?): void {}
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "a.b ? c() : \"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "d ? e : \"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "function f(x         , y )") != null);
+}
+
+test "stripTypesInPlace tracks ternary depth across nested objects and arrow blocks" {
+    var src = (
+        \\const items: Item[] = ok
+        \\  ? arr.map((l) => { const x = 1; return x ? { k: l } : { k: "" }; })
+        \\  : [];
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, ": [];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "{ k: l } : { k: \"\" }") != null);
+}
+
+test "stripTypesInPlace strips function type params, object return types, and try/else blocks" {
+    var src = (
+        \\async function waitUntil(pred: () => boolean, timeoutMs = 4000): Promise<boolean> { return pred(); }
+        \\function renderFrame(): { frame: string; row: number } { return { frame: "ok", row: 1 }; }
+        \\try { const x: number = 1; } catch { const y: string = "a"; }
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "async function waitUntil(pred               , timeoutMs = 4000)                   { return pred(); }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "function renderFrame()                                 { return { frame: \"ok\", row: 1 }; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "try { const x         = 1; } catch { const y         = \"a\"; }") != null);
 }
