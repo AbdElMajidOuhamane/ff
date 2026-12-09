@@ -46,7 +46,7 @@ the [Mozilla Public License 2.0](LICENSE) — the same license as the project.
 
 | Requirement | Notes |
 |---|---|
-| **Zig 0.16.0** | `zig version` must print `0.16.0` — the codebase uses 0.16 std APIs |
+| **Zig 0.17.1** | `zig version` must print `0.17.1` — the codebase uses 0.17 std APIs |
 | **C compiler** | `clang` on macOS, `gcc` on Linux |
 | **POSIX system** | macOS or Linux (Linux 5.1+ recommended for io_uring) |
 | **curl, sh, tar** | used by the vendor fetch script and package tooling |

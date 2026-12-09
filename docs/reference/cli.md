@@ -386,7 +386,7 @@ Runs as a lightweight supervisor process that watches `dirname(target)` (or `.` 
 
 ```sh
 ff --version
-# ff 0.4.0 (macos-aarch64)
+# ff 0.5.0 (macos-aarch64)
 ```
 
 ## Runtime & proxy environment

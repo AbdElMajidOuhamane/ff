@@ -27,7 +27,7 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | Page | What it covers |
 |------|----------------|
 | [Introduction](/docs/getting-started/introduction) | What Fairyfly is, when to use it, how it compares |
-| [Installation](/docs/getting-started/installation) | Prebuilt install, build with Zig 0.16, Docker, I/O backends |
+| [Installation](/docs/getting-started/installation) | Prebuilt install, build with Zig 0.17, Docker, I/O backends |
 | [Quickstart](/docs/getting-started/quickstart) | Your first script, server, and database in five minutes |
 
 ## Concepts

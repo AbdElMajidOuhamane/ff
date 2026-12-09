@@ -40,16 +40,16 @@ The rest of this page covers Docker and building from source.
 
 | Tool | Why | Where |
 |------|-----|-------|
-| **Zig 0.16** | Compiler — the only hard requirement for source builds | [ziglang.org/download](https://ziglang.org/download/) |
+| **Zig 0.17** | Compiler — the only hard requirement for source builds | [ziglang.org/download](https://ziglang.org/download/) |
 | **Make** | `build` / `install` / `test` shortcuts | macOS: Xcode CLT (`xcode-select --install`); Linux: `build-essential` |
 | **Git** | Clone the repo | any package manager |
 | **curl** | Quick install and `ff upgrade` | any package manager |
 
-Check Zig first — Fairyfly requires 0.16:
+Check Zig first — Fairyfly requires 0.17:
 
 ```sh
 zig version
-# 0.16.0
+# 0.17.1
 ```
 
 ## Build from source
@@ -228,11 +228,11 @@ runtime has no `FF_PORT` or `--port` override. If the app reads `PORT`, add
 
 ## Troubleshooting
 
-**Zig version mismatch** — `zig version` must print `0.16.x`. With 0.15 or earlier, download 0.16 from the link above and retry.
+**Zig version mismatch** — `zig version` must print `0.17.x`. With 0.16 or earlier, download 0.17 from the link above and retry.
 
 **Make not found** — macOS: `xcode-select --install`. Debian/Ubuntu: `sudo apt install build-essential`.
 
-**macOS: `error: sub-compilation of libcxx failed` / `INFINITY`** — the selected SDK is the macOS 26/27 one from CommandLineTools, which Zig 0.16.0's bundled libc++ cannot compile against. Run `make doctor`; it reports the state. Fix with `sudo xcode-select -s /Applications/Xcode.app` (the Makefile also selects Xcode automatically when CLT is active).
+**macOS: `error: sub-compilation of libcxx failed` / `INFINITY`** — the selected SDK is the macOS 26/27 one from CommandLineTools, which Zig 0.17.1's bundled libc++ cannot compile against. Run `make doctor`; it reports the state. Fix with `sudo xcode-select -s /Applications/Xcode.app` (the Makefile also selects Xcode automatically when CLT is active).
 
 **macOS: `ld: unknown architecture arm64e.x1`** — an older Xcode linker paired with a newer CLT SDK. The test fixture now builds with `zig cc`, so `make test` is unaffected; for other C projects either align `xcode-select` or set `SDKROOT` to the Xcode SDK.
 
