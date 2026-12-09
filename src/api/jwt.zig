@@ -41,26 +41,29 @@ pub const Alg = enum(u8) {
 };
 
 pub fn computeHmac(alg: Alg, secret: []const u8, msg: []const u8, out: *[64]u8) []const u8 {
-    switch (alg) {
-        .hs256 => {
+    assert(alg.macLen() <= out.len);
+    const mac_slice: []const u8 = switch (alg) {
+        .hs256 => blk: {
             var mac: [32]u8 = undefined;
             crypto.auth.hmac.sha2.HmacSha256.create(&mac, msg, secret);
             @memcpy(out[0..32], &mac);
-            return out[0..32];
+            break :blk out[0..32];
         },
-        .hs384 => {
+        .hs384 => blk: {
             var mac: [48]u8 = undefined;
             crypto.auth.hmac.sha2.HmacSha384.create(&mac, msg, secret);
             @memcpy(out[0..48], &mac);
-            return out[0..48];
+            break :blk out[0..48];
         },
-        .hs512 => {
+        .hs512 => blk: {
             var mac: [64]u8 = undefined;
             crypto.auth.hmac.sha2.HmacSha512.create(&mac, msg, secret);
             @memcpy(out[0..64], &mac);
-            return out[0..64];
+            break :blk out[0..64];
         },
-    }
+    };
+    assert(mac_slice.len == alg.macLen());
+    return mac_slice;
 }
 
 pub fn verifySignature(alg: Alg, secret: []const u8, signing_input: []const u8, sig_b64: []const u8) bool {
@@ -94,7 +97,7 @@ pub fn signRaw(alloc: std.mem.Allocator, alg: Alg, header_json: []const u8, payl
     const mac = computeHmac(alg, secret, out[0 .. h_len + 1 + p_len], &mac_buf);
     out[h_len + 1 + p_len] = '.';
     _ = b64_enc.encode(out[h_len + 1 + p_len + 1 ..][0..s_len], mac);
-    assert(out.len == total);
+    assert(out.len == total and total <= MAX_JWT_BYTES);
     return out;
 }
 
@@ -202,6 +205,7 @@ fn applySignOptions(ctx: ?*c.Context, payload: c.Value, opts: c.Value, now: i64)
 }
 
 fn jsJwtSign(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    assert(ctx != null);
     if (argc < 2 or c.isObject(argv[0]) == 0) {
         return c.throwTypeError(ctx, "jwt.sign(payload, secret, options?) requires an object payload and secret");
     }

@@ -7,6 +7,8 @@ const crypto = std.crypto;
 const c = @import("../c.zig").c;
 const gpa = std.heap.smp_allocator;
 
+pub const MAX_S3_KEY_BYTES: usize = 1024;
+
 var s3_class_id: c.ClassID = 0;
 
 pub const S3Config = struct {
@@ -240,44 +242,69 @@ fn readOptStr(ctx: ?*c.Context, obj: c.Value, key: [*:0]const u8, fallback: []co
     return try gpa.dupe(u8, cs[0..len]);
 }
 
-fn s3Ctor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    if (c.isUndefined(new_target) != 0) return c.throwTypeError(ctx, "S3Client must be called with 'new'");
-    if (argc < 1 or c.isObject(argv[0]) == 0) return c.throwTypeError(ctx, "S3Client requires options object");
-    const opts = argv[0];
+fn parseS3Config(ctx: ?*c.Context, opts: c.Value) !*S3Config {
+    assert(ctx != null);
+    const endpoint = try readOptStr(ctx, opts, "endpoint", "https://s3.amazonaws.com");
+    errdefer gpa.free(endpoint);
+    const region = try readOptStr(ctx, opts, "region", "auto");
+    errdefer gpa.free(region);
+    const bucket = try readReqStr(ctx, opts, "bucket");
+    errdefer gpa.free(bucket);
+    const access_key = try readReqStr(ctx, opts, "accessKeyId");
+    errdefer gpa.free(access_key);
+    const secret_key = try readReqStr(ctx, opts, "secretAccessKey");
+    errdefer gpa.free(secret_key);
+    const session_token = try readOptStr(ctx, opts, "sessionToken", "");
+    errdefer gpa.free(session_token);
 
-    const cfg = gpa.create(S3Config) catch return c.throwOutOfMemory(ctx);
+    const cfg = try gpa.create(S3Config);
     cfg.* = .{
-        .endpoint = readOptStr(ctx, opts, "endpoint", "https://s3.amazonaws.com") catch return c.throwOutOfMemory(ctx),
-        .region = readOptStr(ctx, opts, "region", "auto") catch return c.throwOutOfMemory(ctx),
-        .bucket = readReqStr(ctx, opts, "bucket") catch {
-            gpa.destroy(cfg);
-            return c.throwTypeError(ctx, "S3Client requires 'bucket'");
-        },
-        .access_key = readReqStr(ctx, opts, "accessKeyId") catch {
-            gpa.destroy(cfg);
-            return c.throwTypeError(ctx, "S3Client requires 'accessKeyId'");
-        },
-        .secret_key = readReqStr(ctx, opts, "secretAccessKey") catch {
-            gpa.destroy(cfg);
-            return c.throwTypeError(ctx, "S3Client requires 'secretAccessKey'");
-        },
-        .session_token = readOptStr(ctx, opts, "sessionToken", "") catch return c.throwOutOfMemory(ctx),
+        .endpoint = endpoint,
+        .region = region,
+        .bucket = bucket,
+        .access_key = access_key,
+        .secret_key = secret_key,
+        .session_token = session_token,
     };
     const fp = c.getPropertyStr(ctx, opts, "forcePathStyle");
     if (c.isUndefined(fp) == 0) cfg.force_path_style = c.toBool(ctx, fp) > 0;
     c.freeValue(ctx, fp);
+    assert(cfg.bucket.len > 0);
+    return cfg;
+}
+
+fn s3Ctor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    assert(ctx != null);
+    if (c.isUndefined(new_target) != 0) return c.throwTypeError(ctx, "S3Client must be called with 'new'");
+    if (argc < 1 or c.isObject(argv[0]) == 0) return c.throwTypeError(ctx, "S3Client requires options object");
+
+    const cfg = parseS3Config(ctx, argv[0]) catch |err| switch (err) {
+        error.MissingField => return c.throwTypeError(ctx, "S3Client requires 'bucket', 'accessKeyId', and 'secretAccessKey'"),
+        error.OutOfMemory => return c.throwOutOfMemory(ctx),
+    };
 
     const proto = c.getClassProto(ctx, s3_class_id);
     defer c.freeValue(ctx, proto);
     const obj = c.newObjectProtoClass(ctx, proto, s3_class_id);
+    if (c.isException(obj) != 0) {
+        cfg.deinit();
+        return obj;
+    }
     c.setOpaque(obj, cfg);
+    assert(c.getOpaque(obj, s3_class_id) != null);
     return obj;
 }
 
 fn buildObjectUri(cfg: *const S3Config, key: []const u8) ![]u8 {
+    assert(cfg.bucket.len > 0);
+    if (key.len > MAX_S3_KEY_BYTES) return error.KeyTooLong;
     const clean = std.mem.trimStart(u8, key, "/");
-    if (clean.len == 0) return try std.fmt.allocPrint(gpa, "/{s}", .{cfg.bucket});
-    return try std.fmt.allocPrint(gpa, "/{s}/{s}", .{ cfg.bucket, clean });
+    const uri = if (clean.len == 0)
+        try std.fmt.allocPrint(gpa, "/{s}", .{cfg.bucket})
+    else
+        try std.fmt.allocPrint(gpa, "/{s}/{s}", .{ cfg.bucket, clean });
+    assert(uri.len >= 2 and uri[0] == '/');
+    return uri;
 }
 
 fn nowSec() i64 {
@@ -287,6 +314,7 @@ fn nowSec() i64 {
 }
 
 fn s3SignHeaders(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    assert(ctx != null);
     const cfg = getS3Config(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 2) return c.throwTypeError(ctx, "signHeaders(method, key, body?) requires method and key");
     var mlen: usize = 0;

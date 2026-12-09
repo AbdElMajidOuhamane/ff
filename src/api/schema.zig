@@ -118,6 +118,7 @@ fn pushError(ctx: ?*c.Context, vctx: *ValidationCtx, msg: []const u8) void {
     _ = c.definePropertyValueStr(ctx, entry, "message", msg_val, c.PROP_C_W_E);
     _ = c.setPropertyUint32(ctx, vctx.errors_arr, vctx.error_count, entry);
     vctx.error_count += 1;
+    std.debug.assert(vctx.error_count <= MAX_SCHEMA_ERRORS);
 }
 
 fn getPropBool(ctx: ?*c.Context, obj: c.Value, name: [*:0]const u8, default_val: bool) bool {
@@ -415,6 +416,7 @@ fn validateNode(
 }
 
 fn runValidate(ctx: ?*c.Context, schema: c.Value, val: c.Value) c.Value {
+    std.debug.assert(ctx != null);
     const errors_arr = c.newArray(ctx);
     if (c.isException(errors_arr) != 0) return errors_arr;
 
@@ -468,6 +470,7 @@ fn jsSchemaConstructor(
     argc: c_int,
     argv: [*c]c.Value,
 ) callconv(.c) c.Value {
+    std.debug.assert(ctx != null);
     if (argc < 1 or c.isObject(argv[0]) == 0) {
         return c.throwTypeError(ctx, "new Schema(definition) requires an object");
     }

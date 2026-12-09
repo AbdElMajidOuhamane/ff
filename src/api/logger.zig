@@ -86,10 +86,12 @@ pub fn appendJsonEscaped(buf: []u8, pos: *usize, s: []const u8) void {
 }
 
 fn appendSliceBounded(buf: []u8, pos: *usize, s: []const u8) void {
+    std.debug.assert(pos.* <= buf.len);
     const avail = buf.len -| pos.*;
     const n = @min(avail, s.len);
     @memcpy(buf[pos.* .. pos.* + n], s[0..n]);
     pos.* += n;
+    std.debug.assert(pos.* <= buf.len);
 }
 
 pub fn formatJsonLogHeader(buf: []u8, level: LogLevel, ts_ms: i64, msg: []const u8) usize {
@@ -102,6 +104,7 @@ pub fn formatJsonLogHeader(buf: []u8, level: LogLevel, ts_ms: i64, msg: []const 
     }) catch return 0;
     appendSliceBounded(buf, &pos, hdr);
     appendJsonEscaped(buf, &pos, msg);
+    std.debug.assert(pos <= buf.len);
     return pos;
 }
 
@@ -169,6 +172,7 @@ fn emitLog(
     pos += 1;
     buf[pos] = '\n';
     pos += 1;
+    std.debug.assert(pos <= buf.len);
 
     if (comptime builtin.is_test) {
         @memcpy(last_test_log_buf[0..pos], buf[0..pos]);
@@ -214,6 +218,7 @@ fn mergeBindings(ctx: ?*c.Context, base: c.Value, extra: c.Value) c.Value {
 }
 
 fn createLoggerObj(ctx: ?*c.Context, proto: c.Value, level: LogLevel, bindings: c.Value) c.Value {
+    std.debug.assert(ctx != null);
     const state = std.heap.smp_allocator.create(LoggerState) catch return c.throwOutOfMemory(ctx);
     state.* = .{ .level = level, .bindings = c.dupValue(ctx, bindings) };
     const obj = c.newObjectProtoClass(ctx, proto, logger_class_id);

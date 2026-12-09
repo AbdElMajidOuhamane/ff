@@ -84,9 +84,11 @@ const CookieBuf = struct {
     len: usize = 0,
 
     fn append(self: *CookieBuf, s: []const u8) bool {
+        std.debug.assert(self.len <= self.data.len);
         if (self.len + s.len > self.data.len) return false;
         @memcpy(self.data[self.len .. self.len + s.len], s);
         self.len += s.len;
+        std.debug.assert(self.len <= self.data.len);
         return true;
     }
 };
@@ -206,6 +208,7 @@ const CacheState = struct {
         entry.next = self.head;
         if (self.head) |h| h.prev = entry else self.tail = entry;
         self.head = entry;
+        std.debug.assert(self.head == entry and self.tail != null);
     }
 
     fn removeEntry(self: *CacheState, rt: ?*c.Runtime, entry: *CacheEntry) void {
@@ -215,6 +218,7 @@ const CacheState = struct {
         c.freeValueRT(rt, entry.val);
         gpa.free(entry.key);
         gpa.destroy(entry);
+        std.debug.assert(self.map.count() <= self.max_size);
     }
 };
 
@@ -374,6 +378,7 @@ fn jsCacheSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
         return c.throwOutOfMemory(ctx);
     };
     state.pushFront(entry);
+    std.debug.assert(state.map.count() <= state.max_size);
     return c.dupValue(ctx, this_val);
 }
 
@@ -514,6 +519,7 @@ fn jsRateLimiterCheck(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     const key = kptr[0..klen];
 
     const now = nowMs();
+    std.debug.assert(state.max_requests > 0 and state.window_ms > 0);
     const gpa = std.heap.smp_allocator;
     var allowed = true;
     var remaining: u32 = 0;
@@ -541,6 +547,7 @@ fn jsRateLimiterCheck(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
         reset_ms = state.window_ms;
     }
 
+    std.debug.assert(remaining <= state.max_requests);
     const res = c.newObject(ctx);
     _ = c.definePropertyValueStr(ctx, res, "allowed", if (allowed) c.JS_TRUE else c.JS_FALSE, c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, res, "remaining", c.newUint32(ctx, remaining), c.PROP_C_W_E);
@@ -598,10 +605,12 @@ fn setupCacheClass(ctx: ?*c.Context, global: c.Value) void {
     _ = c.definePropertyValueStr(ctx, proto, "has", c.newCFunction(ctx, jsCacheHas, "has", 1), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "delete", c.newCFunction(ctx, jsCacheDelete, "delete", 1), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "clear", c.newCFunction(ctx, jsCacheClear, "clear", 0), c.PROP_C_W_E);
+    const size_atom = c.newAtom(ctx, "size");
+    defer c.freeAtom(ctx, size_atom);
     _ = c.definePropertyGetSet(
         ctx,
         proto,
-        c.newAtom(ctx, "size"),
+        size_atom,
         c.newCFunction(ctx, jsCacheSizeGetter, "get size", 0),
         c.JS_UNDEFINED,
         c.PROP_CONFIGURABLE,
