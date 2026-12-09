@@ -474,21 +474,56 @@ const Scanner = struct {
         self.stepPunct(start, b);
     }
 
+    fn stepBraceOpen(self: *Scanner) void {
+        std.debug.assert(self.depth <= self.stack.len);
+        const is_ctrl_block = self.prev_tok == .ident and
+            (std.mem.eql(u8, self.prev_word, "try") or
+                std.mem.eql(u8, self.prev_word, "catch") or
+                std.mem.eql(u8, self.prev_word, "else") or
+                std.mem.eql(u8, self.prev_word, "finally") or
+                std.mem.eql(u8, self.prev_word, "do"));
+        const kind: ContextKind = if (self.pending_class or self.prev_tok == .kw_class or self.curCtx() == .class_body) blk: {
+            self.pending_class = false;
+            break :blk .class_body;
+        } else if (self.prev_tok == .rparen or self.prev_tok == .arrow or self.prev_tok == .semi or self.prev_tok == .none or self.prev_tok == .lbrace or self.prev_tok == .rbrace or is_ctrl_block)
+            .block
+        else
+            .object_lit;
+        self.pushCtx(kind);
+        self.prev_tok = .lbrace;
+    }
+
+    fn stepColon(self: *Scanner, start: usize) void {
+        std.debug.assert(start < self.pos and self.pos <= self.buf.len);
+        if (self.curCtx() == .object_lit) {
+            self.prev_tok = .colon;
+            return;
+        }
+        if (self.in_case) {
+            self.in_case = false;
+            self.prev_tok = .colon;
+            return;
+        }
+        if (self.ternary_stack[self.depth] > 0) {
+            self.ternary_stack[self.depth] -= 1;
+            self.prev_tok = .colon;
+            return;
+        }
+        const in_type_pos = self.prev_tok == .ident or self.prev_tok == .rparen or self.prev_tok == .rbracket or self.prev_tok == .qmark or self.prev_tok == .bang;
+        if (in_type_pos) {
+            const is_ret = self.prev_tok == .rparen;
+            self.skipTypeExpr(true, is_ret);
+            blankRange(self.buf, start, self.pos);
+            return;
+        }
+        self.prev_tok = .colon;
+    }
+
     fn stepPunct(self: *Scanner, start: usize, b: u8) void {
+        std.debug.assert(self.pos < self.buf.len);
         self.pos += 1;
         switch (b) {
-            '{' => {
-                const kind: ContextKind = if (self.pending_class or self.prev_tok == .kw_class or self.curCtx() == .class_body) blk: {
-                    self.pending_class = false;
-                    break :blk .class_body;
-                } else if (self.prev_tok == .rparen or self.prev_tok == .arrow or self.prev_tok == .semi or self.prev_tok == .none or self.prev_tok == .lbrace or self.prev_tok == .rbrace or
-                    (self.prev_tok == .ident and (std.mem.eql(u8, self.prev_word, "try") or std.mem.eql(u8, self.prev_word, "catch") or std.mem.eql(u8, self.prev_word, "else") or std.mem.eql(u8, self.prev_word, "finally") or std.mem.eql(u8, self.prev_word, "do"))))
-                    .block
-                else
-                    .object_lit;
-                self.pushCtx(kind);
-                self.prev_tok = .lbrace;
-            },
+            '{' => self.stepBraceOpen(),
             '}' => {
                 self.popCtx();
                 self.prev_tok = .rbrace;
@@ -547,31 +582,7 @@ const Scanner = struct {
                     self.prev_tok = .other;
                 }
             },
-            ':' => {
-                if (self.curCtx() == .object_lit) {
-                    self.prev_tok = .colon;
-                    return;
-                }
-                if (self.in_case) {
-                    self.in_case = false;
-                    self.prev_tok = .colon;
-                    return;
-                }
-                if (self.ternary_stack[self.depth] > 0) {
-                    self.ternary_stack[self.depth] -= 1;
-                    self.prev_tok = .colon;
-                    return;
-                }
-                const in_type_pos = self.curCtx() != .object_lit and
-                    (self.prev_tok == .ident or self.prev_tok == .rparen or self.prev_tok == .rbracket or self.prev_tok == .qmark or self.prev_tok == .bang);
-                if (in_type_pos) {
-                    const is_ret = self.prev_tok == .rparen;
-                    self.skipTypeExpr(true, is_ret);
-                    blankRange(self.buf, start, self.pos);
-                    return;
-                }
-                self.prev_tok = .colon;
-            },
+            ':' => self.stepColon(start),
             '<' => {
                 if (self.prev_tok == .ident or self.prev_tok == .kw_function or self.prev_tok == .kw_class or self.prev_tok == .eq) {
                     const save = self.pos - 1;
