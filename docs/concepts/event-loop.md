@@ -76,6 +76,7 @@ The process exits when none of these are true:
 | Pending `tcp` or `udp` socket I/O | [`tcp`](/docs/api/tcp), [`udp`](/docs/api/udp) |
 | A pending `process.stdin.read()` call | [`process.stdin`](/docs/api/process) |
 | A Postgres query in flight | `sql` / `SQL` |
+| A Redis command or pipeline in flight | `redis` / `Redis` |
 | An FFI job in flight | `ffi` non-blocking calls |
 | An async `fs` job in flight | `fs.readFileAsync()` etc. — once all jobs settle, idle internal async watchers are ignored so scripts exit cleanly |
 | A `crypto.bcrypt` job in flight | `crypto.bcrypt.hash()` / `crypto.bcrypt.verify()` |

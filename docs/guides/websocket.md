@@ -266,7 +266,7 @@ Connect the clients with `--allow-net=127.0.0.1:3000`.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Client sockets | 64 per process | Extra connects fail |
+| Client sockets | 64 per process | Extra connects throw synchronously `TypeError: WebSocket: WebSocket: no connection slots available` |
 | Message size | `16384` bytes (`16 KB`) per message | Server RX and client RX close with `1009` when a frame or assembled fragmented message exceeds `16384` bytes (server RX streams single frames > 4 KiB across reads into the `16384`-byte message buffer; client frames over the 64 KiB `RDBUF` die with `1006` first). Server TX fits at most 16,370 B of payload (16 KiB write buffer minus the frame header); larger sends close `1009`. Client TX silently truncates at `16384` bytes |
 | Handshake validation | Server: `GET`, `HTTP/1.1`, no request body (`Content-Length` absent or `0`), `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, single 24-char base64 key ending `==`; no server path-length limit (any path that fits the 4 KiB head). Client: path capped at 512 bytes | Malformed handshake fails (`400 Bad Request` on server; client constructor/connect fails) |
 | Frame masking | Required from clients per RFC 6455 | Server rejects unmasked client frames and closes socket |
@@ -275,7 +275,7 @@ Connect the clients with `--allow-net=127.0.0.1:3000`.
 | Socket handles | Generation-tagged `{slot, gen}` | Retained handles cannot address recycled slots; post-close `send` is a silent no-op |
 | Server socket API | `send` (string) / `sendBinary` only | No `id`, `readyState`, or `close` server-side |
 | Client send buffer | 32 KB per socket (`TX_BUF_SIZE = 32768`) | Outbound queue full or sending before `OPEN` throws `TypeError: WebSocket: send buffer full` |
-| Permission scope | Listener: `<hostname>:<port>` (default `0.0.0.0:<port>`); client: URL host and port | Denied before the socket opens |
+| Permission scope | Listener: `<hostname>:<port>` (default `0.0.0.0:<port>`); client: URL host and port | Denied before the socket opens; with `--deny-private-net`, private/loopback/link-local/CGNAT IPs close with code `1006` and reason `"PermissionDenied: private network"` |
 
 ## Troubleshooting
 

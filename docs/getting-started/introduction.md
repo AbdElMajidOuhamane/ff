@@ -14,7 +14,7 @@ Fairyfly is a lightweight backend JavaScript runtime built with Zig and QuickJS.
 
 - Cold start matters (CLI tools, edge functions, short-lived jobs)
 - Memory is capped (strict container limits)
-- You want the whole runtime to fit in your head (~42k lines of Zig across 90 files)
+- You want the whole runtime to fit in your head (~57k lines of Zig across 117 files)
 
 ## When NOT to use Fairyfly
 
@@ -29,12 +29,14 @@ Everything ships in a single binary. No `npm install` needed for core features.
 
 | Feature | Details |
 |---------|---------|
-| HTTP/HTTPS Server | 512 connection slots, SoA layout, HTTP/2 via nghttp2, declarative routes, HTTP/1.1 chunked streaming |
-| TLS | BearSSL, zero-alloc hot path, TLS 1.2 (HTTPS, WSS, Postgres `verify-full`) |
+| TypeScript | Native `.ts` / `.mts` / `.cts` execution with zero-dependency type stripping |
+| HTTP/HTTPS Server | 512 connection slots by default (configurable up to 65534 via `--max-connections`), SoA layout, HTTP/2 via nghttp2, declarative routes, `Router`, HTTP/1.1 chunked streaming |
+| TLS | BearSSL, zero-alloc hot path, TLS 1.2 (HTTPS, WSS, Postgres `verify-full`, Redis `rediss://`) |
 | SQLite | Embedded database, single-file amalgamation |
-| Postgres | Built-in wire client, connection pool, transactions, TLS `verify-full` |
+| Postgres & Redis | Built-in wire clients, connection pools, transactions, TLS `verify-full` (Postgres) / `rediss://` (Redis), RESP2 pipelines |
+| Auth, S3 & Validation | `jwt` (`HS256`/`384`/`512`), `S3Client` (S3/R2/MinIO SigV4), `Schema`/`validate`, `cookies`, `Cache`, `RateLimiter`, `Logger`/`log` |
 | WebSocket & Sockets | Server & client WebSocket, `tcp.connect` (128 slots), `udp.socket` (64 slots) |
-| Streams & Responses | `ReadableStream` (on-demand `pull`, HTTP/1.1 chunked) and `Response.file(path)` |
+| Streams & Compression | `ReadableStream` (on-demand `pull`, `pipeTo`, `pipeThrough`, `tee`), `WritableStream`, `TransformStream`, `CompressionStream`/`DecompressionStream`, `Response.file(path)` |
 | Workers | Up to 8 threads, cooperative concurrency, configurable `--worker-heap` |
 | Fetch | Outbound HTTP client with async + `AbortSignal` support |
 | Crypto | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), `bcrypt` (`hash`/`verify`), `btoa`/`atob` |
@@ -50,7 +52,8 @@ Everything ships in a single binary. No `npm install` needed for core features.
 ### Rule 1: ESM only, extensions optional
 
 Imports are ESM (there is no `require`). A relative specifier may omit
-the `.js` extension — the loader then probes `X.js`, then `X/index.js`:
+the extension — the loader probes `X.ts`, `X.js`, `X/index.ts`, then `X/index.js`
+(and an explicit `.js` specifier falls back to `.ts` if `.js` is missing):
 
 ```js
 // math.js
@@ -63,7 +66,7 @@ import { add } from "./math.js";   // "./math" works too
 console.log(add(2, 3)); // 5
 ```
 
-Non-`.js` extensions (`.mjs`, …) are **not** probed — write those out.
+Other extensions (`.mjs`, `.mts`, …) are **not** probed — write those out.
 
 Bare specifiers like `import "marked"` resolve by walking up `node_modules/` directories, but only pure-JS ESM packages work.
 

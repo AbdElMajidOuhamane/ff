@@ -6,7 +6,7 @@ order: 15
 
 # Bytecode
 
-`ff compile` turns an ES module (`.js`, `.mjs`, `.ts`, or `.mts`) into QuickJS bytecode (`.ffbc`) with **source and debug info stripped**, or packages a self-contained script into a standalone executable (`--standalone`). For TypeScript inputs, `ff` strips types in-place first ([TypeScript guide](/docs/guides/typescript)). Run `.ffbc` files with plain `ff` — detected by the `.ffbc` filename extension.
+`ff compile` turns an ES module (`.js`, `.mjs`, `.ts`, `.mts`, or `.cts`) into QuickJS bytecode (`.ffbc`) with **source and debug info stripped**, or packages a self-contained script into a standalone executable (`--standalone`). For TypeScript inputs, `ff` strips types in-place first ([TypeScript guide](/docs/guides/typescript)). Run `.ffbc` files with plain `ff` — detected by the `.ffbc` filename extension.
 
 ## Quick look
 
@@ -53,7 +53,7 @@ Rules:
 
 - **Single-file only**: files containing runtime `"import "` or `"import("` are rejected (`error: standalone compilation does not support imports yet` — bundle to a single file first). TypeScript `import type` and `interface` declarations are stripped before this check.
 - **Default output**: omitting `-o`/`--output` strips the input extension (`app.js` → `app`).
-- **Permissions and limits**: standalone executables stay deny-by-default and accept `--allow-*`, `--deny-*`, `--deny-private-net`, `--simple-sandbox`, `--env-file`, `--max-heap`, `--worker-heap`, `--max-stack`, `--cpu-budget`, `--wall-timeout`, and `--max-log-bytes` on their CLI (e.g. `./app --allow-net=0.0.0.0:3000`). `--cpu-budget` is enforced during top-level `.ffbc` / `--standalone` module evaluation as well as subsequent handlers, timers, microtasks, streams, and workers, and unhandled rejected module Promises exit `1`.
+- **Permissions and limits**: standalone executables stay deny-by-default and accept `--allow-*`, `--deny-*`, `--deny-private-net`, `--simple-sandbox`, `--env-file`, `--max-heap`, `--worker-heap`, `--max-stack`, `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, and `--max-connections` on their CLI (e.g. `./app --allow-net=0.0.0.0:3000`). `--cpu-budget` is enforced during top-level `.ffbc` / `--standalone` module evaluation as well as subsequent handlers, timers, microtasks, streams, and workers, and unhandled rejected module Promises exit `1`.
 
 ## Running bytecode
 

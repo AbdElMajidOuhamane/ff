@@ -14,14 +14,9 @@ This page is the gap list.
 
 Every global in `Object.getOwnPropertyNames(globalThis)`:
 
-**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` ·
-`URLSearchParams` · `Blob` · `FormData` · `TextEncoder` · `TextDecoder` ·
-`WebSocket` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` ·
-`crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`)
-· `btoa` · `atob` · `performance` · `queueMicrotask` · `DOMException`
+**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
 
-**Fairyfly:** `http` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` ·
-`sql` · `SQL` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
+**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
 
 **Engine (QuickJS-ng):** `Promise` · `Map`/`Set`/`WeakMap`/`WeakSet` ·
 `Proxy` · `Reflect` · `Symbol` · `Iterator` · `Atomics` ·
@@ -63,12 +58,12 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `child_process` | partial | `spawn` / `exec` / `execSync` — no streams, stdin, or fork |
 | `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/guides/tls)), `tcp.connect`, `udp.socket` |
 | `worker_threads` | absent | global `Worker` |
-| `zlib` | absent | `crypto.subtle.digest` won't help — use `ffi` |
+| `zlib` | partial | `CompressionStream` / `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, plus `zstd` decompression); use `ffi` for raw zlib bindings |
 | `fs.promises` | absent | `fs.readFileAsync()` and friends |
 | `crypto.createHash` / `createHmac` | absent | `crypto.subtle.digest` / `crypto.subtle.sign` (HMAC) |
 | `AbortController` / `AbortSignal` | **present** | Supported by `fetch`, `Request`, `setTimeout`, `setInterval`, and `http.serve` |
 | `setTimeout().unref()` (Node Timer) | partial | returns a `Timeout` **object** on main thread (`t.unref()`, `t.ref()`, `t.refresh()`, `t.hasRef()`), numeric ID in Workers |
-| `DOMException` | **present** | (QuickJS builtin) |
+| `DOMException` | **present** | Registered by `src/api/web_events.zig` |
 
 ## Missing vs browsers
 
@@ -78,8 +73,8 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `addEventListener` | partial | Present on `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
 | `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). HTTP/1.1 chunked response streaming slices payloads larger than `16352` bytes (~16 KB); HTTP/2 returns `501` for stream bodies |
-| `WritableStream` | absent | `arrayBuffer()` / `text()` |
-| `TextEncoder#encodeInto` | absent | `encode()` |
+| `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
+| `TextEncoder#encodeInto` | **present** | `enc.encodeInto(source, destination)` |
 | `EventSource` (SSE) | absent | raw `http.serve` with `content-type: text/event-stream` |
 | `structuredClone` | **present** | |
 | `URL.canParse` / `URL.parse` | **present** | |

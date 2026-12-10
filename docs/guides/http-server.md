@@ -329,7 +329,7 @@ needs the listener grant.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Concurrent connections | 512 | 513th connection is accepted and immediately closed (does not wait) |
+| Concurrent connections | 512 default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at 512) | Excess connection is accepted and immediately closed (does not wait) |
 | Request head (HTTP/1.1) | 4 KB (request line + header block) | Beyond → `431 Request Header Fields Too Large` |
 | Request headers (HTTP/2) | 64 KiB | Beyond → `431 Request Header Fields Too Large` |
 | Request body (HTTP/1.1) | 1 MB hard cap (4 KB static buffer spills to heap; 64 MB global spill budget) | Beyond 1 MB → `413 Payload Too Large`; global budget exhausted → `503 Service Unavailable` (HTTP/2 allows 10 MB/stream, 16 MB/session) |

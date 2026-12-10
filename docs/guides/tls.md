@@ -231,19 +231,20 @@ curl -k https://localhost:8443/
 # hello over tls
 ```
 
-## TLS with PostgreSQL
+## TLS with PostgreSQL and Redis
 
-Fairyfly's BearSSL engine also secures database connections:
+Fairyfly's BearSSL engine also secures database and Redis connections:
 
 ```js
 const sql = new SQL("postgres://user:pass@db.example.com:5432/app?sslmode=verify-full&sslrootcert=ca.pem");
+const cache = new Redis("rediss://user:pass@redis.example.com:6379");
 ```
 
 ```sh
-ff app.js --allow-net=db.example.com:5432 --allow-read=ca.pem
+ff app.js --allow-net=db.example.com:5432,redis.example.com:6379 --allow-read=ca.pem
 ```
 
-Only `sslmode=verify-full` and `sslmode=disable` are supported. Full details: [Postgres API](/docs/api/postgres#tls--ssl-configuration).
+For PostgreSQL, only `sslmode=verify-full` and `sslmode=disable` are supported. Full details: [Postgres API](/docs/api/postgres#tls--ssl-configuration) and [Redis API](/docs/api/redis).
 
 ## Limits you will hit
 

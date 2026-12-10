@@ -49,7 +49,7 @@ the [Mozilla Public License 2.0](LICENSE) — the same license as the project.
 | **Zig 0.17.1** | `zig version` must print `0.17.1` — the codebase uses 0.17 std APIs |
 | **C compiler** | `clang` on macOS, `gcc` on Linux |
 | **POSIX system** | macOS or Linux (Linux 5.1+ recommended for io_uring) |
-| **curl, sh, tar** | used by the vendor fetch script and package tooling |
+| **curl, sh, tar, unzip** | used by the vendor fetch script and package tooling |
 | **Directory names** | The test suite lives in `test/` (tracked). `tests/` and `examples/` are gitignored local dirs — PRs adding files there are rejected |
 
 Vendor sources are **gitignored** and fetched separately — pinned versions
@@ -192,13 +192,14 @@ uncovered; if that noise dominates, use the Zig-aware fork
   `module.exports`, no `node:` imports.
 - No `Buffer`. Use `Uint8Array` / `ArrayBuffer` / `TextEncoder`.
 - `console.log` writes to **stderr** — that is intended, don't fight it.
-- Relative imports may omit the extension (`./x` probes `./x.js`, then
-  `./x/index.js`); explicit `.mjs` targets must be written out.
+- Relative imports may omit the extension (`./x` probes `./x.ts`, `./x.js`,
+  `./x/index.ts`, then `./x/index.js`; `.js` falls back to `.ts` if missing);
+  explicit `.mjs`/`.mts` targets must be written out.
 - Respect runtime limits in anything you ship:
 
   | Resource | Cap |
   |---|---|
-  | HTTP connections | 512 |
+  | HTTP connections | 512 default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at 512) |
   | Concurrent fetch slots | 16 (methods are exact-case: `POST`, not `post`) |
   | Timers | 128 live |
   | Workers | 8 (4 MB/message) |

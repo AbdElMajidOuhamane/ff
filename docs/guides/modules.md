@@ -6,7 +6,7 @@ order: 12
 
 # Modules
 
-Files ending in `.mjs` always run as ES modules. For `.js` files, Fairyfly tries classic-script compilation and falls back to ES module evaluation when `import`, `export`, or top-level `await` is present (`ff -e` code always runs as a classic script — no `import`/`export` or top-level `await`). `import` is the only loader — there is no `require()`, no CommonJS, and no URL imports. Three specifier shapes resolve: relative (`./`, `../`), absolute (`/`), and bare (`marked`).
+Files ending in `.mjs` or `.mts` always run as ES modules. For `.js` (and `.ts` / `.cts`) files, Fairyfly tries classic-script compilation and falls back to ES module evaluation when `import`, `export`, or top-level `await` is present (`ff -e` code always runs as a classic script — no `import`/`export` or top-level `await`). `import` is the only loader — there is no `require()`, no CommonJS, and no URL imports. Three specifier shapes resolve: relative (`./`, `../`), absolute (`/`), and bare (`marked`).
 
 ## Quick look
 
@@ -43,18 +43,19 @@ console.log(res.status);
 ## Relative imports: `./` and `../`
 
 Joined onto the importer's directory. An extensionless specifier probes
-`X.js`, then `X/index.js`; anything written with an extension loads
+`X.ts`, `X.js`, `X/index.ts`, then `X/index.js`; an explicit `.js` specifier
+falls back to `X.ts` when `X.js` does not exist, and other extensions load
 literally:
 
 ```js
-import { router } from "./router.js";     // ./router.js
-import { legacy } from "./legacy";        // probes ./legacy.js, then ./legacy/index.js
+import { router } from "./router.js";     // ./router.js (or ./router.ts if missing)
+import { legacy } from "./legacy";        // probes ./legacy.ts, ./legacy.js, ./legacy/index.ts, ./legacy/index.js
 import { check } from "./lib.mjs";        // .mjs works too — any literal name
 import { db } from "../shared/db.js";     // up one, then down
 ```
 
-> **Note:** The probe only tries `X.js` and `X/index.js` — other
-> extensions (`.mjs`, `.json`, …) must be written out. If neither probe
+> **Note:** Extensionless probing tries `X.ts`, `X.js`, `X/index.ts`, and `X/index.js` — other
+> extensions (`.mjs`, `.mts`, `.json`, …) must be written out. If none
 > hits, the loader error names `X.js`.
 
 `..` segments normalize against the importer dir (`./a/../b.js` → `./b.js`); leading `/` on absolute paths is preserved so excess `..` segments clamp cleanly at `/`.
@@ -94,7 +95,7 @@ ff imprint marked@18.0.11
 
 ## Absolute paths
 
-A leading `/` resolves from the filesystem root (`..` segments normalize cleanly and clamp at `/`). Extensionless absolute specifiers probe `X.js` then `X/index.js` just like relative imports:
+A leading `/` resolves from the filesystem root (`..` segments normalize cleanly and clamp at `/`). Extensionless absolute specifiers probe `X.ts`, `X.js`, `X/index.ts`, then `X/index.js` just like relative imports:
 
 ```js
 import { cfg } from "/etc/myapp/config.js";
@@ -158,8 +159,8 @@ curl http://127.0.0.1:3000/api/products  # JSON
 
 | Specifier | Resolves to |
 |-----------|-------------|
-| `./x.js`, `../x.js` | Literal join onto importer dir |
-| `./x` (extensionless) | Probes `./x.js`, then `./x/index.js` |
+| `./x.js`, `../x.js` | Literal join onto importer dir (falls back to `.ts` if `.js` is missing) |
+| `./x` (extensionless) | Probes `./x.ts`, `./x.js`, `./x/index.ts`, then `./x/index.js` |
 | `pkg`, `pkg/sub` | `node_modules` walk-up via exports → module → main → passthrough → index.js |
 | `@scope/pkg` (+ `/sub`) | Same, with scoped directory handling |
 | `/abs/path.js` | Literal filesystem path |
@@ -169,7 +170,7 @@ curl http://127.0.0.1:3000/api/products  # JSON
 
 **`could not load module filename '…'`** — the specifier resolved to a path with no file. For relative imports: check the spelling and the extension. For bare imports: run `ff imprint <pkg>` and confirm `node_modules/<pkg>` exists from the importer's directory upward.
 
-**Extensionless relative import fails** — the probe only tries `X.js` and `X/index.js`. For `.mjs` (or any other extension), write it out.
+**Extensionless relative import fails** — the probe tries `X.ts`, `X.js`, `X/index.ts`, and `X/index.js`. For `.mjs` or `.mts` (or any other extension), write it out.
 
 **`require is not defined`** — ESM only. Convert to `import`, or pick an ESM package.
 

@@ -22,17 +22,17 @@ flag a global needs; `—` means it is always available. Full model:
 | `setTimeout`, `clearTimeout` | One-shot timer (max 128 live) | — | [Timers](/docs/guides/timers) |
 | `setInterval`, `clearInterval` | Repeating timer | — | [Timers](/docs/guides/timers) |
 | `queueMicrotask` | Run before the next timer or I/O callback | — | [Event loop](/docs/concepts/event-loop) |
-| `performance` | `performance.now()` — monotonic ms | — | [performance](/docs/api/performance) |
+| `performance` | `performance.now()` (monotonic ms) and `performance.timeOrigin` | — | [performance](/docs/api/performance) |
 | `URL`, `URLSearchParams` | WHATWG URL parser, query strings | — | [URL](/docs/api/url) |
 | `Headers` | Case-insensitive header collection | — | [Request/Response](/docs/api/request-response) |
 | `Request` | Fetch request object | — | [Request/Response](/docs/api/request-response) |
 | `Response` | Fetch response object + `json`/`redirect`/`error`/`file` | — (`read` for `Response.file`) | [Request/Response](/docs/api/request-response) |
-| `ReadableStream` | WHATWG readable stream with `pull` on demand, controller (`enqueue`/`close`/`error`), `getReader()`, `cancel()`, `locked`. Supports HTTP/1.1 chunked streaming (large chunks sliced transparently); HTTP/2 stream bodies return 501. | — | [ReadableStream](/docs/api/streams) |
-| `AbortController`, `AbortSignal` | Cancellation controller + signal (`abort()`, `timeout(ms)`) | — | [fetch](/docs/api/fetch) |
+| `ReadableStream` | WHATWG readable stream with `pull` on demand, `getReader()`, `cancel()`, `pipeTo()`, `pipeThrough()`, `tee()`, `values()`, `[Symbol.asyncIterator]`. Supports HTTP/1.1 chunked streaming; HTTP/2 stream bodies return 501. | — | [Streams](/docs/api/streams) |
+| `AbortController`, `AbortSignal` | Cancellation controller + signal (`abort()`, `timeout(ms)`, `any(signals)`) | — | [fetch](/docs/api/fetch) |
 | `structuredClone` | Deep binary structured clone (max 4 MB) | — | [Worker](/docs/api/worker) |
-| `Blob` | Immutable binary blob | — | [Blob/FormData](/docs/api/blobs-formdata) |
+| `Blob`, `File` | Immutable binary blob and `File` (`name`, `lastModified`) | — | [Blob/FormData](/docs/api/blobs-formdata) |
 | `FormData` | `multipart/form-data` container | — | [Blob/FormData](/docs/api/blobs-formdata) |
-| `TextEncoder`, `TextDecoder` | UTF-8 string ↔ bytes | — | [Text encoding](/docs/api/text-encoding) |
+| `TextEncoder`, `TextDecoder`, `TextEncoderStream`, `TextDecoderStream` | Multi-encoding WHATWG string ↔ bytes (`encodeInto`, `fatal`, `ignoreBOM`, streaming) | — | [Text encoding](/docs/api/text-encoding) |
 | `fetch` | HTTP client (16 slots, HTTP/1.1) | `net` | [fetch](/docs/api/fetch) |
 | `WebSocket` | WebSocket client (max 64 sockets) | `net` | [WebSocket](/docs/api/websocket) |
 | `Worker` | OS-thread worker (max 8) | — (restricted scope) | [Worker](/docs/api/worker) |
@@ -55,9 +55,11 @@ flag a global needs; `—` means it is always available. Full model:
 | `Logger`, `log` | Structured JSON logger with child bindings | — | [Logger](/docs/api/logger) |
 | `Router`, `URLPattern` | URL pattern matching and route dispatch | — | [http](/docs/api/http) |
 | `escapeHtml` | HTML entity escaping helper | — | — |
-| `WritableStream`, `TransformStream` | Web Streams writable and transform primitives | — | [ReadableStream](/docs/api/streams) |
-| `CompressionStream`, `DecompressionStream` | Streaming gzip / deflate compression | — | — |
+| `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` | Web Streams writable, transform, and queuing primitives | — | [Streams](/docs/api/streams) |
+| `CompressionStream`, `DecompressionStream` | Streaming `gzip`, `deflate`, `deflate-raw` (plus `zstd` decompression) | — | — |
 | `Event`, `CustomEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | — |
+| `navigator`, `reportError` | `navigator.userAgent` and global error reporter | — | — |
+| `Uint8Array` (extensions) | Native `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` | — | — |
 | `ffi` | C-ABI shared libraries (`--allow-ffi`) | `ffi` | [FFI](/docs/api/ffi) |
 | `permissions` | Enabled categories as live booleans + `revoke({ name, path?, host?, variable? })` | — | [Permissions](/docs/concepts/permissions) |
 | `import.meta.url` | `file://` URL of imported modules (`undefined` in entry modules) | — | [Modules](/docs/guides/modules) |
@@ -166,7 +168,6 @@ use instead:
 | `process.nextTick` | `queueMicrotask(fn)` |
 | `setImmediate` | `setTimeout(fn, 0)` |
 | `addEventListener` on `WebSocket` | `ws.onopen = …` style handlers |
-| `TextEncoder#encodeInto` | `encode()` |
 | `process.stderr` / Node stream events on stdio | `console.*` (stderr), `process.stdout.write`, `process.stdin.read()` / `readSync()` |
 | DOM, `window` | backend runtime |
 

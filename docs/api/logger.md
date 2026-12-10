@@ -31,3 +31,9 @@ reqLog.warn("slow_query", { ms: 142 });
 | `child(bindings)` | `(object) → Logger` | Create a child logger inheriting level and merged bindings |
 | `setLevel(level)` | `(string) → undefined` | Change log threshold (`"debug"`, `"info"`, `"warn"`, `"error"`, `"silent"`) |
 | `getLevel()` | `() → string` | Return current log level |
+
+## Defaults & Limits
+
+- Default log level is `"info"`.
+- Line length is capped at `16 KiB` (`MAX_LOG_LINE_BYTES`); objects are capped at `64` fields (`MAX_LOG_FIELDS`).
+- Reserved keys `"level"`, `"time"`, and `"msg"` in `bindings` or `fields` are silently skipped.

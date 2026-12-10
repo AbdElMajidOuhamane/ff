@@ -20,6 +20,7 @@ ff client.js --allow-net=127.0.0.1:9000
   - `e.name === "PermissionDenied"`, `e.code === "PERMISSION_DENIED"`
   - `e.message`: `tcp.connect requires --allow-net for '<hostname>:<port>'`
 - IPv6 ports require brackets in the CLI flag (`--allow-net=[::1]:9000`).
+- With `--deny-private-net`, connecting to a private/loopback/link-local/CGNAT IP synchronously throws `PermissionDenied` (`tcp.connect requires --allow-net for '<host>:<port>'`).
 - Full model: [Permissions](/docs/concepts/permissions).
 
 ## Quick look

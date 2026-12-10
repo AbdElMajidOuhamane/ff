@@ -27,7 +27,7 @@ There is no single "4-thread pool" doing everything. Each subsystem owns its thr
 | `std.Io.Threaded` (`fetch` / client TLS) | up to 32 (1 MB stack each) | DNS/connect/TLS backing I/O for outbound HTTP clients |
 | WebSocket client | 1 worker thread (1 MB stack, lazy) | drives all 64 client `WebSocket` sockets (`ws://` / `wss://`) |
 | `--cpu-budget` / `--wall-timeout` / `--watch` | 1 each (1 MB stack) | interrupt/timeout monitor (20 ms poll when `--cpu-budget > 0` or `--wall-timeout > 0`) and parent watchdog |
-| Postgres / server TLS | none | event-driven on the loop thread; no helper threads |
+| Postgres / Redis / server TLS | none | event-driven on the loop thread; no helper threads |
 | `Worker` | up to 8 OS threads (`>= max(8 MB, 2 * --max-stack)`) | one JS runtime + `--worker-heap` (`min(32 MB, max-heap)` default), running an independent `libxev` loop; 4 MB per message |
 
 JavaScript itself never runs in parallel with other JavaScript. Two JS
@@ -103,7 +103,7 @@ and talk only by messages (structured clone). The worker scope has
 | Resource | Cap |
 |---|---|
 | Concurrent `fetch` | 16 slots, one thread each |
-| Concurrent HTTP connections | 512 |
+| Concurrent HTTP connections | `512` default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at `512`) |
 | Loop / `fs` / `ffi` pools | 4 threads each (separate pools) |
 | Concurrent `fs.*Async` jobs | 16 (17th throws `OutOfMemory`) |
 | Concurrent `ffi` `nonblocking` jobs | 32 (33rd throws `OutOfMemory`) |

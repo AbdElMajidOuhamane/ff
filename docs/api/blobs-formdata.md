@@ -39,11 +39,12 @@ const b2 = new Blob(["<svg/>"], { type: "image/svg+xml" });
 
 | Member | Description |
 |--------|-------------|
-| `new Blob(parts?, options?)` | `parts`: array of strings / buffers / blobs; `options.type`: MIME string (normalized: lowercase, `; params` stripped; `""` when omitted — never sniffed) |
+| `new Blob(parts?, options?)` | `parts`: any iterable of strings / buffers / blobs; `options.type`: MIME string (normalized: lowercase, `; params` stripped; `""` when omitted — never sniffed); `options.endings`: `"transparent"` (default) or `"native"` |
 | `size` | Byte length (number property) |
 | `type` | MIME type string (property, `""` when unknown) |
 | `slice(start?, end?, type?)` | New `Blob` windowed over the bytes |
-| `text()` | `Promise<string>` — decode as UTF-8 |
+| `stream()` | `ReadableStream` yielding the blob's bytes as a `Uint8Array` chunk |
+| `text()` | `Promise<string>` — decode as UTF-8 (strips a leading UTF-8 BOM) |
 | `arrayBuffer()` | `Promise<ArrayBuffer>` |
 | `bytes()` | `Promise<Uint8Array>` |
 
@@ -53,8 +54,6 @@ console.log(b.size, b.type); // 11 "text/plain"
 console.log(await b.slice(0, 5).text()); // "hello"
 console.log((await b.bytes()).length); // 11
 ```
-
-> **Note:** There is no `blob.stream()`. Read with `text()` / `arrayBuffer()` / `bytes()`.
 
 > **Known issue:** a `Blob` body is stringified to `"[object Object]"`, not sent as bytes — and no `content-type` is inferred. Send the text yourself:
 
@@ -66,6 +65,23 @@ await fetch("https://api.example.com/raw", {
   body: await blob.text(),
 });
 ```
+
+## `File` reference
+
+`File` is a global constructor inheriting from `Blob.prototype`:
+
+```js
+const f = new File(["hello"], "hello.txt", {
+  type: "text/plain",
+  lastModified: Date.now(),
+});
+f.name;         // "hello.txt"
+f.lastModified; // timestamp in ms
+f.size;         // 5
+f.type;         // "text/plain"
+```
+
+- `new File(fileBits, fileName, options?)` supports `{ type?, endings?, lastModified? }` (`lastModified` defaults to `Date.now()`).
 
 ## `FormData` reference
 
@@ -79,13 +95,13 @@ form.append("avatar", blob, "avatar.png");
 
 | Method | Description |
 |--------|-------------|
-| `append(name, value, filename?)` | Add a field (third arg names a `Blob` part; file parts read back as plain `Blob` — no `File` class or `.name`) |
+| `append(name, value, filename?)` | Add a field (third arg names a `Blob` part; file parts from `FormData.get()` read back as plain `Blob`) |
 | `set(name, value)` | Replace all values for the field (uses swap-remove; any 3rd arg is ignored) |
 | `get(name)` | First value (`string` or `Blob`), or `null` |
 | `getAll(name)` | All values as an array |
 | `has(name)` | Presence check |
 | `delete(name)` | Remove the field (uses swap-remove) |
-| `entries()` / `keys()` / `values()` | Return plain **Arrays** (not iterators; `FormData` is not iterable) |
+| `entries()` / `keys()` / `values()` | Return standard JS iterators (`FormData` is iterable via `for (const [k, v] of form)`) |
 | `forEach(fn)` | Iterate `(value, key, formData)` |
 | `size()` | Field count — a **method**, not a property (unlike `Blob.size`); call it |
 
@@ -175,7 +191,5 @@ curl -X POST http://127.0.0.1:3000/drop --data-binary @photo.png
 **`get("field")` returns null** — the field name is misspelled (names are exact, case-sensitive) or the request wasn't multipart/urlencoded at all. Check `form.has(name)` and `form.size()` first.
 
 **Binary corrupted through the handler** — the `(url, method, body)` handler form stringifies bodies. Keep binary uploads on paths served to real `fetch` clients, or accept base64 text and decode server-side.
-
-**`X is not a function` on `blob.stream()`** — doesn't exist. Use `text()` / `arrayBuffer()` / `bytes()`.
 
 **Server rejects an HTTP/1.1 upload over 1 MB with `413`** — HTTP/1.1 requests up to 4 KB (headers + body) use a static buffer, and larger bodies spill to the heap up to **1 MB** per request (64 MB process-wide spill cap; HTTP/2 allows up to 10 MB per stream / 16 MB per session). Responses allow bodies up to 10 MB (a 64 KB stage buffer spills to the heap past that). Chunk HTTP/1.1 uploads larger than 1 MB across requests.

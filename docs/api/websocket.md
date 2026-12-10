@@ -289,7 +289,7 @@ Connect clients with `--allow-net=127.0.0.1:3000`.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Client sockets | 64 per process | Extra connects fail |
+| Client sockets | 64 per process | Extra connects throw synchronously `TypeError: WebSocket: WebSocket: no connection slots available` |
 | Message size | `16384` bytes (`16 KB`) per message | Server and client RX close with `1009` when a frame or assembled fragmented message exceeds `16384` bytes (server RX streams single frames > 4 KiB across reads into the `16384`-byte message buffer; client frames over the 64 KiB `RDBUF` close with `1006` first). Server TX fits at most `16370` bytes of payload (16 KiB write buffer minus the 14-byte frame header); larger sends close with `1009`. Client TX silently truncates at `16384` bytes |
 | Handshake URL path (client) | 512 bytes | Longer paths fail; CRLF/control characters rejected. The server has no 512-byte path limit — the whole request head must fit 4 KiB |
 | Frame masking | Required from clients per RFC 6455 | Server rejects unmasked client frames and closes socket |
@@ -316,4 +316,4 @@ match `127.0.0.1`. The constructor throws before any socket is opened.
 
 **Binary arrives as `Uint8Array`, not string** — check `typeof data === "string"` first, per the table above.
 
-**Client connect fails** — confirm the `ws://`/`wss://` scheme, the 512-byte path limit, and (for `wss://`) the CA trust setup from the fetch guide.
+**Client connect fails** — confirm the `ws://`/`wss://` scheme, the 512-byte path limit, and (for `wss://`) the CA trust setup from the fetch guide. With `--deny-private-net`, connections resolving to a private/loopback/link-local/CGNAT IP close with code `1006` and reason `"PermissionDenied: private network"`.

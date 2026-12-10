@@ -18,21 +18,24 @@ const setCookie = cookies.serialize("sid", "xyz", {
   httpOnly: true,
   secure: true,
   sameSite: "strict", // "strict" | "lax" | "none"
+  domain: "example.com",
   path: "/",
   maxAge: 3600,
 });
 ```
 
+- Limits: `MAX_COOKIE_HEADER_BYTES = 16 KiB` (`RangeError` when exceeded), `MAX_COOKIES_PER_HEADER = 128`, `MAX_COOKIE_SERIALIZE_BYTES = 8 KiB`.
+
 ## `Cache` (LRU + TTL)
 
 ```js
 const cache = new Cache({
-  maxSize: 500, // max entries before LRU eviction
-  ttlMs: 30_000, // optional default TTL in ms
+  maxSize: 500,        // default: 1024 (range 1..65536)
+  defaultTtlMs: 30_000, // default: 0 (no expiration)
 });
 
-cache.set("user:1", { name: "Alice" });
-cache.set("temp", 123, 5000); // optional per-entry TTL override (ms)
+cache.set("user:1", { name: "Alice" }); // returns `this` (chainable)
+cache.set("temp", 123, 5000);           // optional per-entry TTL override (ms)
 cache.has("user:1"); // true
 cache.get("user:1"); // { name: "Alice" } | undefined
 cache.size;          // number of live entries
@@ -44,8 +47,9 @@ cache.clear();
 
 ```js
 const limiter = new RateLimiter({
-  maxRequests: 100,
-  windowMs: 60_000,
+  maxRequests: 100, // default: 60
+  windowMs: 60_000, // default: 60_000
+  maxKeys: 16_384,  // default: 16_384 (range 1..65536)
 });
 
 const res = limiter.check(clientIp);

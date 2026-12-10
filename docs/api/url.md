@@ -1,12 +1,12 @@
 ---
 title: URL
-description: URL and URLSearchParams — parsing, mutation, base resolution, parse/canParse statics.
+description: URL and URLSearchParams — WHATWG parsing, mutation, live searchParams sync, and parse/canParse statics.
 order: 12
 ---
 
 # `URL`
 
-A complete WHATWG-style URL implementation:
+A WHATWG-compliant URL and query string implementation:
 
 ```js
 const u = new URL("/a/b?x=1#frag", "https://h.example:8443");
@@ -39,18 +39,18 @@ new URL("//cdn.x.dev/a.js", "https://x.dev").href; // "https://cdn.x.dev/a.js"
 
 | Property | Settable | Description |
 |---|---|---|
-| `href` | yes | Full URL — setting re-parses everything |
+| `href` | yes | Full URL — setting re-parses everything (throws `TypeError: Invalid URL` on invalid URLs) |
 | `origin` | **no** | Scheme + host + port |
 | `protocol` | yes | Includes the `:` |
 | `host` | yes | Hostname + port |
 | `hostname` | yes | Host without port |
 | `port` | yes | Empty string if default |
 | `pathname` | yes | Path |
-| `search` | yes | Includes leading `?` |
+| `search` | yes | Includes leading `?` (preserves `#hash`) |
 | `hash` | yes | Includes leading `#` |
 | `username` | yes | Before `@` |
 | `password` | yes | After `@` |
-| `searchParams` | yes (own property) | Read view of the query — reflects URL edits, but edits to it never flow back (see below) |
+| `searchParams` | **no** (getter) | Live `URLSearchParams` view — mutations sync back to `url.search` / `url.href` |
 
 Setting a component updates the whole URL:
 
@@ -72,11 +72,11 @@ String(u);      // "https://x.dev/a?b=1"
 ### Statics
 
 ```js
-URL.parse("not a url");          // null        — never throws
-URL.parse("https://x.dev");      // URL instance
+URL.parse("not a url");             // null        — never throws
+URL.parse("https://x.dev");         // URL instance
 URL.parse("/rel", "https://x.dev"); // URL resolved against base
-URL.canParse("https://x.dev");   // true
-URL.canParse("not a url");       // false
+URL.canParse("https://x.dev");      // true
+URL.canParse("not a url");          // false
 ```
 
 | Static | Signature | Behaviour |
@@ -93,75 +93,66 @@ if (!u) return new Response("bad url", { status: 400 });
 
 ## `URLSearchParams`
 
-Reached through `url.searchParams` or constructed directly from a query string (non-string arguments such as objects/arrays/other `URLSearchParams` yield empty instances, and a leading `?` is **not** stripped — `new URLSearchParams("?a=1")` keeps key `"?a"`):
+Reached through `url.searchParams` or constructed from a query string (leading `?` is stripped), an iterable of `[key, value]` pairs (arrays, `Map`, another `URLSearchParams`), or a plain record object:
 
 ```js
-const sp = new URLSearchParams("a=1&b=2");
+const sp = new URLSearchParams("?a=1&b=2");
 sp.append("a", "10");
 sp.set("c", "3");
 sp.get("a");          // "1"   (first match)
 sp.getAll("a");       // ["1", "10"]
 sp.has("b");          // true
 sp.delete("b");
-sp.toString();        // "a=1&c=3&a=10"  (delete swap-removes last entry into deleted slot; NOT percent-encoded)
-sp.size();            // 3      ← a METHOD, not a property
+sp.toString();        // "a=1&a=10&c=3"  (insertion order preserved; form-urlencoded)
+sp.size;              // 3      ← getter property
 ```
 
-### Methods
+### Methods & properties
 
-| Method | Signature | Notes |
+| Member | Signature / Type | Notes |
 |---|---|---|
-| `get(name)` | `(string) → string \| null` | First value, verbatim (no percent-decoding) |
-| `getAll(name)` | `(string) → string[]` | All values |
+| `size` | `number` (getter) | Number of entries (`sp.size`, not a function) |
+| `get(name)` | `(string) → string \| null` | First decoded value, or `null` |
+| `getAll(name)` | `(string) → string[]` | All decoded values |
 | `has(name, value?)` | `(string, string?) → boolean` | Optional `value` restricts match to entries matching both name and value |
-| `set(name, value)` | `(string, string)` | Replaces all matches (duplicate removal swap-removes later entries) |
-| `append(name, value)` | `(string, string)` | |
-| `delete(name, value?)` | `(string, string?) → void` | Swap-removes all entries for `name`, or only entries matching `(name, value)` when `value` is given |
-| `sort()` | `() → void` | Key order (call when deterministic order is needed after `delete`/`set`) |
-| `toString()` | `() → string` | `a=1&b=2` — verbatim, never percent-encoded |
-| `size()` | `() → number` | **Call it** — it's a function |
-| `entries()` / `keys()` / `values()` | `() → string[][]` / `string[]` / `string[]` | Return **arrays**, not iterators |
+| `set(name, value)` | `(string, string) → void` | Replaces first match and removes duplicates in order |
+| `append(name, value)` | `(string, string) → void` | Appends a new entry |
+| `delete(name, value?)` | `(string, string?) → void` | Removes all entries for `name`, or only entries matching `(name, value)` when `value` is given, preserving order |
+| `sort()` | `() → void` | Stable sort by key (UTF-16 code units) |
+| `toString()` | `() → string` | `application/x-www-form-urlencoded` serialized string (` ` → `+`, non-unreserved → `%XX`) |
+| `entries()` / `keys()` / `values()` | `() → Iterator` | Return standard JS iterators |
+| `[Symbol.iterator]` | `() → Iterator` | Alias of `entries()` — `for (const [k, v] of sp)` works |
 | `forEach(fn)` | `((value, key, parent) => void)` | |
 
-### The view is one-way
+### Live two-way sync with `URL`
 
-Edits to the URL re-parse the params — but edits to the params never
-touch the URL:
+Edits to `url.search` update `url.searchParams`, and edits to `url.searchParams` (`set`, `append`, `delete`, `sort`) sync back to `url.search` and `url.href`:
 
 ```js
 const u = new URL("https://x.dev/?x=1");
-u.search = "y=2";                    // re-parses …
-u.searchParams.get("y");             // "2" — params followed the URL
+u.search = "y=2";                    // updates searchParams
+u.searchParams.get("y");             // "2"
 
-u.searchParams.append("z", "3");     // …but not vice versa
-u.href;                              // "https://x.dev/?y=2" — z is lost
+u.searchParams.append("z", "3");     // syncs back to u.search / u.href
+u.href;                              // "https://x.dev/?y=2&z=3"
 ```
 
 ## Patterns
 
 ### Build a query safely
 
-Nothing here percent-encodes: `set()` stores values verbatim,
-`toString()` emits them verbatim, and the URL parser percent-*decodes*
-`%XX` on the way in (so a decoded `&` or `=` silently splits fields —
-`%26` becomes a field separator, `%23` truncates at `#`). `encodeURIComponent`
-exists — use it, and keep encoded text out of `new URL` / `.search`:
+`URLSearchParams` automatically percent-encodes keys and values on `toString()` (using `application/x-www-form-urlencoded`, where spaces become `+`):
 
 ```js
-const qs = "q=" + encodeURIComponent("café & tea") + "&page=2";
-const res = await fetch("https://api.example.com/search?" + qs);
-// wire query: q=caf%C3%A9%20%26%20tea&page=2 — intact
+const sp = new URLSearchParams({ q: "café & tea", page: "2" });
+const res = await fetch("https://api.example.com/search?" + sp.toString());
+// wire query: q=caf%C3%A9+%26+tea&page=2
 ```
-
-Two things that look right but aren't: `fetch(urlObject)` rejects with
-`"Invalid URL"` — always pass a string (`fetch(u.href)`) — and
-`u.searchParams.set(...)` followed by `fetch(u.href)` sends the *old*
-query, because param edits never reach the URL.
 
 ### Parse a request URL
 
 ```js
-http.serve({ port: 3000 }, (raw, method) => {
+http.serve({ port: 3000 }, (raw) => {
   const u = new URL(raw, "http://localhost");
   if (u.pathname === "/health") return Response.json({ ok: true });
   return Response.json({ path: u.pathname, page: u.searchParams.get("page") });
@@ -170,28 +161,10 @@ http.serve({ port: 3000 }, (raw, method) => {
 
 ## Gotchas
 
-- `searchParams.size` and `Headers.size` are **functions** — call them
-  (`sp.size()`), they are not numeric properties.
-- `new URLSearchParams(init)` accepts strings only (objects, pair arrays, and
-  other `URLSearchParams` produce an empty instance) and preserves a leading
-  `?` (e.g. `"?a=1"` creates key `"?a"`).
-- `delete()` and duplicate-removing `set()` swap-remove entries, so
-  insertion order is not preserved across edits — call `sp.sort()` if
-  deterministic ordering matters.
-- Query values are never percent-encoded on output — but the URL parser
-  *decodes* `%XX` on input. Encode with `encodeURIComponent` and keep
-  encoded strings out of `new URL` / `.search`.
-- `fetch()` takes a URL *string*, not a `URL` object (`fetch(u)` rejects with
-  `"Invalid URL"` — use `fetch(u.href)`).
-- `for...of` doesn't work on `URLSearchParams` (or `Headers`) — loop over
-  `.entries()` instead.
+- `URLSearchParams.size` is a **getter property** (`sp.size`), whereas `Headers.size()` and `FormData.size()` are **methods**.
+- `fetch()` takes a URL *string*, not a `URL` object (`fetch(u)` rejects with `"Invalid URL"` — use `fetch(u.href)`).
 - `URL.parse` returns `null`; the **constructor throws**. Pick per context.
-- Construction (`new URL()` / `URL.parse()`) allocates dynamically, **but**
-  property setters (`u.href =`, `u.pathname =`, `u.search =`, etc.) recompose
-  into a fixed **8192-byte** stack buffer and silently no-op past 8192 bytes.
-  Setting `u.search = ...` also strips any existing `#hash`.
 - `origin` is read-only; use `href = …` to change the host.
-- No `URL.canParse` in very old environments — it exists here.
 
 ## See also
 

@@ -33,6 +33,7 @@ Add the app's other flags as needed.
 | `FF_CA_FILE` | runtime `fetch` / `WebSocket` client | Extra CA bundle trusted for outbound HTTPS/WSS |
 | `FF_MAX_HEAP` | runtime startup | JS main heap size (`8MB`–`4GB`, default `64MB`; overridden by `--max-heap`) |
 | `FF_CPU_BUDGET` | runtime startup | Consecutive JS CPU interrupt budget in ms (`0`–`3600000`, default `0`; overridden by `--cpu-budget`) |
+| `FF_WALL_TIMEOUT` | runtime startup | Process wall-clock timeout in ms (`0`–`3600000`, default `0`; overridden by `--wall-timeout`; exits `124`) |
 | `FF_WATCH_PARENT` | child spawned by `ff --watch` | Internal supervisor PID so the child exits if `--watch` dies |
 | `NO_COLOR` | CLI output | Presence (any value) disables ANSI colors in CLI diagnostics |
 
@@ -94,13 +95,23 @@ An explicit `--max-heap` flag on the command line overrides `FF_MAX_HEAP`.
 
 ### `FF_CPU_BUDGET` — JS CPU interrupt watchdog
 
-Interrupts consecutive synchronous JS execution after `N` milliseconds (`0`–`3600000`, default `0` = disabled) on `ff <file.js>`, `ff -e`, HTTP handlers, timers, microtasks, streams, and worker eval/`onmessage` (top-level eval in `ff start`, `ff test`, `ff repl`, `.ffbc`, and `--standalone` is not guarded):
+Interrupts consecutive synchronous JS execution after `N` milliseconds (`0`–`3600000`, default `0` = disabled) on `ff <file.js>`, `ff -e`, `.ffbc` / `--standalone`, HTTP handlers, timers, microtasks, streams, and worker eval/`onmessage` (top-level eval in `ff start`, `ff test`, and `ff repl` is not guarded):
 
 ```sh
 FF_CPU_BUDGET=1000 ff worker-heavy.js
 ```
 
 An explicit `--cpu-budget` flag overrides `FF_CPU_BUDGET`. Requires no `--allow-env` grant.
+
+### `FF_WALL_TIMEOUT` — process wall-clock timeout
+
+Terminates the entire process with exit code `124` if wall-clock uptime exceeds `N` milliseconds (`0`–`3600000`, default `0` = disabled):
+
+```sh
+FF_WALL_TIMEOUT=5000 ff job.js
+```
+
+An explicit `--wall-timeout` flag overrides `FF_WALL_TIMEOUT`. Requires no `--allow-env` grant.
 
 `FF_CA_FILE` only changes trust. It does **not** grant network access:
 outbound `fetch` / `WebSocket` calls still need `--allow-net` for their
@@ -163,7 +174,7 @@ FF_ECHO=1 ff app.js --allow-env=FF_ECHO
 
 Without the grant, `process.env.FF_ECHO` is `undefined` even though echo mode
 is active. The same applies to `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`,
-`FF_CPU_BUDGET`, `FF_WATCH_PARENT`, and `NO_COLOR`.
+`FF_CPU_BUDGET`, `FF_WALL_TIMEOUT`, `FF_WATCH_PARENT`, and `NO_COLOR`.
 
 ### Database environment variables
 

@@ -1,13 +1,12 @@
 ---
 title: Text encoding
-description: TextEncoder and TextDecoder — UTF-8 only, lossy by default, no encodeInto.
+description: TextEncoder, TextDecoder, TextEncoderStream, and TextDecoderStream — WHATWG multi-encoding, encodeInto, fatal/ignoreBOM, and streaming.
 order: 10
 ---
 
 # Text encoding
 
-UTF-8 only. Both constructors **ignore their arguments** — there is no
-`latin1`, `utf-16`, or `fatal` mode.
+WHATWG `TextEncoder`, `TextDecoder`, `TextEncoderStream`, and `TextDecoderStream` are available globally with no imports.
 
 ```js
 const enc = new TextEncoder();
@@ -22,69 +21,105 @@ const text = dec.decode(bytes);           // "héllo"
 | Member | Type | Description |
 |---|---|---|
 | `encoding` | `string` | Always `"utf-8"` |
-| `encode(input)` | `(string) → Uint8Array` | UTF-8 bytes (`encode()` / `encode(undefined)` coerces `undefined` to `"undefined"`) |
+| `encode(input?)` | `(string?) → Uint8Array` | Encodes UTF-8 bytes (`encode()` / `encode(undefined)` returns an empty `Uint8Array(0)`) |
+| `encodeInto(source, destination)` | `(string, Uint8Array) → { read, written }` | Encodes `source` into `destination`, returning UTF-16 code units `read` and UTF-8 bytes `written` |
 
 ```js
 const enc = new TextEncoder();
 enc.encoding;                     // "utf-8"
 [...enc.encode("hi")];            // [104, 105]
 [...enc.encode("")];              // []
-```
+[...enc.encode()];                // []
 
-There is **no `encodeInto`** — write into a target buffer yourself:
-
-```js
-function encodeInto(str) {                 // poor man's encodeInto
-  const bytes = new TextEncoder().encode(str);
-  return { read: str.length, written: bytes.length, bytes };
-}
+const buf = new Uint8Array(8);
+const res = enc.encodeInto("héllo", buf);
+// res: { read: 5, written: 6 }
 ```
 
 ## `TextDecoder`
 
+```js
+new TextDecoder(label?, options?)
+```
+
 | Member | Type | Description |
 |---|---|---|
-| `encoding` | `string` | Always `"utf-8"` (`.fatal` and `.ignoreBOM` are not defined / `undefined`) |
-| `decode(input?)` | `(ArrayBuffer \| TypedArray) → string` | UTF-8 → string (`decode()` returns `""`; passing explicit `undefined` throws `TypeError`) |
+| `encoding` | `string` | Canonical WHATWG encoding name (e.g. `"utf-8"`, `"windows-1252"`, `"utf-16le"`) |
+| `fatal` | `boolean` | `true` if `fatal: true` was passed (throws `TypeError` on invalid byte sequences) |
+| `ignoreBOM` | `boolean` | `true` if `ignoreBOM: true` was passed (preserves leading BOM instead of stripping it) |
+| `decode(input?, options?)` | `(ArrayBuffer \| ArrayBufferView?, { stream? }) → string` | Decodes bytes to string (`decode()` and `decode(undefined)` return `""`) |
+
+### Supported encodings
+
+`TextDecoder` supports WHATWG encoding labels:
+
+- **UTF-8** (`"utf-8"`, `"utf8"`, `"unicode-1-1-utf-8"`, etc. — default)
+- **UTF-16LE / UTF-16BE** (`"utf-16le"`, `"utf-16"`, `"utf-16be"`)
+- **ISO-2022-JP** (`"iso-2022-jp"`)
+- **`x-user-defined`**
+- **Single-byte encodings:** `"windows-1252"` (`"latin1"`, `"iso-8859-1"`, `"ascii"`), `"iso-8859-2"` through `"iso-8859-16"` (except `"iso-8859-11"`), `"koi8-r"`, `"koi8-u"`, `"windows-1250"` through `"windows-1258"`, `"ibm866"`, `"macintosh"`, `"x-mac-cyrillic"`.
+
+Unknown labels or `"replacement"` throw `RangeError: The given encoding is not supported.`.
+
+```js
+new TextDecoder("latin1").encoding;       // "windows-1252"
+new TextDecoder("utf-16le").encoding;     // "utf-16le"
+```
+
+### `fatal` and `ignoreBOM`
+
+By default, `fatal` is `false` (malformed sequences become U+FFFD `\uFFFD`) and `ignoreBOM` is `false` (leading UTF-8 / UTF-16LE / UTF-16BE BOMs are stripped):
+
+```js
+const lossy = new TextDecoder();
+lossy.decode(new Uint8Array([0x41, 0xff, 0x42]));
+// "A\uFFFDB"
+
+const strict = new TextDecoder("utf-8", { fatal: true });
+strict.fatal; // true
+strict.decode(new Uint8Array([0xff]));
+// TypeError: The encoded data was not valid
+```
+
+### Streaming decode
+
+Pass `{ stream: true }` to preserve partial multi-byte UTF-8, UTF-16, or ISO-2022-JP state across chunks, then call `decode()` (or `decode(lastChunk)`) without `stream: true` to flush:
 
 ```js
 const dec = new TextDecoder();
-dec.encoding;                          // "utf-8"
-dec.decode();                          // ""  (0 arguments)
-dec.decode(enc.encode("ok"));          // "ok"
-dec.decode(new Uint8Array([0xff, 0x41]));  // "\uFFFDA"  — never throws
+let out = "";
+out += dec.decode(new Uint8Array([0xf0, 0x9f]), { stream: true });
+out += dec.decode(new Uint8Array([0x98, 0x80]));
+// out === "😀"
 ```
-
-### Invalid bytes are replaced, never fatal
-
-Malformed UTF-8 becomes U+FFFD (`\uFFFD`) — byte by byte:
-
-```js
-dec.decode(new Uint8Array([0x41, 0xff, 0x42]));
-// "A\uFFFDB"
-```
-
-There is no `fatal: true` mode: `new TextDecoder("utf-8", { fatal: true })`
-parses but the options are ignored.
 
 ### Wrong input type throws
 
 ```js
 dec.decode("not bytes");
-// TypeError: TextDecoder.decode requires ArrayBuffer or TypedArray input
+// TypeError: TextDecoder.decode requires ArrayBuffer or ArrayBufferView input
 ```
 
-Strings are rejected — convert with `encode()` first. `ArrayBuffer` itself
-is accepted:
+Strings are rejected — convert with `encode()` first. Both `ArrayBuffer` and any `ArrayBufferView` (`Uint8Array`, `DataView`, etc.) are accepted.
+
+## `TextEncoderStream` and `TextDecoderStream`
+
+Streaming `TransformStream`-compatible wrappers are available globally:
 
 ```js
-dec.decode(enc.encode("ok").buffer);   // "ok"
+const encStream = new TextEncoderStream();
+// encStream.encoding === "utf-8"
+// encStream.readable, encStream.writable
+
+const decStream = new TextDecoderStream("utf-8", { fatal: false, ignoreBOM: false });
+// decStream.encoding, decStream.fatal, decStream.ignoreBOM
+// decStream.readable, decStream.writable
 ```
 
-### Constructor labels are ignored
+Use them with `ReadableStream.pipeThrough()`:
 
 ```js
-new TextDecoder("latin1").encoding;    // "utf-8"  — silently ignored
+const textStream = byteStream.pipeThrough(new TextDecoderStream());
 ```
 
 ## Patterns
@@ -99,25 +134,19 @@ const data = JSON.parse(new TextDecoder().decode(await res.arrayBuffer()));
 ### Base64 → bytes → string
 
 ```js
-const bin = atob(base64);
-const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+const bytes = Uint8Array.fromBase64(base64);
 console.log(new TextDecoder().decode(bytes));
 ```
 
 ## Gotchas
 
-- Both classes are **UTF-8 only**; labels don't change behaviour, and `TextDecoder` instances do not define `.fatal` or `.ignoreBOM` (`undefined`).
-- `decode()` is **lossy by design** — invalid sequences become U+FFFD (`\uFFFD`). If you
-  need to detect corruption, validate the bytes yourself
-  (`TextDecoder` won't tell you).
-- `encode()` or `encode(undefined)` coerces `undefined` to the 9-byte string `"undefined"` (rather than an empty `Uint8Array`); 0-arg `decode()` returns `""`, whereas `decode(undefined)` throws `TypeError`.
-- `encode()` allocates a fresh `Uint8Array` per call — don't call it in a
-  hot loop with large strings.
-- No streaming: `decode(chunk, { stream: true })` ignores the option and
-  may mangle multi-byte characters split across chunks.
+- `encode()` allocates a fresh `Uint8Array` per call — use `encodeInto(str, existingBuf)` in hot loops to avoid allocations.
+- `new TextDecoder("latin1").encoding` normalizes to `"windows-1252"` per the WHATWG Encoding Standard.
+- `decode(undefined)` returns `""` (just like `decode()`), whereas non-buffer values like `"text"` or `123` throw `TypeError`.
 
 ## See also
 
 - [`fetch`](/docs/api/fetch) — reading response bodies
 - [Blob and FormData](/docs/api/blobs-formdata)
+- [Streams](/docs/api/streams)
 - [Compatibility](/docs/reference/compatibility)

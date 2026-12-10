@@ -124,9 +124,10 @@ const res = await fetch("https://example.com/api", {
 | Member | Description |
 |--------|-------------|
 | `new AbortController()` | Creates `{ signal, abort(reason?) }` |
-| `AbortSignal.abort(reason?)` | Returns an already-aborted `AbortSignal` (`AbortSignal` is a namespace object, not a constructor) |
-| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with an `Error` named `TimeoutError` after `ms`. It consumes one of the 128 timer slots as soon as it is created (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
-| `signal.aborted` / `signal.reason` | Boolean state and rejection reason. With no argument the reason is an `Error` with `name: "AbortError"` and `message: "The operation was aborted"` (not a bare string) |
+| `AbortSignal.abort(reason?)` | Returns an already-aborted `AbortSignal` (`AbortSignal` is a constructor function, so `instanceof AbortSignal` works, though `new AbortSignal()` throws `TypeError: Illegal constructor`) |
+| `AbortSignal.any(iterable)` | Returns an `AbortSignal` that aborts when any signal in `iterable` aborts (up to 256 dependents) |
+| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with a `DOMException` named `TimeoutError` (falling back to `Error` if `DOMException` is unavailable) after `ms`. It consumes one of the 128 timer slots as soon as it is created (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
+| `signal.aborted` / `signal.reason` | Boolean state and rejection reason. With no argument the reason is a `DOMException` with `name: "AbortError"` and `message: "The operation was aborted"` |
 | `signal.throwIfAborted()` | Throws `signal.reason` if `signal.aborted` is `true` |
 | `signal.onabort` / `addEventListener("abort", fn)` / `removeEventListener("abort", fn)` | Abort listeners (takes 2 args; listeners fire at most once and clear on abort) |
 
@@ -230,9 +231,9 @@ Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeE
 
 Followed automatically up to 5 hops. `res.redirected` and `res.url` tell you where the response actually came from. Past 5 hops, `fetch` rejects the promise with the plain string `"Too many redirects"`. There is no manual-redirect mode.
 
-Every hop is re-checked against `--allow-net`. A redirect from an allowed host
+Every hop is re-checked against `--allow-net` and `--deny-private-net`. A redirect from an allowed host
 to a host outside the scope rejects the promise with the string
-`"PermissionDenied: fetch requires --allow-net"`; the initial request is not
+`"PermissionDenied: fetch requires --allow-net"`; when `--deny-private-net` is active, any hop (initial or redirect) resolving to a private/loopback/link-local/CGNAT IP rejects with `"PermissionDenied: private network access denied (--deny-private-net)"`. The initial request is not
 retried and no `Response` is produced.
 
 Note: redirects your own `http.serve` handler returns via `Response.redirect()` carry no `Location` header, so nothing follows them — see Gotchas.

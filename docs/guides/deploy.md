@@ -17,7 +17,7 @@ code on the box, start it with `ff start` (or `ff server.js`), and verify with
 Production runs deny-by-default just like local runs. `ff start` does **not**
 read permissions from `ff.json` or from environment variables — pass `--allow-*`,
 `--deny-*`, `--env-file`, and production limit flags (`--max-heap`, `--max-stack`,
-`--worker-heap`, `--cpu-budget`) on the command line:
+`--worker-heap`, `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--max-connections`) on the command line:
 
 ```sh
 ff start --allow-net=0.0.0.0:3000 --max-heap=128MB --cpu-budget=2000
@@ -43,7 +43,7 @@ Minimum for a normal web service:
   block specific paths or hosts even inside broader allows.
 - `--allow-all` exists for fully trusted apps but gives up every boundary; do
   not use it as a deploy default.
-- `FF_ECHO`, `FF_MAX_HEAP`, and `FF_CPU_BUDGET` are runtime configuration, not
+- `FF_ECHO`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`, and `FF_WALL_TIMEOUT` are runtime configuration, not
   app env: they need no `--allow-env`, and `FF_ECHO` does not bypass `--allow-net`.
 
 A missing grant usually fails at startup with `PermissionDenied` and a

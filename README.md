@@ -42,7 +42,7 @@ Modern backend and serverless workloads don't need a 50+ MB runtime just to boot
 - **Tight memory budgets** — run dense workloads in strictly capped containers without V8 heap overhead.
 - **Batteries included** — HTTP/1.1 & HTTP/2, TLS, WebSockets, SQLite, Postgres, Redis, `fetch`, native TypeScript stripping, JWT, S3/R2, Schema validation, `Cache`/`RateLimiter`, structured `Logger`, workers, crypto, and cron all ship in one `ff` binary.
 - **Lazy by design** — 27 built-in subsystems are registered via self-replacing globals (`src/engine/lazy_api.zig`), so scripts only pay for the APIs they touch.
-- **A codebase that fits in your head** — ~49k lines of auditable Zig across 118 files, running on a single OS thread with `libxev`.
+- **A codebase that fits in your head** — ~57k lines of auditable Zig across 117 files, running on a single OS thread with `libxev`.
 
 **When NOT to use Fairyfly:** Fairyfly is *not* a browser engine or a Node.js drop-in clone. There is no DOM, no `window`, no `require()` / CommonJS, and no `node:` builtins — only pure-JS ESM packages (`ff imprint`). If you need full npm or browser parity, use Node.js, Bun, or Deno.
 
@@ -152,8 +152,8 @@ No `npm install` required for core backend primitives. Full signatures live in t
 
 | Capability | What's built in | Reference |
 |---|---|---|
-| **TypeScript** | Zero-dependency `.ts`/`.mts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/guides/typescript) |
-| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server, declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
+| **TypeScript** | Zero-dependency `.ts`/`.mts`/`.cts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/guides/typescript) |
+| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server (configurable up to 65534 via `--max-connections`), declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
 | **TLS** | BearSSL TLS 1.2 for HTTPS, WSS, and Postgres `sslmode=verify-full` | [TLS guide](https://www.fairyfly.dev/docs/guides/tls) |
 | **SQLite, Postgres & Redis** | Embedded `Database` (WAL), native `sql`/`SQL` Postgres pool, and `Redis` RESP2 client | [SQLite](https://www.fairyfly.dev/docs/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/api/postgres) · [Redis](https://www.fairyfly.dev/docs/api/redis) |
 | **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/api/jwt) · [S3](https://www.fairyfly.dev/docs/api/s3) |
@@ -189,7 +189,7 @@ ff test --allow-all
 | `--deny-private-net` | Post-DNS SSRF blocking (loopback, RFC1918, CGNAT, link-local / `169.254.169.254`, private IPv6) |
 | `--simple-sandbox` | Linux kernel sandbox (Landlock LSM + seccomp-bpf keeping `io_uring_enter` allowed; fails closed on non-Linux) |
 | `--max-heap`, `--worker-heap`, `--max-stack` | Memory & stack caps (`64MB` default heap, `min(32MB, max-heap)` worker heap, `1MB` JS stack) |
-| `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, `.env` loader |
+| `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--max-connections`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, HTTP/WS connection cap, `.env` loader |
 
 Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/concepts/permissions).
 
@@ -360,7 +360,7 @@ Three rules to keep in mind when writing Fairyfly code:
 2. **No `Buffer` or browser DOM** — use standard `Uint8Array` / `ArrayBuffer`.
 3. **No `process.nextTick`** — use `queueMicrotask()`.
 
-For all hard resource caps (512 HTTP connections, 128 timers, 8 workers, 1 MB HTTP/1.1 request body cap, 10 MB response cap) and Node/browser differences, see [Limitations](https://www.fairyfly.dev/docs/reference/limitations) and [Compatibility](https://www.fairyfly.dev/docs/reference/compatibility).
+For all hard resource caps (512 default HTTP connections — configurable via `--max-connections`, 128 timers, 8 workers, 1 MB HTTP/1.1 request body cap, 10 MB response cap) and Node/browser differences, see [Limitations](https://www.fairyfly.dev/docs/reference/limitations) and [Compatibility](https://www.fairyfly.dev/docs/reference/compatibility).
 
 ---
 

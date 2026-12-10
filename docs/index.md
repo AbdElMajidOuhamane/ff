@@ -57,7 +57,7 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | [Environment variables](/docs/guides/env) | Every `FF_` variable, `--env-file`, and `process.env` |
 | [Packages](/docs/guides/packages) | `ff imprint` / `ff sever` for ESM dependencies |
 | [Bytecode](/docs/guides/bytecode) | Ship without source via `ff compile` / `--standalone` |
-| [TypeScript](/docs/guides/typescript) | Native `.ts`/`.mts` execution, type stripping, and `ff compile` |
+| [TypeScript](/docs/guides/typescript) | Native `.ts`/`.mts`/`.cts` execution, type stripping, and `ff compile` |
 | [Testing](/docs/guides/testing) | `ff test` + `test/run.sh` with the `check`/`done` pattern |
 | [Deploy](/docs/guides/deploy) | Build, Docker, `ff start`, smoke-test, production TLS |
 
@@ -123,7 +123,7 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | `Schema` / `validate` | [API: Schema Validation](/docs/api/schema) |
 | `cookies`, `Cache`, `RateLimiter` | [API: Cookies, Cache & RateLimiter](/docs/api/web-store) |
 | `Logger` / `log` | [API: Structured Logger](/docs/api/logger) |
-| Native `.ts` / `.mts` execution | [TypeScript](/docs/guides/typescript) · [Bytecode](/docs/guides/bytecode) |
+| Native `.ts` / `.mts` / `.cts` execution | [TypeScript](/docs/guides/typescript) · [Bytecode](/docs/guides/bytecode) |
 | `Worker` | [API: Worker](/docs/api/worker) · [Workers](/docs/guides/workers) |
 | `URL` / `URLSearchParams` | [API: URL](/docs/api/url) |
 | `crypto` (including `bcrypt`), `btoa`, `atob` | [API: crypto](/docs/api/crypto) |

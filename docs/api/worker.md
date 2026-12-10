@@ -74,7 +74,7 @@ Globals available inside the worker file:
 | `crypto`, `btoa`, `atob` | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), and Base64 helpers (`crypto.bcrypt` throws) |
 | `performance` | `performance.now()` — **own** origin |
 
-Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`, `URL`/`URLSearchParams`, `Headers`/`Request`/`Response`, `Blob`/`FormData`, `ReadableStream`, `AbortController`/`AbortSignal`, `WebSocket`, `tcp`, `udp`, `ff`, `child_process`, `ffi`, `permissions`, `Worker`.
+Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `Redis`/`redis`, `S3Client`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`/`TextEncoderStream`/`TextDecoderStream`, `URL`/`URLSearchParams`/`URLPattern`, `Headers`/`Request`/`Response`, `Blob`/`File`/`FormData`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream`, `AbortController`/`AbortSignal`, `Event`/`CustomEvent`/`EventTarget`/`DOMException`, `WebSocket`, `tcp`, `udp`, `ff`, `Router`, `jwt`, `Schema`/`validate`, `cookies`/`Cache`/`RateLimiter`, `Logger`/`log`, `escapeHtml`, `navigator`, `reportError`, `child_process`, `ffi`, `permissions`, `Worker`.
 
 ```js
 // hash-worker.js

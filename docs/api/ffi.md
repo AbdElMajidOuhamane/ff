@@ -156,7 +156,7 @@ const r = ffi.ptr(0x1000n);        // raw address
 
 p.addr;        // 140234n (BigInt; null for 0-address FfiPtr)
 p.toString();  // "FfiPtr(0x224b0)"
-ffi.isNull(p); // true for null, undefined, and 0n (note: returns false for ffi.ptr(0n))
+ffi.isNull(p); // true only for null, undefined, or no argument (false for 0n and ffi.ptr(0n))
 ffi.cstring(p);        // read a C string → JS string | null
 ffi.cstring(typedArray); // same, from a buffer
 ```

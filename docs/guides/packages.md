@@ -123,19 +123,19 @@ import { nanoid } from "nanoid";
 ```
 
 Your own files use relative imports — extensions are optional (omitting
-one probes `X.js`, then `X/index.js`):
+one probes `X.ts`, `X.js`, `X/index.ts`, then `X/index.js`, and `.js` falls back to `.ts` if missing):
 
 ```js
 import { router } from "./router.js";
 import { check, done } from "./lib.mjs";
-import { helper } from "./helper";       // probes ./helper.js
+import { helper } from "./helper";       // probes ./helper.ts, ./helper.js, ...
 ```
 
 ```sh
 ff main.js
 ```
 
-> **Note:** The probe only tries `X.js` and `X/index.js`. Non-`.js`
+> **Note:** The probe only tries `X.ts`, `X.js`, `X/index.ts`, and `X/index.js`. Non-`.js`/`.ts`
 > targets (`./lib.mjs`) must be written out.
 
 ## Removing: `ff sever`

@@ -1,12 +1,12 @@
 ---
 title: TypeScript
-description: Native .ts and .mts execution, zero-dependency type stripping, and bytecode compilation.
+description: Native .ts, .mts, and .cts execution, zero-dependency type stripping, and bytecode compilation.
 order: 16
 ---
 
 # TypeScript
 
-Fairyfly executes `.ts` and `.mts` files directly with **no external transpiler or `node_modules` dependency**. Before passing source to QuickJS-ng, the runtime runs a single-pass, in-place type stripper ([`src/util/ts_strip.zig`](../../src/util/ts_strip.zig)) that blanks TypeScript-only syntax with ASCII spaces—preserving line and column numbers for stack traces.
+Fairyfly executes `.ts`, `.mts`, and `.cts` files directly with **no external transpiler or `node_modules` dependency**. Before passing source to QuickJS-ng, the runtime runs a single-pass, in-place type stripper ([`src/util/ts_strip.zig`](../../src/util/ts_strip.zig)) that blanks TypeScript-only syntax with ASCII spaces—preserving line and column numbers for stack traces.
 
 ## Running `.ts` files
 
@@ -14,7 +14,7 @@ Fairyfly executes `.ts` and `.mts` files directly with **no external transpiler 
 ff server.ts --allow-net=0.0.0.0:3000
 ```
 
-Watch mode and tests work identically:
+Watch mode works identically (note: `ff test` currently discovers `*.test.js` files only):
 
 ```sh
 ff --watch server.ts --allow-net

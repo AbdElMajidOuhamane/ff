@@ -140,7 +140,7 @@ ones cleanly:
   streams complete.
 - Enforces a 5s hard drain deadline (`SHUTDOWN_DRAIN_MS = 5000`) that force-closes any still-active sockets so `server.close()` cannot hang indefinitely.
 - Resolves the returned `Promise<void>` (and invokes optional `callback`) once
-  all 512 connection slots are free, allowing the event loop to exit naturally.
+  all active connection slots are free (default 512, configurable up to 65534 via `--max-connections`), allowing the event loop to exit naturally.
 
 ```js
 const server = http.serve({ port: 3000 }, handler);
@@ -223,6 +223,34 @@ http.serve(
 - **Key forms**: `"METHOD /path"` (method matched case-insensitively, whitespace trimmed), `"/path"` (matches any method), or `"*"` (wildcard fallback, 0 params). Keys must be `< 512` bytes; evaluated in enumeration order (first match wins).
 - **Parameters**: `:param` segments capture any non-empty segment (`> 0` chars), up to 16 params per route, passed as `params` (5th handler arg `(url, method, body, headers, params)`). Query strings (`?...`) are stripped before matching.
 - **Built-in responses**: oversized URLs are rejected before routing by the request-head limits (`431` on HTTP/1.1, `400` on HTTP/2); path matches with a mismatched method return `405 Method Not Allowed`; unmatched routes (or non-function values) return `404 Not Found`. Works on both HTTP/1.1 and HTTP/2.
+
+### `Router` and `URLPattern`
+
+`Router` and `URLPattern` are standalone globals for radix-tree routing and URL pathname matching. (`http.serve()` only accepts a handler function or a plain declarative routes object; call `router.match()` inside your handler if you use `Router`.)
+
+```js
+const router = new Router();
+
+router
+  .get("/users/:id", (req, params) => Response.json({ id: params.id }))
+  .all("/files/*", (req, params) => new Response(params["*"]));
+
+http.serve({ port: 3000 }, (url, method, body, headers) => {
+  const m = router.match(method, url);
+  if (!m) return new Response("Not Found", { status: 404 });
+  return m.handler({ url, method, body, headers }, m.params);
+});
+```
+
+- **`new Router()`**:
+  - `router.add(method, pattern, handler)` — registers a route (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, case-insensitive; any other string matches all methods) and returns `this`.
+  - Shorthands: `get(pattern, handler)`, `post(...)`, `put(...)`, `delete(...)`, `patch(...)`, `all(...)` (chainable; use `add("HEAD", ...)` / `add("OPTIONS", ...)` for those methods).
+  - `router.match(method, pathname)` — strips `?query`, matches with priority static > `:param` > `*wildcard` (bare `*` captures under key `"*"`), and returns `{ handler, params }` or `null`.
+  - Limits: `4096` nodes per router, `32` params per route, `64` segments per pattern, max `65535` bytes per segment (`RangeError` when exceeded).
+- **`new URLPattern(patternOrInit)`**:
+  - Accepts a pathname string or `{ pathname: string }`.
+  - `pattern.test(input)` — accepts a pathname, full URL string, or `{ pathname }`; returns `boolean`.
+  - `pattern.exec(input)` — same input; returns `{ pathname: { input, groups } }` or `null`.
 
 ### Streaming responses (HTTP/1.1)
 
@@ -329,7 +357,7 @@ the permission check. See the [env guide](/docs/guides/env#ff_echo--smoke-mode).
 
 ## Limits (summary)
 
-Full table lives in the Limitations reference; the ones that bite here: 512 concurrent connections (513th accepted and immediately closed), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` chunked streaming on HTTP/1.1, `501` on HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200`, or `302` for `Response.redirect`), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
+Full table lives in the Limitations reference; the ones that bite here: 512 concurrent HTTP/WS connections by default (configurable via `--max-connections` up to `65534`; TLS/HTTP/2 connections remain capped at `512`), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` chunked streaming on HTTP/1.1, `501` on HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200`, or `302` for `Response.redirect`), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
 
 ## See also
 

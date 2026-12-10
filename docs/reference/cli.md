@@ -56,7 +56,7 @@ launch command grants it with a `--allow-*` flag.
 |------|-----------------|
 | `--allow-read` | Filesystem reads, `process.chdir`, `Response.file`, `Database.open`, TLS file paths in `http.serve`, Postgres `sslrootcert` |
 | `--allow-write` | Filesystem writes, SQLite database files and their parent directory |
-| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, Postgres |
+| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, Postgres, Redis, `S3Client` |
 | `--allow-env` | `process.env`, Postgres DSN and TLS environment variables (`PG*`, `DATABASE_URL`, `PGSSL*`) |
 | `--allow-run` | `child_process.spawn` / `exec` / `execSync`, `process.kill` (external PIDs; `pid === process.pid` requires no grant) |
 | `--allow-ffi` | All `ffi` entry points except `ffi.allowed` |
@@ -64,7 +64,7 @@ launch command grants it with a `--allow-*` flag.
 | `--deny-read=<paths>` | Explicitly deny file paths even when covered by `--allow-read`; scope `=<paths>` is required (e.g. `--deny-read=/etc/passwd`) |
 | `--deny-write=<paths>` | Explicitly deny file paths even when covered by `--allow-write`; scope `=<paths>` is required (e.g. `--deny-write=./secrets`) |
 | `--deny-net=<hosts>` | Explicitly block hosts/ports even when `--allow-net` is active; scope `=<hosts>` is required (e.g. `--deny-net=169.254.169.254`) |
-| `--deny-private-net` | Deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, and Postgres (bare flag only) |
+| `--deny-private-net` | Deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres, Redis, and `S3Client` (bare flag only) |
 | `--simple-sandbox` | Enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf blocking `io_uring_setup`/`io_uring_register`/`execve`/`ptrace`/`mount`/`bpf`/module syscalls while keeping `io_uring_enter` allowed); fails closed on non-Linux OSes |
 | `--env-file[=]<path>` | Load `.env` variables into `process.env` (max 2 MB, missing/unreadable files ignored, OS env wins, still gated by `--allow-env`) |
 | `--max-heap[=]<size>` | Set max JavaScript main heap size (`64MB` default, range `8MB`–`4GB`; overrides `FF_MAX_HEAP`) |
@@ -73,6 +73,7 @@ launch command grants it with a `--allow-*` flag.
 | `--cpu-budget[=]<ms>` | Set consecutive JS execution budget in ms before interrupt (`0` disabled by default, range `0`–`3600000`; overrides `FF_CPU_BUDGET`). Enforced on `ff <file.js>`, `ff -e`, `.ffbc` / `--standalone`, HTTP handlers, timers, microtasks, streams, and worker eval/`onmessage` (not top-level eval in `ff start`, `ff test`, or `ff repl`) |
 | `--wall-timeout[=]<ms>` | Terminate the entire process if wall-clock uptime exceeds ms (`0` disabled by default, range `0`–`3600000`; overrides `FF_WALL_TIMEOUT`; exits `124`) |
 | `--max-log-bytes[=]<size>` | Cap total bytes written by `console.*` (`0` = unlimited, max `100MB`; prints suppression notice once exceeded) |
+| `--max-connections[=]<n>` | Set max concurrent HTTP/WS connections (`512` default, range `1`–`65534`; TLS/HTTP/2 connections remain capped at `512`) |
 
 `--deny-*` exists only for `read`, `write`, and `net` (there are no `--deny-env`, `--deny-run`, or `--deny-ffi` flags, and bare `--deny-read`/`--deny-write`/`--deny-net` without `=<scope>` fail at startup). Byte sizes accept integer values with optional case-insensitive `K`/`KB`, `M`/`MB`, or `G`/`GB` suffixes (or raw bytes); runtime limit flags and `--env-file` accept both `--flag=val` and `--flag val` forms.
 
@@ -126,10 +127,11 @@ Full flag and scope reference: [Permissions](/docs/concepts/permissions).
 
 ```sh
 ff server.js
+ff app.ts
 ff app.ffbc
 ```
 
-Runs the given JS file — or `.ffbc` bytecode (detected by the `.ffbc` filename extension; standalone executables compiled with `--standalone` detect their `FFSTANDA` trailer magic). The process exits when the event loop drains.
+Runs the given JS/TS file (`.js`, `.mjs`, `.ts`, `.mts`, `.cts`) — or `.ffbc` bytecode (detected by the `.ffbc` filename extension; standalone executables compiled with `--standalone` detect their `FFSTANDA` trailer magic). The process exits when the event loop drains.
 
 ```sh
 ff server.js --ca ./ca.pem
@@ -317,13 +319,13 @@ Line buffer is 8192 bytes. Async work runs after each line via microtasks + even
 
 ```sh
 ff compile app.js
-ff compile app.js -o app.ffbc
+ff compile app.ts -o app.ffbc
 ff compile app.js --output dist/app.ffbc
 ff compile app.js --standalone
 ff compile app.js --standalone -o app
 ```
 
-Compiles an ES module to QuickJS bytecode with **source and debug info stripped**. Input cap: 20MB.
+Compiles an ES module (`.js`, `.mjs`, `.ts`, `.mts`, `.cts`) to QuickJS bytecode with **source and debug info stripped**. Input cap: 20MB.
 
 - Without `--standalone`: writes `.ffbc` bytecode (default replaces the extension with `.ffbc`; prints `✓ Compiled <in> → <out> (<N> bytes)`).
 - With `--standalone`: copies the `ff` executable, appends bytecode plus a 24-byte `FFSTANDA` + Wyhash integrity trailer, sets `chmod 0755`, and strips the input extension by default (`app.js` → `app`; prints `✓ Compiled standalone binary <in> → <out> (<N> bytes)`). Standalone compilation currently supports single-file scripts only (files containing `"import "` or `"import("` are rejected).
@@ -415,7 +417,7 @@ details and examples.
 
 | Command | Purpose |
 |---------|---------|
-| `ff <file.js\|.ffbc> [--allow-*] [--deny-*]` | Run a file (`--ca`, `--env-file`, limit and permission flags optional) |
+| `ff <file.js\|.ts\|.ffbc> [--allow-*] [--deny-*]` | Run a JS/TS file or `.ffbc` bytecode (`--ca`, `--env-file`, limit and permission flags optional) |
 | `ff -e <code> [--allow-*] [--deny-*]` | Run inline JS as a classic script (`--ca`, `--env-file`, limit and permission flags optional) |
 | `ff init [-y\|--yes] [<dir>]` | Scaffold `ff.json` + entry file |
 | `ff start [--cert --key] [--allow-*] [--deny-*]` | Run `main` from `ff.json` |
@@ -424,7 +426,7 @@ details and examples.
 | `ff sever [pkg …] [--force]` | Remove deps / wipe install |
 | `ff test [filter] [--allow-*] [--deny-*]` | Run `test/*.test.js` in one process (use `test/run.sh` for process-per-file `done()` suites) |
 | `ff repl [--allow-*] [--deny-*]` | Interactive REPL |
-| `ff compile <f.js> [--standalone] [-o\|--output <out>]` | Bytecode (`.ffbc`, source stripped) or self-executable binary (`--standalone`) |
+| `ff compile <f.js\|.ts> [--standalone] [-o\|--output <out>]` | Bytecode (`.ffbc`, source stripped) or self-executable binary (`--standalone`) |
 | `ff fmt [-w\|--write\|--check] <files …>` | Prettier via npx (`--check` default, requires Node.js) |
 | `ff upgrade [--check]` | Self-update from GitHub Releases |
 | `ff --version` | Print version |

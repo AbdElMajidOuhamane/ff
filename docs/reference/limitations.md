@@ -27,7 +27,7 @@ designing are:
 | Isolation | Permission flags alone are an in-process policy layer (a symlink swapped between check and syscall can escape a path scope); on Linux, `--simple-sandbox` adds kernel-level Landlock LSM v1 + seccomp-bpf confinement (`io_uring_setup`/`io_uring_register`/`execve`/`ptrace`/`mount`/`bpf`/module syscalls blocked while `io_uring_enter` stays allowed), failing closed on non-Linux OSes |
 | Granularity | Process-global (dynamically updatable via `permissions.revoke`); no per-request or per-user scopes |
 | Deny flags | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` override matching `--allow-*` / `--allow-all` grants (scope required; no `--deny-env` / `--deny-run` / `--deny-ffi`) |
-| SSRF guard | `--deny-private-net` enforces post-DNS blocking of loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, and Postgres `sql` |
+| SSRF guard | `--deny-private-net` enforces post-DNS blocking of loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres `sql`, `Redis`, and `S3Client` |
 
 `run` and `ffi` execute arbitrary code with the process's authority. Use
 permissions to reduce mistakes in code you mostly trust, not as the only
@@ -43,12 +43,13 @@ boundary for hostile code.
 | `--cpu-budget` (`FF_CPU_BUDGET`) | `0` (disabled) | `0`–`3600000` ms |
 | `--wall-timeout` (`FF_WALL_TIMEOUT`) | `0` (disabled) | `0`–`3600000` ms (exits `124` on expiry) |
 | `--max-log-bytes` | `0` (unlimited) | `0`–`100MB` (prints suppression notice once exceeded) |
+| `--max-connections` | `512` | `1`–`65534` (TLS/HTTP/2 connections remain capped at `512`) |
 
 ## HTTP server
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Concurrent connections | 512 | The 513th connection is accepted and immediately closed (no internal wait queue beyond the OS `listen(128)` backlog) |
+| Concurrent connections | `512` default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at `512`) | Excess connections are accepted and immediately closed (no internal wait queue beyond the OS `listen(128)` backlog) |
 | Request head (HTTP/1.1) | 4 KB (request line + header block) | Beyond → `431 Request Header Fields Too Large` |
 | Request body (HTTP/1.1) | 1 MB hard cap (4 KB static buffer spills to heap; 64 MB global spill budget) | Beyond 1 MB → `413 Payload Too Large`; global budget exhausted → `503 Service Unavailable` |
 | Response body | 10 MB hard cap (64 KB HTTP/1.1 stage buffer spills to the heap; 64 MB process-wide spill budget; up to 256 KB retained per slot) | Beyond 10 MB → `500`; spill budget exhausted → `503` for `Response`/`ArrayBuffer` bodies and `500` for plain `{status, body}` objects; `Response.file(path)` reads up to 50 MB (still subject to the 10 MB cap when sent over `http.serve`) |
@@ -159,7 +160,7 @@ queueMicrotask(fn);
 | Area | Limit | When hit |
 |------|-------|----------|
 | Module system | ESM only | No `require()`, no CommonJS |
-| Relative extensions | Optional for `.js` | `./x` probes `./x.js`, then `./x/index.js`; other extensions must be written out |
+| Relative extensions | Optional for `.ts` / `.js` | `./x` probes `./x.ts`, `./x.js`, `./x/index.ts`, then `./x/index.js`; explicit `./x.js` falls back to `./x.ts` if missing |
 | Bare specifiers | Resolved via `node_modules` | Needs `ff imprint` install first |
 | Package containment | Strict directory boundary | Manifest targets (`main`, `module`, `exports`) and subpaths containing `..` or escaping package root are rejected |
 | Program loading | Not a `read` operation | `import` and `new Worker(path)` work without `--allow-read` |

@@ -26,6 +26,7 @@ ff client.js --allow-net=api.example.com:443
 - `*.example.com` matches subdomains but **not** the apex `example.com`.
   `*` (or bare `--allow-net`) grants every host and port.
 - Every redirect hop is checked again against the new URL.
+- With `--deny-private-net`, every hop (initial and redirect) is also checked after DNS resolution and rejects with `"PermissionDenied: private network access denied (--deny-private-net)"` if it resolves to a private/loopback/link-local/CGNAT IP.
 - TLS trust (`--ca`, `FF_CA_FILE`) is separate and does not grant network
   access. Proxy variables are read by the runtime without `--allow-env`, and
   the check applies to the destination, not the proxy host — see

@@ -175,6 +175,7 @@ h.toString();            // "accept: application/json\r\naccept: text/plain"
 |---|---|---|
 | `get(name)` | `(string) → string \| null` | Multi-values joined with `, ` (except `cookie` → `; `, and `set-cookie` → first value only) |
 | `getAll(name)` | `(string) → string[]` | **Non-standard** (removed from the spec) |
+| `getSetCookie()` | `() → string[]` | All `set-cookie` header values as an array |
 | `has(name)` | `(string) → boolean` | |
 | `set(name, value)` | `(string, string)` | Replaces existing entries for `name` (uses swap-remove) |
 | `append(name, value)` | `(string, string)` | |
@@ -205,7 +206,7 @@ res.headers.forEach((v, k) => console.log(k, v));
 - **Stream body borrow** — In HTTP/1.1 chunked streaming, oversized binary chunks (>16 KB) are emitted one slice per write, copied into the write buffer, and the `Uint8Array` / `ArrayBuffer` backing buffer is retained until the last slice drains. If the producer mutates the buffer in-place while streaming, not-yet-written slices reflect the mutation.
 - **HTTP/2 stream responses** — Returning a `ReadableStream` body over HTTP/2 returns `501 Not Implemented`.
 - **`headers.size` is a method** — `h.size` evaluates to a function, not a
-  number; call `h.size()` for the count. Same for `URLSearchParams.size`.
+  number; call `h.size()` for the count (same for `FormData.size()`, whereas `URLSearchParams.size` is a getter property).
 - `clone()` snapshots headers and buffered body; the source stays readable. A `ReadableStream` body is not carried over — the clone's `body` is an empty, already-closed stream.
 - `new Response(body)` copies the bytes; mutating the original afterwards
   does not change the response.

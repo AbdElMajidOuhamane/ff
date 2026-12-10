@@ -111,6 +111,16 @@ console.log(fs.readdir("."));
 Returns an array of names (files and directories), or `undefined` when
 the path is missing. Needs `--allow-read` on the directory.
 
+## Glob matching (`fs.glob` / `fs.matchGlob`)
+
+```js
+const matches = fs.glob("*.ts", "src");     // walks "src" (default ".")
+const ok = fs.matchGlob("src/**/*.ts", "src/api/fs.ts"); // true
+```
+
+- `fs.glob(pattern, rootPath?)` — walks `rootPath` (default `"."`), requires `--allow-read` on `rootPath`, and returns an array of matching paths (capped at `100_000` results). Throws `TypeError` on missing pattern or unreadable directory, and `PermissionDenied` when read access is denied.
+- `fs.matchGlob(pattern, str)` — pure pattern match returning `boolean` (no permission flag required).
+
 ## Async variants
 
 Same names with an `Async` suffix, each returning a Promise:

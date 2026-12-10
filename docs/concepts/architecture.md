@@ -13,7 +13,7 @@ codebase makes the rest of the documentation predictable.
 
 ```
 ┌──────────────────────────────────────────────────┐
-│ JavaScript source (.js files)                    │
+│ JavaScript / TypeScript source (.js / .ts files) │
 └──────────────────┬───────────────────────────────┘
                    │ QuickJS parser
 ┌──────────────────▼───────────────────────────────┐
@@ -22,23 +22,32 @@ codebase makes the rest of the documentation predictable.
                    │ C ABI (src/c.zig → quickjs_shim.zig)
 ┌──────────────────▼───────────────────────────────┐
 │ Zig runtime & API layer                          │
-│   engine/  engine, quickjs_shim, interrupt       │
-│   util/    cli, limits, env_file                 │
+│   engine/  engine, lazy_api, quickjs_shim,       │
+│            interrupt                             │
+│   util/    cli, limits, env_file, ts_strip,      │
+│            counting_allocator                    │
 │   api/     console, fs, process, stdio, crypto,  │
-│            url, text_encoding, fetch, websocket, │
-│            websocket_client, udp, cron,          │
-│            child_process, sqlite, sql, ffi,      │
-│            permissions                           │
-│   net/     http_native (512-slot server),        │
-│            http2_server, pg_client, async_fetch, │
+│            url, whatwg_url, text_encoding,       │
+│            encoding_tables, text_utils, fetch,   │
+│            websocket, websocket_client, udp,     │
+│            cron, child_process, sqlite, sql,     │
+│            redis, s3, jwt, schema, web_store,    │
+│            logger, router, web_events,           │
+│            compression, binary_native,           │
+│            json_native, ffi, permissions         │
+│   net/     http, http_native (512-slot default,  │
+│            up to 65534), http2_server, pg_client,│
+│            redis_client, resp2, async_fetch,     │
 │            tcp_api, udp_native, ws_*, tls*, proxy│
 │   event/   loop, timers, microtasks              │
-│   types/   Headers, Request, Response, Blob,     │
-│            FormData, ReadableStream, PoolSlice   │
+│   types/   Headers, Request, Response, Blob/File,│
+│            FormData, ReadableStream,             │
+│            WritableStream, PoolSlice             │
 │   worker/  worker, message_port, serialize,      │
 │            thread_marker                         │
 │   commands/ init, imprint, sever, start, test,   │
-│            repl, compile, fmt, upgrade, watch    │
+│            repl, compile, fmt, upgrade, watch,   │
+│            semver                                │
 └──────────────────┬───────────────────────────────┘
                    │
 ┌──────────────────▼───────────────────────────────┐
@@ -57,7 +66,7 @@ codebase makes the rest of the documentation predictable.
 | `src/net/` | HTTP server, HTTP/2, fetch, TCP, UDP, Postgres, TLS, WebSocket | Networking limits or protocol details |
 | `src/security/` | Permission policy + Linux sandbox (`permissions.zig`, `deny.zig`, `sandbox.zig`) | `--allow-*` / `--deny-*` / `--deny-private-net`, `permissions.revoke`, or `--simple-sandbox` (Landlock + seccomp-bpf) |
 | `src/event/` | Loop, timers, microtasks | Ordering or liveness questions |
-| `src/types/` | `Headers`, `Request`, `Response`, `Blob`, `FormData`, `ReadableStream` | Fetch/stream API semantics |
+| `src/types/` | `Headers`, `Request`, `Response`, `Blob`, `File`, `FormData`, `ReadableStream`, `WritableStream` | Fetch/stream API semantics |
 | `src/worker/` | Workers + structured clone | Worker limits |
 | `src/commands/` | CLI subcommands | CLI flags |
 | `src/modules/` | ESM resolver | Import resolution rules |
@@ -77,7 +86,7 @@ codebase makes the rest of the documentation predictable.
 | WebSocket client worker | 1 (1 MB stack, lazy) | Drives all 64 client `WebSocket` connections (`ws://` / `wss://`) |
 | `--cpu-budget` / `--wall-timeout` monitor | 1 (1 MB stack, 20 ms poll) | Interrupts runaway JS loops (`--cpu-budget`) and enforces process wall-clock exit `124` (`--wall-timeout`) |
 | `--watch` parent watchdog | 1 (1 MB stack, 500 ms poll) | Exits watched children if supervisor dies |
-| Postgres / server TLS | none | Event-driven on the loop thread |
+| Postgres / Redis / server TLS | none | Event-driven on the loop thread |
 | `Worker` | up to 8 | Your CPU-bound JS, each with its own runtime |
 
 There is no single shared pool — loop, `fs`, and `ffi` each own a
