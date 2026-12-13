@@ -685,13 +685,27 @@ test "cookies, Cache, RateLimiter comprehensive JS tests" {
         \\const cache = new Cache({ maxSize: 2, defaultTtlMs: 5000 });
         \\cache.set("a", { n: 1 }).set("b", { n: 2 }).set("a", { n: 10 }, 1000);
         \\cache.set("c", { n: 3 }); // evicts "b"
+        \\cache.clear(); // clear non-empty cache
+        \\cache.set("a", { n: 10 }, 1000);
         \\cache.set("exp", 99, 1);
         \\const t0 = Date.now();
         \\while (Date.now() - t0 < 5) {}
         \\const expiredGone = !cache.has("exp") && cache.get("exp") === undefined;
-        \\const delOk = cache.delete("c") && !cache.delete("missing") && !cache.delete();
+        \\const hitA = cache.get("a") && cache.get("a").n === 10;
+        \\const delOk = cache.delete("a") && !cache.delete("missing") && !cache.delete();
         \\const noArgGet = cache.get() === undefined && !cache.has();
         \\cache.clear();
+        \\try { cookies.serialize("big", "x".repeat(9000)); } catch (_) { cookieErrs++; }
+        \\globalThis.__cacheKeep = new Cache();
+        \\globalThis.__cacheKeep.set("kept", { v: 1 });
+        \\(() => {
+        \\  const tmpC = new Cache();
+        \\  tmpC.set("x", { y: 2 });
+        \\  const tmpRl = new RateLimiter();
+        \\  tmpRl.check("k1");
+        \\  Reflect.construct(Cache, [], Object.assign(function(){}, { prototype: 123 }));
+        \\  Reflect.construct(RateLimiter, [], Object.assign(function(){}, { prototype: 123 }));
+        \\})();
         \\let cacheErrs = 0;
         \\try { new Cache({ maxSize: 0 }); } catch (_) { cacheErrs++; }
         \\try { new Cache({ defaultTtlMs: -1 }); } catch (_) { cacheErrs++; }
@@ -717,7 +731,7 @@ test "cookies, Cache, RateLimiter comprehensive JS tests" {
         \\try { rl.check(); } catch (_) { rlErrs++; }
         \\
         \\Object.keys(pEmpty).length === 0 && Object.keys(pNull).length === 0 &&
-        \\parsed.sid === "abc123" && parsed.theme === "dark" && cookieErrs === 7 &&
+        \\parsed.sid === "abc123" && parsed.theme === "dark" && cookieErrs === 8 && hitA &&
         \\hdr1.includes("Domain=example.com") && hdr1.includes("SameSite=Strict") &&
         \\hdr2.includes("SameSite=Lax") && hdr3.includes("SameSite=None") &&
         \\expiredGone && delOk && noArgGet && cache.size === 0 && cacheErrs === 4 &&

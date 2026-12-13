@@ -1362,5 +1362,43 @@ test "h2 appendReqHeader handles pseudo-headers, regular headers, and 64 KiB cap
         st7.f.internal_error = true;
         dispatchRequest(0, 7);
     }
+    // Normal dispatchRequest + dataChunkCb too_large + headerCb/beginHeadersCb/streamCloseCb
+    if (s0.findStream(9)) |st9| {
+        appendReqHeader(st9, ":method", "GET");
+        appendReqHeader(st9, ":path", "/ok");
+        st9.f.complete = true;
+        dispatchRequest(0, 9);
+        http_native.write_lens[0] = 0;
+        http_native.releaseWriteBuf(0);
+    }
+    if (s0.findStream(11)) |st11| {
+        var f11: h2.Frame = std.mem.zeroes(h2.Frame);
+        f11.hd.stream_id = 11;
+        f11.hd.type = h2.HEADERS;
+        _ = headerCb(null, &f11, "x-a", 3, "1", 1, 0, @ptrFromInt(1));
+        var big_chunk: [16]u8 = undefined;
+        st11.p.body.appendNTimes(gpa, 'a', MAX_BODY_SIZE) catch {};
+        _ = dataChunkCb(null, 0, 11, &big_chunk, 1, @ptrFromInt(1));
+        try std.testing.expect(st11.f.too_large);
+    }
+    var frame_full: h2.Frame = std.mem.zeroes(h2.Frame);
+    frame_full.hd.stream_id = 99999;
+    frame_full.hd.type = h2.HEADERS;
+    _ = beginHeadersCb(null, &frame_full, @ptrFromInt(1));
+    _ = headerCb(null, &frame_full, "x-a", 3, "1", 1, 0, @ptrFromInt(1));
+    _ = streamCloseCb(null, 11, 0, @ptrFromInt(1));
+    try std.testing.expect(s0.findStream(11) == null);
     s0.output.deinit(gpa);
+
+    // Real nghttp2 session: resetStream + REFUSED_STREAM on table full + deinitSessions
+    const s6 = initSession(6) orelse return error.NoSession;
+    var sid6: i32 = 1;
+    while (s6.allocStream(sid6) != null) : (sid6 += 2) {}
+    var frame_ng: h2.Frame = std.mem.zeroes(h2.Frame);
+    frame_ng.hd.stream_id = sid6 + 2;
+    frame_ng.hd.type = h2.HEADERS;
+    _ = beginHeadersCb(null, &frame_ng, @ptrFromInt(7));
+    _ = headerCb(null, &frame_ng, "x-b", 3, "2", 1, 0, @ptrFromInt(7));
+    resetStream(s6, 1);
+    removeSession(6);
 }

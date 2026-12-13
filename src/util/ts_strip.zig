@@ -792,3 +792,17 @@ test "stripTypesInPlace strips function type params, object return types, and tr
     try std.testing.expect(std.mem.indexOf(u8, &src, "function renderFrame()                                 { return { frame: \"ok\", row: 1 }; }") != null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "try { const x         = 1; } catch { const y         = \"a\"; }") != null);
 }
+
+test "stripTypesInPlace handles templates in types, arrow type return, newline type, and implements" {
+    var src = (
+        \\interface I { k: `a`; }
+        \\type T1 = `b`
+        \\const fn = (a: { x: `c` } => number) => 1;
+        \\let fn2: { x: `c` } => number;
+        \\class C implements I { k = "a"; }
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "interface") == null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "implements") == null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "class C") != null);
+}

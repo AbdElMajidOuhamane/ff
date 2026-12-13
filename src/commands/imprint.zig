@@ -1668,4 +1668,8 @@ test "direct spec rejects unsafe input" {
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("github:../repo"));
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://github.com/owner/repo/tree/main"));
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("http://example.com/pkg.tar.gz"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("github:owner/repo bad"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("ftp://example.com/pkg"));
+    const cb = try parseDirectSpec("https://codeberg.org/owner/repo");
+    try std.testing.expectEqual(ForgeKind.codeberg, cb.kind.?);
 }

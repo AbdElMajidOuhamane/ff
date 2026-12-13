@@ -1127,4 +1127,22 @@ test "Config.isAllowed and Config.revoke across all categories" {
 
     var bare = try Config.parse(arena.allocator(), &.{ "--allow-read", "--allow-write", "--allow-env", "--allow-run" });
     try std.testing.expect(bare.isAllowed(.read) and bare.isAllowed(.write) and bare.isAllowed(.env) and bare.isAllowed(.run));
+
+    var run_abs = try Config.parse(arena.allocator(), &.{"--allow-run=/bin/sh"});
+    try std.testing.expectEqual(Decision.allowed, run_abs.checkRun("/bin/sh"));
+    var cbuf: [max_path]u8 = undefined;
+    const cl = try canonicalizeLenient("/nonexistent_ff_xyz/a", &cbuf);
+    try std.testing.expectEqualStrings("/nonexistent_ff_xyz/a", cl);
+
+    // >max_path -> error.PathTooLong, dangling symlink -> error.SymLinkLoop
+    var long_path: [max_path + 16]u8 = undefined;
+    @memset(&long_path, 'a');
+    long_path[0] = '/';
+    try std.testing.expectError(error.PathTooLong, canonicalizeLenient(&long_path, &cbuf));
+
+    const link_path = "/tmp/ff_perm_dangling_test_link";
+    std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
+    try std.Io.Dir.cwd().symLink(getIo(), "/tmp/ff_perm_nonexistent_target_xyz", link_path, .{});
+    defer std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
+    try std.testing.expectError(error.SymLinkLoop, canonicalizeLenient(link_path, &cbuf));
 }
