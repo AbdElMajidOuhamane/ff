@@ -47,7 +47,9 @@ const DOM_EXCEPTION_CODES = [_]CodeEntry{
 };
 
 pub fn domExceptionCode(name: []const u8) u16 {
-    if (std.mem.eql(u8, name, "DOMStringSizeError")) return 0;
+    if (std.mem.eql(u8, name, "DOMStringSizeError") or
+        std.mem.eql(u8, name, "NoDataAllowedError") or
+        std.mem.eql(u8, name, "ValidationError")) return 0;
     for (DOM_EXCEPTION_CODES) |entry| {
         if (std.mem.eql(u8, name, entry.name)) return entry.code;
     }
@@ -186,6 +188,7 @@ fn initEventProps(ctx: ?*c.Context, obj: c.Value, type_val: c.Value, init_val: c
 }
 
 fn eventCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (c.isUndefined(new_target) != 0) return c.throwTypeError(ctx, "Event constructor must be called with 'new'");
     if (argc < 1) return c.throwTypeError(ctx, "Event constructor requires a type argument");
     const obj = c.newObject(ctx);
     if (c.isException(obj) != 0) return obj;
@@ -251,6 +254,182 @@ fn eventStopImmediatePropagation(ctx: ?*c.Context, this_val: c.Value, _: c_int, 
     _ = c.setPropertyStr(ctx, this_val, "_stopped", c.JS_TRUE);
     _ = c.setPropertyStr(ctx, this_val, "_immediateStopped", c.JS_TRUE);
     return c.JS_UNDEFINED;
+}
+
+fn eventReturnValueGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const dp = c.getPropertyStr(ctx, this_val, "defaultPrevented");
+    defer c.freeValue(ctx, dp);
+    return if (c.toBool(ctx, dp) > 0) c.JS_FALSE else c.JS_TRUE;
+}
+
+fn eventReturnValueSetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (c.toBool(ctx, argv[0]) == 0) {
+        _ = eventPreventDefault(ctx, this_val, 0, null);
+    }
+    return c.JS_UNDEFINED;
+}
+
+fn eventInitEvent(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 1) return c.throwTypeError(ctx, "Event.initEvent requires a type argument");
+    const type_str = c.toString(ctx, argv[0]);
+    if (c.isException(type_str) != 0) return type_str;
+    _ = c.definePropertyValueStr(ctx, this_val, "type", type_str, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    const bubbles = argc >= 2 and c.toBool(ctx, argv[1]) > 0;
+    const cancelable = argc >= 3 and c.toBool(ctx, argv[2]) > 0;
+    _ = c.definePropertyValueStr(ctx, this_val, "bubbles", if (bubbles) c.JS_TRUE else c.JS_FALSE, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, this_val, "cancelable", if (cancelable) c.JS_TRUE else c.JS_FALSE, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.setPropertyStr(ctx, this_val, "defaultPrevented", c.JS_FALSE);
+    _ = c.setPropertyStr(ctx, this_val, "_stopped", c.JS_FALSE);
+    _ = c.setPropertyStr(ctx, this_val, "_immediateStopped", c.JS_FALSE);
+    return c.JS_UNDEFINED;
+}
+
+fn newEventSubclassObj(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value, name: []const u8) ?c.Value {
+    if (c.isUndefined(new_target) != 0) {
+        _ = c.throwTypeError(ctx, "Constructor must be called with 'new'");
+        return null;
+    }
+    if (argc < 1) {
+        _ = c.throwTypeError(ctx, "Event constructor requires a type argument");
+        return null;
+    }
+    _ = name;
+    const obj = c.newObject(ctx);
+    if (c.isException(obj) != 0) return null;
+    const proto = c.getPropertyStr(ctx, new_target, "prototype");
+    if (c.isObject(proto) != 0) _ = c.setPrototype(ctx, obj, proto);
+    c.freeValue(ctx, proto);
+    const init_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    if (!initEventProps(ctx, obj, argv[0], init_val)) {
+        c.freeValue(ctx, obj);
+        return null;
+    }
+    return obj;
+}
+
+fn copyStrPropOrDefault(ctx: ?*c.Context, obj: c.Value, init_val: c.Value, key: [*:0]const u8, def: []const u8) bool {
+    if (c.isObject(init_val) != 0) {
+        const v = c.getPropertyStr(ctx, init_val, key);
+        if (c.isException(v) != 0) return false;
+        defer c.freeValue(ctx, v);
+        if (c.isUndefined(v) == 0) {
+            const s = c.toString(ctx, v);
+            if (c.isException(s) != 0) return false;
+            _ = c.definePropertyValueStr(ctx, obj, key, s, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+            return true;
+        }
+    }
+    _ = c.definePropertyValueStr(ctx, obj, key, c.newStringLen(ctx, def.ptr, def.len), c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    return true;
+}
+
+fn errorEventCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const obj = newEventSubclassObj(ctx, new_target, argc, argv, "ErrorEvent") orelse return c.JS_EXCEPTION;
+    const init_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    if (!copyStrPropOrDefault(ctx, obj, init_val, "message", "") or
+        !copyStrPropOrDefault(ctx, obj, init_val, "filename", ""))
+    {
+        c.freeValue(ctx, obj);
+        return c.JS_EXCEPTION;
+    }
+    var lineno: u32 = 0;
+    var colno: u32 = 0;
+    var err_val = c.JS_UNDEFINED;
+    if (c.isObject(init_val) != 0) {
+        const lv = c.getPropertyStr(ctx, init_val, "lineno");
+        _ = c.toUint32(ctx, &lineno, lv);
+        c.freeValue(ctx, lv);
+        const cv = c.getPropertyStr(ctx, init_val, "colno");
+        _ = c.toUint32(ctx, &colno, cv);
+        c.freeValue(ctx, cv);
+        err_val = c.getPropertyStr(ctx, init_val, "error");
+    }
+    _ = c.definePropertyValueStr(ctx, obj, "lineno", c.newUint32(ctx, lineno), c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "colno", c.newUint32(ctx, colno), c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "error", err_val, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    return obj;
+}
+
+fn messageEventCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const obj = newEventSubclassObj(ctx, new_target, argc, argv, "MessageEvent") orelse return c.JS_EXCEPTION;
+    const init_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    if (!copyStrPropOrDefault(ctx, obj, init_val, "origin", "") or
+        !copyStrPropOrDefault(ctx, obj, init_val, "lastEventId", ""))
+    {
+        c.freeValue(ctx, obj);
+        return c.JS_EXCEPTION;
+    }
+    const data_val = if (c.isObject(init_val) != 0) blk: {
+        const d = c.getPropertyStr(ctx, init_val, "data");
+        if (c.isUndefined(d) != 0) {
+            c.freeValue(ctx, d);
+            break :blk c.JS_NULL;
+        }
+        break :blk d;
+    } else c.JS_NULL;
+    const source_val = if (c.isObject(init_val) != 0) blk: {
+        const s = c.getPropertyStr(ctx, init_val, "source");
+        if (c.isUndefined(s) != 0) {
+            c.freeValue(ctx, s);
+            break :blk c.JS_NULL;
+        }
+        break :blk s;
+    } else c.JS_NULL;
+    _ = c.definePropertyValueStr(ctx, obj, "data", data_val, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "source", source_val, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "ports", c.newArray(ctx), c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    return obj;
+}
+
+fn closeEventCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const obj = newEventSubclassObj(ctx, new_target, argc, argv, "CloseEvent") orelse return c.JS_EXCEPTION;
+    const init_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    if (!copyStrPropOrDefault(ctx, obj, init_val, "reason", "")) {
+        c.freeValue(ctx, obj);
+        return c.JS_EXCEPTION;
+    }
+    var was_clean = false;
+    var code: u32 = 0;
+    if (c.isObject(init_val) != 0) {
+        const wc = c.getPropertyStr(ctx, init_val, "wasClean");
+        was_clean = c.toBool(ctx, wc) > 0;
+        c.freeValue(ctx, wc);
+        const cv = c.getPropertyStr(ctx, init_val, "code");
+        _ = c.toUint32(ctx, &code, cv);
+        c.freeValue(ctx, cv);
+    }
+    _ = c.definePropertyValueStr(ctx, obj, "wasClean", if (was_clean) c.JS_TRUE else c.JS_FALSE, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "code", c.newUint32(ctx, code & 0xFFFF), c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    return obj;
+}
+
+fn promiseRejectionEventCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 2 or c.isObject(argv[1]) == 0) {
+        return c.throwTypeError(ctx, "PromiseRejectionEvent constructor requires (type, eventInitDict)");
+    }
+    const obj = newEventSubclassObj(ctx, new_target, argc, argv, "PromiseRejectionEvent") orelse return c.JS_EXCEPTION;
+    const prom = c.getPropertyStr(ctx, argv[1], "promise");
+    const reason = c.getPropertyStr(ctx, argv[1], "reason");
+    _ = c.definePropertyValueStr(ctx, obj, "promise", prom, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "reason", reason, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    return obj;
+}
+
+fn registerEventSubclass(
+    ctx: ?*c.Context,
+    global: c.Value,
+    ev_proto: c.Value,
+    name: [*:0]const u8,
+    ctor_fn: *const fn (?*c.Context, c.Value, c_int, [*c]c.Value) callconv(.c) c.Value,
+    len: c_int,
+) void {
+    const sub_proto = c.newObject(ctx);
+    _ = c.setPrototype(ctx, sub_proto, ev_proto);
+    setToStringTag(ctx, sub_proto, std.mem.span(name));
+    const ctor = c.newCFunction2(ctx, ctor_fn, name, len, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, ctor, sub_proto);
+    c.freeValue(ctx, sub_proto);
+    _ = c.definePropertyValueStr(ctx, global, name, ctor, c.PROP_C_W_E);
 }
 
 fn eventComposedPath(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
@@ -634,21 +813,40 @@ pub fn setup(ctx: ?*c.Context) void {
         _ = c.definePropertyValueStr(ctx, ev_proto, "stopPropagation", c.newCFunction(ctx, eventStopPropagation, "stopPropagation", 0), c.PROP_C_W_E);
         _ = c.definePropertyValueStr(ctx, ev_proto, "stopImmediatePropagation", c.newCFunction(ctx, eventStopImmediatePropagation, "stopImmediatePropagation", 0), c.PROP_C_W_E);
         _ = c.definePropertyValueStr(ctx, ev_proto, "composedPath", c.newCFunction(ctx, eventComposedPath, "composedPath", 0), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, ev_proto, "initEvent", c.newCFunction(ctx, eventInitEvent, "initEvent", 1), c.PROP_C_W_E);
+        const rv_atom = c.newAtomLen(ctx, "returnValue", 11);
+        _ = c.definePropertyGetSet(ctx, ev_proto, rv_atom, c.newCFunction(ctx, eventReturnValueGetter, "get returnValue", 0), c.newCFunction(ctx, eventReturnValueSetter, "set returnValue", 1), c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+        c.freeAtom(ctx, rv_atom);
         _ = c.definePropertyValueStr(ctx, ev_proto, "_itg", c.newCFunction(ctx, eventIsTrustedGetter, "get isTrusted", 0), c.PROP_CONFIGURABLE);
         setToStringTag(ctx, ev_proto, "Event");
 
-        const ev_ctor = c.newCFunction2(ctx, eventCtor, "Event", 2, c.JS_CFUNC_constructor, 0);
+        const ev_ctor = c.newCFunction2(ctx, eventCtor, "Event", 1, c.JS_CFUNC_constructor, 0);
+        const phases = [_]struct { name: [*:0]const u8, val: i32 }{
+            .{ .name = "NONE", .val = 0 },
+            .{ .name = "CAPTURING_PHASE", .val = 1 },
+            .{ .name = "AT_TARGET", .val = 2 },
+            .{ .name = "BUBBLING_PHASE", .val = 3 },
+        };
+        for (phases) |p| {
+            _ = c.definePropertyValueStr(ctx, ev_ctor, p.name, c.newInt32(ctx, p.val), c.PROP_ENUMERABLE);
+            _ = c.definePropertyValueStr(ctx, ev_proto, p.name, c.newInt32(ctx, p.val), c.PROP_ENUMERABLE);
+        }
         _ = c.setConstructor(ctx, ev_ctor, ev_proto);
         _ = c.definePropertyValueStr(ctx, global, "Event", ev_ctor, c.PROP_C_W_E);
 
         const ce_proto = c.newObject(ctx);
         _ = c.setPrototype(ctx, ce_proto, ev_proto);
-        c.freeValue(ctx, ev_proto);
         setToStringTag(ctx, ce_proto, "CustomEvent");
         const ce_ctor = c.newCFunction2(ctx, customEventCtor, "CustomEvent", 2, c.JS_CFUNC_constructor, 0);
         _ = c.setConstructor(ctx, ce_ctor, ce_proto);
         c.freeValue(ctx, ce_proto);
         _ = c.definePropertyValueStr(ctx, global, "CustomEvent", ce_ctor, c.PROP_C_W_E);
+
+        registerEventSubclass(ctx, global, ev_proto, "ErrorEvent", errorEventCtor, 1);
+        registerEventSubclass(ctx, global, ev_proto, "MessageEvent", messageEventCtor, 1);
+        registerEventSubclass(ctx, global, ev_proto, "CloseEvent", closeEventCtor, 1);
+        registerEventSubclass(ctx, global, ev_proto, "PromiseRejectionEvent", promiseRejectionEventCtor, 2);
+        c.freeValue(ctx, ev_proto);
     }
 
     // 3. EventTarget
@@ -745,6 +943,72 @@ test "QuickJS DOMException, Event, CustomEvent, EventTarget" {
         \\  try { EventTarget.prototype.removeEventListener.call({}); return 'bad_rem'; } catch {}
         \\  try { EventTarget.prototype.dispatchEvent.call({}); return 'bad_disp'; } catch {}
         \\  try { et.dispatchEvent('not-obj'); return 'bad_ev'; } catch {}
+        \\
+        \\  // DOMException legacy 0 codes + brand check
+        \\  if (new DOMException('m', 'NoDataAllowedError').code !== 0) return 'dom_nda';
+        \\  if (new DOMException('m', 'ValidationError').code !== 0) return 'dom_val';
+        \\  try { Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call({}); return 'dom_brand1'; } catch {}
+        \\  try { Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call(1); return 'dom_brand2'; } catch {}
+        \\
+        \\  // Event constructor, phases, returnValue, initEvent, composedPath
+        \\  try { Event('x'); return 'ev_nonew'; } catch {}
+        \\  if (Event.NONE !== 0 || Event.CAPTURING_PHASE !== 1 || Event.AT_TARGET !== 2 || Event.BUBBLING_PHASE !== 3) return 'ev_phases';
+        \\  const evRv = new Event('rv', { cancelable: true });
+        \\  if (evRv.returnValue !== true) return 'ev_rv1';
+        \\  evRv.returnValue = false;
+        \\  if (!evRv.defaultPrevented || evRv.returnValue !== false) return 'ev_rv2';
+        \\  evRv.initEvent('rv2', true, true);
+        \\  if (evRv.type !== 'rv2' || !evRv.bubbles || !evRv.cancelable || evRv.defaultPrevented) return 'ev_init';
+        \\  try { evRv.initEvent(); return 'ev_init_noarg'; } catch {}
+        \\  if (evRv.composedPath().length !== 0) return 'ev_cp';
+        \\  et.addEventListener('pas', (e) => { e.returnValue = false; if (e.composedPath()[0] !== et) throw new Error('cp'); }, { passive: true });
+        \\  const evPas = new Event('pas', { cancelable: true });
+        \\  et.dispatchEvent(evPas);
+        \\  if (evPas.defaultPrevented) return 'ev_passive';
+        \\  try { et.addEventListener('x', () => {}, { signal: 123 }); return 'et_badsig'; } catch {}
+        \\  et.removeEventListener('x', null, false);
+        \\
+        \\  // ErrorEvent, MessageEvent, CloseEvent, PromiseRejectionEvent
+        \\  try { ErrorEvent('error'); return 'ee_nonew'; } catch {}
+        \\  try { new ErrorEvent(); return 'ee_noarg'; } catch {}
+        \\  const ee0 = new ErrorEvent('error');
+        \\  if (ee0.message !== '' || ee0.filename !== '' || ee0.lineno !== 0 || ee0.colno !== 0) return 'ee0';
+        \\  const ee1 = new ErrorEvent('error', { message: 'boom', filename: 'a.js', lineno: 10, colno: 2, error: new Error('e') });
+        \\  if (ee1.message !== 'boom' || ee1.filename !== 'a.js' || ee1.lineno !== 10 || ee1.colno !== 2 || !ee1.error) return 'ee1';
+        \\  try { new ErrorEvent('error', { message: { toString() { throw new Error('m'); } } }); return 'ee_throw'; } catch {}
+        \\
+        \\  const me0 = new MessageEvent('message');
+        \\  if (me0.data !== null || me0.source !== null || me0.origin !== '' || !Array.isArray(me0.ports)) return 'me0';
+        \\  const me1 = new MessageEvent('message', { data: { k: 1 }, origin: 'https://a', lastEventId: '9', source: et });
+        \\  if (me1.data.k !== 1 || me1.origin !== 'https://a' || me1.lastEventId !== '9' || me1.source !== et) return 'me1';
+        \\
+        \\  const cle0 = new CloseEvent('close');
+        \\  if (cle0.wasClean !== false || cle0.code !== 0 || cle0.reason !== '') return 'cle0';
+        \\  const cle1 = new CloseEvent('close', { wasClean: true, code: 1000, reason: 'bye' });
+        \\  if (cle1.wasClean !== true || cle1.code !== 1000 || cle1.reason !== 'bye') return 'cle1';
+        \\
+        \\  try { new PromiseRejectionEvent('unhandledrejection'); return 'pre_noarg'; } catch {}
+        \\  const p = Promise.resolve();
+        \\  const pre = new PromiseRejectionEvent('unhandledrejection', { promise: p, reason: 'why' });
+        \\  if (pre.promise !== p || pre.reason !== 'why') return 'pre1';
+        \\
+        \\  // isTrusted getter, toString throw in Event/CustomEvent/MessageEvent/CloseEvent, removeEventListener obj options
+        \\  if (evPas.isTrusted !== false) return 'istr';
+        \\  const itg = Object.getOwnPropertyDescriptor(evPas, 'isTrusted').get;
+        \\  if (itg.call(null) !== false) return 'istr_null';
+        \\  const badStr = { toString() { throw new Error('bad'); } };
+        \\  try { new Event(badStr); return 'ev_badstr'; } catch {}
+        \\  try { new CustomEvent(badStr); return 'ce_badstr'; } catch {}
+        \\  try { new ErrorEvent(badStr); return 'ee_badstr'; } catch {}
+        \\  try { new MessageEvent('m', { origin: badStr }); return 'me_badstr'; } catch {}
+        \\  try { new CloseEvent('c', { reason: badStr }); return 'cle_badstr'; } catch {}
+        \\  const meDef = new MessageEvent('m', { origin: 'o' });
+        \\  if (meDef.data !== null || meDef.source !== null) return 'me_def';
+        \\  et.removeEventListener('cap', capFn, { capture: true });
+        \\  const etMax = new EventTarget();
+        \\  for (let i = 0; i < 256; i++) etMax.addEventListener('x', () => {});
+        \\  try { etMax.addEventListener('x', () => {}); return 'et_max'; } catch {}
+        \\
         \\  globalThis.__et_keep = et;
         \\  return 'ok';
         \\})()

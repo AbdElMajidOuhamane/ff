@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const ffcfg = @import("ffcfg");
 const qjs = @import("quickjs_shim.zig");
 const mod = @import("../modules/mod.zig");
 const EventLoop = @import("../event/loop.zig").EventLoop;
@@ -611,7 +612,8 @@ pub const Runtime = struct {
         _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
 
         const nav = qjs.newObject(ctx);
-        _ = qjs.definePropertyValueStr(ctx, nav, "userAgent", qjs.newStringLen(ctx, "fairyfly/0.4.0", 14), qjs.PROP_C_W_E);
+        const ua = "fairyfly/" ++ ffcfg.version;
+        _ = qjs.definePropertyValueStr(ctx, nav, "userAgent", qjs.newStringLen(ctx, ua.ptr, ua.len), qjs.PROP_C_W_E);
         _ = qjs.definePropertyValueStr(ctx, global, "navigator", nav, qjs.PROP_C_W_E);
 
         const rep_fn = qjs.newCFunction(ctx, reportErrorCallback, "reportError", 1);
