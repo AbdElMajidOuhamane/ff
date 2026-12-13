@@ -677,9 +677,13 @@ test "Schema JS parse, safeParse, all types, limits, and GC" {
         \\try { validate(1, 2); } catch (_) { threw2 = true; }
         \\try { User.parse({ email: "bad" }); } catch (_) { threw3 = true; }
         \\try { validate({ type: "string" }, 1); threw4 = true; } catch (_) {}
+        \\const httpOk = validate({ type: "string", format: "url" }, "http://example.com").ok;
+        \\const enumStrOk = validate({ type: "string", enum: ["a", "b"] }, "b").ok && !validate({ type: "string", enum: ["a", "b"] }, "c").ok;
+        \\const badProtoSchema = Reflect.construct(Schema, [{ type: "string" }], Object.assign(function(){}, { prototype: 123 }));
         \\parsed.age === 25 && !bad1.ok && !badBounds.ok && !badTypes[0] && !badTypes[1] &&
         \\!badTypes[2] && !badTypes[3] && badTypes[4] && !badTypes[5] &&
-        \\!tooDeep.ok && manyErrs.errors.length === 32 && threw1 && threw2 && threw3 && threw4
+        \\!tooDeep.ok && manyErrs.errors.length === 32 && threw1 && threw2 && threw3 && threw4 &&
+        \\httpOk && enumStrOk && badProtoSchema.safeParse("hi").ok
     ;
     const val = c.eval(ctx, script, script.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, val);

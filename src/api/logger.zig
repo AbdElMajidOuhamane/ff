@@ -392,8 +392,9 @@ test "Logger JS child, levels, bindings, fields, GC and error paths" {
         \\try { new Logger({ level: "bogus" }); } catch (_) { err1 = true; }
         \\try { l.setLevel(); } catch (_) { err2 = true; }
         \\try { l.setLevel("invalid"); } catch (_) { err3 = true; }
+        \\const badProtoLog = Reflect.construct(Logger, [], Object.assign(function(){}, { prototype: 123 }));
         \\def.getLevel() === "info" && child.getLevel() === "warn" &&
-        \\childEmpty.getLevel() === "debug" && err1 && err2 && err3
+        \\childEmpty.getLevel() === "debug" && err1 && err2 && err3 && badProtoLog.getLevel() === "info"
     ;
     const val = c.eval(ctx, script, script.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, val);

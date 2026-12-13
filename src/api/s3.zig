@@ -524,6 +524,8 @@ test "QuickJS S3Client signHeaders, presign, fetch methods, and error paths" {
         \\  try { s3.put('k'); } catch (_) { errs++; }
         \\  try { s3.delete(); } catch (_) { errs++; }
         \\  try { s3.head(); } catch (_) { errs++; }
+        \\  try { new S3Client({ bucket: 'b' }); } catch (_) { errs++; }
+        \\  try { S3Client.prototype.get.call({}, 'k'); } catch (_) { errs++; }
         \\  return h['x-amz-security-token'] === 'st' &&
         \\    u.includes('X-Amz-Expires=120') &&
         \\    g.init.method === 'GET' && g.url === 'https://r2.example.com/bkt/k.txt' &&
@@ -531,7 +533,7 @@ test "QuickJS S3Client signHeaders, presign, fetch methods, and error paths" {
         \\    d.init.method === 'DELETE' &&
         \\    hd.init.method === 'HEAD' &&
         \\    ls.url.includes('?list-type=2') &&
-        \\    errs === 7;
+        \\    errs === 9;
         \\})();
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);

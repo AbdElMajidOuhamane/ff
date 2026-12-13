@@ -276,4 +276,8 @@ test "text_utils: SIMD escapeHtml boundaries and glob edge cases" {
         "::plain:&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;:123:45",
         std.mem.span(s),
     );
+    const big_js = "escapeHtml('a<'.repeat(10000)).length";
+    const bres = c.eval(ctx, big_js.ptr, big_js.len, "<big_esc>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, bres);
+    try std.testing.expectEqual(@as(i32, 50000), bres.u.int32);
 }
