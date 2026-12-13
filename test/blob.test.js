@@ -3,7 +3,7 @@ import { check, done } from "./lib.mjs";
 // ctor + snapshot props
 const b1 = new Blob(["hello ", "world"], { type: "text/plain;charset=utf-8" });
 check("size", b1.size === 11);
-check("type-normalized", b1.type === "text/plain");
+check("type-normalized", b1.type === "text/plain;charset=utf-8");
 
 const b2 = await b1.arrayBuffer();
 check("arrayBuffer-len", b2.byteLength === 11);

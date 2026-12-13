@@ -1,8 +1,10 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const c = @import("../c.zig").c;
 const pool_slice_mod = @import("pool_slice.zig");
 const rs = @import("readable_stream.zig");
 const web_events = @import("../api/web_events.zig");
+const text_encoding = @import("../api/text_encoding.zig");
 const gpa = std.heap.smp_allocator;
 
 pub var blob_class_id: c.ClassID = 0;
@@ -59,6 +61,23 @@ pub const BlobData = struct {
     pub fn setBytes(self: *BlobData, s: []const u8) void {
         self.store(s, &self._bytes);
     }
+    /// WHATWG File API type normalization: reject outside 0x20..0x7E, else ASCII-lowercase.
+    pub fn setTypeWhatwg(self: *BlobData, raw: []const u8) void {
+        if (raw.len == 0) {
+            self._type = .{};
+            return;
+        }
+        for (raw) |ch| {
+            if (ch < 0x20 or ch > 0x7E) {
+                self._type = .{};
+                return;
+            }
+        }
+        const off = self.pool.items.len;
+        self.pool.ensureTotalCapacity(gpa, off + raw.len) catch return;
+        for (raw) |ch| self.pool.appendAssumeCapacity(if (ch >= 'A' and ch <= 'Z') ch + 32 else ch);
+        self._type = .{ .off = @intCast(off), .len = @intCast(raw.len) };
+    }
     /// WHATWG normalize: strip `; params`, trim spaces, ASCII-lowercase.
     pub fn setTypeNormalized(self: *BlobData, raw: []const u8) void {
         var s = raw;
@@ -89,9 +108,9 @@ const ExtractedStr = struct {
 };
 
 fn extractStringAuto(ctx: ?*c.Context, val: c.Value, stack_buf: []u8) ?ExtractedStr {
-    const cstr = c.toCString(ctx, val) orelse return null;
+    var len: usize = 0;
+    const cstr = c.toCStringLen(ctx, &len, val) orelse return null;
     defer c.freeCString(ctx, cstr);
-    const len = std.mem.len(cstr);
     if (len == 0) return .{ .slice = "" };
     if (len <= stack_buf.len) {
         @memcpy(stack_buf[0..len], cstr[0..len]);
@@ -164,6 +183,35 @@ fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
     return base[byte_offset..][0..byte_length];
 }
 
+fn backingBytesWithDataView(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
+    if (backingBytes(ctx, arg)) |b| return b;
+    if (c.isObject(arg) == 0) return null;
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const dv_ctor = c.getPropertyStr(ctx, global, "DataView");
+    defer c.freeValue(ctx, dv_ctor);
+    if (c.isUndefined(dv_ctor) != 0 or c.isInstanceOf(ctx, arg, dv_ctor) <= 0) return null;
+    const inner_buf = c.getPropertyStr(ctx, arg, "buffer");
+    defer c.freeValue(ctx, inner_buf);
+    const off_val = c.getPropertyStr(ctx, arg, "byteOffset");
+    defer c.freeValue(ctx, off_val);
+    const len_val = c.getPropertyStr(ctx, arg, "byteLength");
+    defer c.freeValue(ctx, len_val);
+    var total_len: usize = 0;
+    const base = c.getArrayBuffer(ctx, &total_len, inner_buf) orelse {
+        if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+        return "";
+    };
+    var dv_off: i64 = 0;
+    var dv_len: i64 = 0;
+    if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) return "";
+    if (dv_off < 0 or dv_len < 0) return "";
+    const off_u: usize = @intCast(dv_off);
+    const len_u: usize = @intCast(dv_len);
+    if (off_u + len_u > total_len) return "";
+    return if (len_u == 0) "" else base[off_u..][0..len_u];
+}
+
 fn appendNormalizedString(data: *BlobData, s: []const u8, native_endings: bool) void {
     if (s.len == 0) return;
     const off = data.pool.items.len;
@@ -191,45 +239,50 @@ fn appendNormalizedString(data: *BlobData, s: []const u8, native_endings: bool) 
     if (old.len == 0) data._bytes.off = @intCast(off);
 }
 
-/// Append one blob-part: string | Blob | ArrayBuffer | TypedArray | primitive.
-fn appendPart(ctx: ?*c.Context, data: *BlobData, part: c.Value, native_endings: bool) void {
+/// Append one blob-part: string | Blob | ArrayBuffer | TypedArray | DataView | primitive.
+fn appendPart(ctx: ?*c.Context, data: *BlobData, part: c.Value, native_endings: bool) bool {
     if (c.isString(part) != 0) {
         var stack: [512]u8 = undefined;
-        if (extractStringAuto(ctx, part, &stack)) |s| {
-            defer s.deinit();
-            appendNormalizedString(data, s.slice, native_endings);
-        }
-        return;
+        const s = extractStringAuto(ctx, part, &stack) orelse return false;
+        defer s.deinit();
+        appendNormalizedString(data, s.slice, native_endings);
+        return true;
     }
     if (c.isObject(part) != 0) {
         if (dataFromJS(ctx, part)) |nested| {
             const nb = nested.bytes();
-            if (nb.len == 0) return;
+            if (nb.len == 0) return true;
             const off = data.pool.items.len;
-            data.pool.appendSlice(gpa, nb) catch return;
+            data.pool.appendSlice(gpa, nb) catch {
+                _ = c.throwOutOfMemory(ctx);
+                return false;
+            };
             const old = data._bytes;
             data._bytes = .{ .off = old.off, .len = old.len + @as(u32, @intCast(nb.len)) };
             if (old.len == 0) data._bytes.off = @intCast(off);
-            return;
+            return true;
         }
-        if (backingBytes(ctx, part)) |b| {
-            if (b.len == 0) return;
+        if (backingBytesWithDataView(ctx, part)) |b| {
+            if (b.len == 0) return true;
             const off = data.pool.items.len;
-            data.pool.appendSlice(gpa, b) catch return;
+            data.pool.appendSlice(gpa, b) catch {
+                _ = c.throwOutOfMemory(ctx);
+                return false;
+            };
             const old = data._bytes;
             data._bytes = .{ .off = old.off, .len = old.len + @as(u32, @intCast(b.len)) };
             if (old.len == 0) data._bytes.off = @intCast(off);
-            return;
+            return true;
         }
     }
     const str_val = c.toString(ctx, part);
-    if (c.getTag(str_val) == c.TAG_EXCEPTION) return;
+    if (c.isException(str_val) != 0) return false;
     defer c.freeValue(ctx, str_val);
     var stack: [512]u8 = undefined;
-    if (extractStringAuto(ctx, str_val, &stack)) |s| {
-        defer s.deinit();
-        appendNormalizedString(data, s.slice, native_endings);
-    }
+    const s = extractStringAuto(ctx, str_val, &stack) orelse return false;
+    defer s.deinit();
+    appendNormalizedString(data, s.slice, native_endings);
+    return true;
 }
 
 fn setBlobProps(ctx: ?*c.Context, obj: c.Value, data: *BlobData) void {
@@ -266,19 +319,28 @@ fn fileFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
 
 fn populateBlobParts(ctx: ?*c.Context, data: *BlobData, parts_val: c.Value, native_endings: bool) bool {
     if (c.isUndefined(parts_val) != 0) return true;
-    if (c.isNull(parts_val) != 0) {
+    if (c.isNull(parts_val) != 0 or c.isObject(parts_val) == 0) {
         _ = c.throwTypeError(ctx, "BlobParts must be iterable");
         return false;
     }
     var arr_val = parts_val;
     var owned_arr = false;
     if (c.isArray(ctx, parts_val) == 0) {
-        if (c.isObject(parts_val) == 0) {
+        const global = c.getGlobalObject(ctx);
+        defer c.freeValue(ctx, global);
+        const sym_obj = c.getPropertyStr(ctx, global, "Symbol");
+        defer c.freeValue(ctx, sym_obj);
+        const sym_iter = c.getPropertyStr(ctx, sym_obj, "iterator");
+        defer c.freeValue(ctx, sym_iter);
+        const sym_atom = c.valueToAtom(ctx, sym_iter);
+        defer c.freeAtom(ctx, sym_atom);
+        const iter_fn = c.getProperty(ctx, parts_val, sym_atom);
+        defer c.freeValue(ctx, iter_fn);
+        if (c.isException(iter_fn) != 0) return false;
+        if (c.isFunction(ctx, iter_fn) == 0) {
             _ = c.throwTypeError(ctx, "BlobParts must be iterable");
             return false;
         }
-        const global = c.getGlobalObject(ctx);
-        defer c.freeValue(ctx, global);
         const array_ctor = c.getPropertyStr(ctx, global, "Array");
         defer c.freeValue(ctx, array_ctor);
         const from_fn = c.getPropertyStr(ctx, array_ctor, "from");
@@ -298,7 +360,8 @@ fn populateBlobParts(ctx: ?*c.Context, data: *BlobData, parts_val: c.Value, nati
     while (i < @as(c_uint, @intCast(@max(len, 0)))) : (i += 1) {
         const part = c.getPropertyUint32(ctx, arr_val, i);
         defer c.freeValue(ctx, part);
-        appendPart(ctx, data, part, native_endings);
+        if (c.isException(part) != 0) return false;
+        if (!appendPart(ctx, data, part, native_endings)) return false;
     }
     return true;
 }
@@ -327,10 +390,9 @@ fn applyBlobOptions(ctx: ?*c.Context, data: *BlobData, opts: c.Value) ?bool {
     defer c.freeValue(ctx, type_val);
     if (c.isUndefined(type_val) == 0) {
         var stack: [256]u8 = undefined;
-        if (extractStringAuto(ctx, type_val, &stack)) |t| {
-            defer t.deinit();
-            data.setTypeNormalized(t.slice);
-        }
+        const t = extractStringAuto(ctx, type_val, &stack) orelse return null;
+        defer t.deinit();
+        data.setTypeWhatwg(t.slice);
     }
     return native_endings;
 }
@@ -412,21 +474,29 @@ fn clampSliceIndex(v: i64, len: i64) i64 {
     return @min(v, len);
 }
 
+fn coerceSliceIndex(ctx: ?*c.Context, val: c.Value, len: i64) ?i64 {
+    var f: f64 = 0;
+    if (c.toFloat64(ctx, &f, val) != 0) return null;
+    if (std.math.isNan(f) or f == 0.0) return clampSliceIndex(0, len);
+    if (std.math.isPositiveInf(f)) return len;
+    if (std.math.isNegativeInf(f)) return 0;
+    const trunc = @trunc(f);
+    if (trunc >= @as(f64, @floatFromInt(len))) return len;
+    if (trunc <= -@as(f64, @floatFromInt(len))) return 0;
+    return clampSliceIndex(@intFromFloat(trunc), len);
+}
+
 fn blobSlice(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const data = extractBlobData(ctx, this_val) orelse return c.JS_EXCEPTION;
     const src = data.bytes();
     const len: i64 = @intCast(src.len);
     var start: i64 = 0;
     var end: i64 = len;
-    if (argc > 0 and (c.isUndefined(argv[0]) == 0 and c.isNull(argv[0]) == 0)) {
-        var v: c_int = 0;
-        _ = c.toInt32(ctx, &v, argv[0]);
-        start = clampSliceIndex(v, len);
+    if (argc > 0 and c.isUndefined(argv[0]) == 0) {
+        start = coerceSliceIndex(ctx, argv[0], len) orelse return c.JS_EXCEPTION;
     }
-    if (argc > 1 and (c.isUndefined(argv[1]) == 0 and c.isNull(argv[1]) == 0)) {
-        var v: c_int = 0;
-        _ = c.toInt32(ctx, &v, argv[1]);
-        end = clampSliceIndex(v, len);
+    if (argc > 1 and c.isUndefined(argv[1]) == 0) {
+        end = coerceSliceIndex(ctx, argv[1], len) orelse return c.JS_EXCEPTION;
     }
     const s: usize = @intCast(@max(start, 0));
     const e: usize = @intCast(@max(end, 0));
@@ -442,10 +512,9 @@ fn blobSlice(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
     out.setBytes(sub);
     if (argc > 2 and c.isUndefined(argv[2]) == 0) {
         var stack: [256]u8 = undefined;
-        if (extractStringAuto(ctx, argv[2], &stack)) |t| {
-            defer t.deinit();
-            out.setTypeNormalized(t.slice);
-        }
+        const t = extractStringAuto(ctx, argv[2], &stack) orelse return c.JS_EXCEPTION;
+        defer t.deinit();
+        out.setTypeWhatwg(t.slice);
     }
     return buildBlobJSObject(ctx, out);
 }
@@ -528,6 +597,36 @@ fn blobStream(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) cal
     return rs.createJsStream(ctx, slot);
 }
 
+fn blobTextStream(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const data = extractBlobData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const slot = rs.createStream(ctx, .native_push) orelse
+        return c.throwRangeError(ctx, "ReadableStream limit exceeded");
+    const b = data.bytes();
+    if (b.len > 0) {
+        var st = text_encoding.DecoderState{ .encoding = .utf_8, .fatal = false, .ignore_bom = false };
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        st.decodeChunk(b, false, &out) catch {
+            rs.closeStream(ctx, slot);
+            return c.throwOutOfMemory(ctx);
+        };
+        if (out.items.len > 0) {
+            const s_val = c.newStringLen(ctx, out.items.ptr, out.items.len);
+            if (c.isException(s_val) != 0) {
+                rs.closeStream(ctx, slot);
+                return s_val;
+            }
+            defer c.freeValue(ctx, s_val);
+            if (!rs.pushChunk(ctx, slot, s_val)) {
+                rs.closeStream(ctx, slot);
+                return c.JS_EXCEPTION;
+            }
+        }
+    }
+    rs.closeStream(ctx, slot);
+    return rs.createJsStream(ctx, slot);
+}
+
 pub fn setup(ctx: ?*c.Context) void {
     var class_def = c.ClassDef{
         .class_name = "Blob",
@@ -543,6 +642,7 @@ pub fn setup(ctx: ?*c.Context) void {
         .{ .name = "text", .func = &blobText, .len = 0 },
         .{ .name = "bytes", .func = &blobBytes, .len = 0 },
         .{ .name = "stream", .func = &blobStream, .len = 0 },
+        .{ .name = "textStream", .func = &blobTextStream, .len = 0 },
     };
     for (methods) |m| {
         const fn_val = c.newCFunction(ctx, m.func, m.name, m.len);
@@ -566,7 +666,7 @@ pub fn setup(ctx: ?*c.Context) void {
     _ = c.setPrototype(ctx, file_proto, proto);
     c.freeValue(ctx, proto);
     web_events.setToStringTag(ctx, file_proto, "File");
-    const file_ctor = c.newCFunction2(ctx, &fileConstructor, "File", 3, c.JS_CFUNC_constructor, 0);
+    const file_ctor = c.newCFunction2(ctx, &fileConstructor, "File", 2, c.JS_CFUNC_constructor, 0);
     _ = c.setConstructor(ctx, file_ctor, file_proto);
     c.setClassProto(ctx, file_class_id, file_proto);
     _ = c.definePropertyValueStr(ctx, global, "File", file_ctor, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);

@@ -132,9 +132,9 @@ const ExtractedStr = struct {
 };
 
 fn extractStringAuto(ctx: ?*c.Context, val: c.Value, stack_buf: []u8) ?ExtractedStr {
-    const cstr = c.toCString(ctx, val) orelse return null;
+    var len: usize = 0;
+    const cstr = c.toCStringLen(ctx, &len, val) orelse return null;
     defer c.freeCString(ctx, cstr);
-    const len = std.mem.len(cstr);
     if (len == 0) return .{ .slice = "" };
     if (len <= stack_buf.len) {
         @memcpy(stack_buf[0..len], cstr[0..len]);
