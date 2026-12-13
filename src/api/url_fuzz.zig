@@ -103,7 +103,7 @@ fn fuzzSearchParams(rand: std.Random, buf: *[512]u8) void {
     var sp = url_mod.URLSearchParamsData.init();
     defer sp.deinit();
     const raw = fuzz.randomSlice(rand, buf[0..128]);
-    sp.parseFromString(raw);
+    sp.parseFromString(raw, true);
     sp.appendPair("alpha", "1");
     sp.setEntry("beta", "2");
     assert(sp.hasEntry("beta", "2"));

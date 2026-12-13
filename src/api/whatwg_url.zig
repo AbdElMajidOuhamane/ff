@@ -83,7 +83,8 @@ fn shouldEncode(b: u8, set: EncodeSet) bool {
     if (b < 0x20 or b > 0x7E) return true;
     if (set == .c0) return false;
     // fragment set
-    if (b == ' ' or b == '"' or b == '<' or b == '>' or b == '`') return true;
+    if (b == ' ' or b == '"' or b == '<' or b == '>') return true;
+    if (b == '`') return set != .query and set != .special_query;
     if (set == .fragment) return false;
     // query set
     if (b == '#') return true;
@@ -91,11 +92,11 @@ fn shouldEncode(b: u8, set: EncodeSet) bool {
     if (set == .special_query) return b == '\'';
     if (b == '\'') return false;
     // path set
-    if (b == '?' or b == '{' or b == '}') return true;
+    if (b == '?' or b == '^' or b == '{' or b == '}') return true;
     if (set == .path) return false;
     // userinfo set
     if (b == '/' or b == ':' or b == ';' or b == '=' or b == '@' or
-        (b >= '[' and b <= '^') or b == '|') return true;
+        (b >= '[' and b <= ']')) return true;
     if (set == .userinfo) return false;
     // component set
     return b == '$' or b == '%' or b == '&' or b == '+' or b == ',';
@@ -371,6 +372,179 @@ fn parseIpv6(alloc: std.mem.Allocator, input: []const u8) Error![]u8 {
     return try formatIpv6Compressed(alloc, addr);
 }
 
+pub const MAX_HOST_LEN: usize = 4096;
+const MAX_PUNYCODE_ITERS: usize = 16_384;
+
+pub fn containsCesu8Surrogate(raw: []const u8) bool {
+    var i: usize = 0;
+    while (i + 2 < raw.len) {
+        if (raw[i] == 0xED and
+            (raw[i + 1] >= 0xA0 and raw[i + 1] <= 0xBF) and
+            (raw[i + 2] >= 0x80 and raw[i + 2] <= 0xBF))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn punycodeDigit(d: u32) u8 {
+    assert(d < 36);
+    return if (d < 26) @intCast('a' + d) else @intCast('0' + (d - 26));
+}
+
+fn punycodeAdapt(delta_in: u32, num_points: u32, first_time: bool) u32 {
+    var delta = if (first_time) delta_in / 700 else delta_in / 2;
+    delta += delta / num_points;
+    var k: u32 = 0;
+    var iters: usize = 0;
+    while (delta > ((36 - 1) * 26) / 2 and iters < 64) : (iters += 1) {
+        delta /= 36 - 1;
+        k += 36;
+    }
+    return k + ((36 * delta) / (delta + 38));
+}
+
+fn punycodeEncodeLabel(alloc: std.mem.Allocator, cps: []const u21, out: *std.ArrayList(u8)) Error!void {
+    assert(cps.len > 0);
+    if (cps.len > MAX_HOST_LEN) return error.InvalidUrl;
+    try out.appendSlice(alloc, "xn--");
+
+    var basic_count: u32 = 0;
+    for (cps) |cp| {
+        if (cp < 0x80) {
+            try out.append(alloc, @intCast(cp));
+            basic_count += 1;
+        }
+    }
+    if (basic_count > 0) try out.append(alloc, '-');
+
+    var n: u32 = 128;
+    var delta: u32 = 0;
+    var bias: u32 = 72;
+    var h: u32 = basic_count;
+    const total: u32 = @intCast(cps.len);
+
+    var guard: usize = 0;
+    while (h < total) : (guard += 1) {
+        if (guard >= MAX_PUNYCODE_ITERS) return error.InvalidUrl;
+        var m: u32 = std.math.maxInt(u32);
+        for (cps) |cp| {
+            const c32: u32 = cp;
+            if (c32 >= n and c32 < m) m = c32;
+        }
+        const diff = std.math.sub(u32, m, n) catch return error.InvalidUrl;
+        const mul = std.math.mul(u32, diff, h + 1) catch return error.InvalidUrl;
+        delta = std.math.add(u32, delta, mul) catch return error.InvalidUrl;
+        n = m;
+
+        for (cps) |cp| {
+            const c32: u32 = cp;
+            if (c32 < n) {
+                delta = std.math.add(u32, delta, 1) catch return error.InvalidUrl;
+            } else if (c32 == n) {
+                var q: u32 = delta;
+                var k: u32 = 36;
+                var dguard: usize = 0;
+                while (dguard < 32) : (dguard += 1) {
+                    const t: u32 = if (k <= bias) 1 else if (k >= bias + 26) 26 else k - bias;
+                    if (q < t) break;
+                    try out.append(alloc, punycodeDigit(t + ((q - t) % (36 - t))));
+                    q = (q - t) / (36 - t);
+                    k += 36;
+                }
+                try out.append(alloc, punycodeDigit(q));
+                bias = punycodeAdapt(delta, h + 1, h == basic_count);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+}
+
+fn uts46MapCodePoint(cp: u21) u21 {
+    if (cp >= 'A' and cp <= 'Z') return cp + 32;
+    if (cp >= 0xFF01 and cp <= 0xFF5E) {
+        const ascii = cp - 0xFEE0;
+        return if (ascii >= 'A' and ascii <= 'Z') ascii + 32 else ascii;
+    }
+    if ((cp >= 0x00C0 and cp <= 0x00D6) or (cp >= 0x00D8 and cp <= 0x00DE)) return cp + 32;
+    if (cp >= 0x0391 and cp <= 0x03A1) return cp + 32;
+    if (cp >= 0x03A3 and cp <= 0x03AB) return cp + 32;
+    if (cp >= 0x0410 and cp <= 0x042F) return cp + 32;
+    if (cp >= 0x0100 and cp <= 0x012E and (cp & 1) == 0) return cp + 1;
+    return cp;
+}
+
+fn isDomainLabelSep(cp: u21) bool {
+    return cp == '.' or cp == 0x3002 or cp == 0xFF0E or cp == 0xFF61;
+}
+
+fn isUts46Ignored(cp: u21) bool {
+    return cp == 0x00AD or cp == 0x200B or cp == 0x2060 or cp == 0xFEFF;
+}
+
+fn isUts46Disallowed(cp: u21) bool {
+    if (cp == 0x00A0 or cp == 0x3000 or cp == 0xFFFD) return true;
+    if (cp >= 0x7F and cp <= 0x9F) return true;
+    if (cp >= 0xFDD0 and cp <= 0xFDEF) return true;
+    if ((cp & 0xFFFF) >= 0xFFFE) return true;
+    return false;
+}
+
+fn domainToAscii(alloc: std.mem.Allocator, raw: []const u8) Error![]u8 {
+    if (raw.len > MAX_HOST_LEN * 4) return error.InvalidUrl;
+    if (containsCesu8Surrogate(raw)) return error.InvalidUrl;
+
+    var cps: [MAX_HOST_LEN]u21 = undefined;
+    var cp_len: usize = 0;
+    var it = std.unicode.Utf8View.init(raw) catch return error.InvalidUrl;
+    var iter = it.iterator();
+    while (iter.nextCodepoint()) |cp| {
+        if (isUts46Ignored(cp)) continue;
+        if (isUts46Disallowed(cp)) return error.InvalidUrl;
+        if (cp_len >= MAX_HOST_LEN) return error.InvalidUrl;
+        const mapped = uts46MapCodePoint(cp);
+        if (mapped < 0x80 and isForbiddenDomainCodePoint(@intCast(mapped))) return error.InvalidUrl;
+        cps[cp_len] = mapped;
+        cp_len += 1;
+    }
+
+    if (cp_len == 1 and isDomainLabelSep(cps[0])) {
+        return try alloc.dupe(u8, ".");
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var start: usize = 0;
+    var idx: usize = 0;
+    while (idx <= cp_len) : (idx += 1) {
+        const at_end = idx == cp_len;
+        if (!at_end and !isDomainLabelSep(cps[idx])) continue;
+        const label = cps[start..idx];
+        if (start > 0) try out.append(alloc, '.');
+        var has_non_ascii = false;
+        for (label) |cp| {
+            if (cp >= 0x80) {
+                has_non_ascii = true;
+                break;
+            }
+        }
+        if (has_non_ascii) {
+            try punycodeEncodeLabel(alloc, label, &out);
+        } else {
+            for (label) |cp| try out.append(alloc, @intCast(cp));
+        }
+        start = idx + 1;
+    }
+    if (raw.len > 0 and out.items.len == 0) return error.InvalidUrl;
+    return try out.toOwnedSlice(alloc);
+}
+
 pub fn parseHost(alloc: std.mem.Allocator, input: []const u8, is_opaque: bool) Error![]u8 {
     if (input.len > 0 and input[0] == '[') {
         if (input[input.len - 1] != ']') return error.InvalidUrl;
@@ -388,12 +562,8 @@ pub fn parseHost(alloc: std.mem.Allocator, input: []const u8, is_opaque: bool) E
     if (input.len == 0) return try alloc.dupe(u8, "");
     const decoded = try percentDecode(alloc, input);
     defer alloc.free(decoded);
-    const domain = try alloc.dupe(u8, decoded);
+    const domain = try domainToAscii(alloc, decoded);
     errdefer alloc.free(domain);
-    for (domain) |*b| {
-        if (isForbiddenDomainCodePoint(b.*)) return error.InvalidUrl;
-        b.* = std.ascii.toLower(b.*);
-    }
     if (endsInIpv4Number(domain)) {
         if (try parseIpv4(alloc, domain)) |ipv4| {
             alloc.free(domain);
@@ -453,7 +623,9 @@ fn parseAuthority(
 ) Error!void {
     var userinfo: []const u8 = "";
     var hostport = auth;
+    var has_at = false;
     if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at| {
+        has_at = true;
         userinfo = auth[0..at];
         hostport = auth[at + 1 ..];
     }
@@ -477,11 +649,13 @@ fn parseAuthority(
 
     var host_raw = hostport;
     var port_val: ?u16 = null;
+    var has_colon_port = false;
     if (hostport.len > 0 and hostport[0] == '[') {
         const close = std.mem.indexOfScalar(u8, hostport, ']') orelse return error.InvalidUrl;
         host_raw = hostport[0 .. close + 1];
         if (close + 1 < hostport.len) {
             if (hostport[close + 1] != ':') return error.InvalidUrl;
+            has_colon_port = true;
             const pstr = hostport[close + 2 ..];
             if (pstr.len > 0) {
                 for (pstr) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidUrl;
@@ -489,6 +663,7 @@ fn parseAuthority(
             }
         }
     } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |ci| {
+        has_colon_port = true;
         host_raw = hostport[0..ci];
         const pstr = hostport[ci + 1 ..];
         if (pstr.len > 0) {
@@ -496,7 +671,7 @@ fn parseAuthority(
             port_val = std.fmt.parseInt(u16, pstr, 10) catch return error.InvalidUrl;
         }
     }
-    if (special and host_raw.len == 0) return error.InvalidUrl;
+    if (host_raw.len == 0 and (special or has_at or has_colon_port)) return error.InvalidUrl;
     out_host.* = try parseHost(alloc, host_raw, !special);
     out_port.* = port_val;
 }
@@ -656,6 +831,21 @@ fn parseSpecialScheme(
     };
 }
 
+fn isWindowsDriveSeg(seg: []const u8) bool {
+    return seg.len == 2 and std.ascii.isAlphabetic(seg[0]) and (seg[1] == ':' or seg[1] == '|');
+}
+
+fn startsWithWindowsDrive(s: []const u8) bool {
+    return s.len >= 2 and isWindowsDriveSeg(s[0..2]) and
+        (s.len == 2 or s[2] == '/' or s[2] == '\\' or s[2] == '?' or s[2] == '#');
+}
+
+fn normalizeFileDriveInPath(path: []u8) void {
+    if (path.len >= 3 and path[0] == '/' and isWindowsDriveSeg(path[1..3])) {
+        if (path.len == 3 or path[3] == '/') path[2] = ':';
+    }
+}
+
 fn parseFileScheme(alloc: std.mem.Allocator, scheme: []u8, sp_rest: []const u8) Error!ParsedUrl {
     assert(std.mem.eql(u8, scheme, "file"));
     var rest = sp_rest;
@@ -678,7 +868,18 @@ fn parseFileScheme(alloc: std.mem.Allocator, scheme: []u8, sp_rest: []const u8) 
         }
     }
     const tail = splitQueryAndFragment(path_raw);
-    const path = try normalizeSpecialPathAndEncode(alloc, tail.before, true, true);
+    const path = if (slash_count >= 4) blk: {
+        // file://// or file:\\\\ keeps leading empty path segments.
+        var extra: std.ArrayList(u8) = .empty;
+        errdefer extra.deinit(alloc);
+        const norm = try normalizeSpecialPathAndEncode(alloc, tail.before, true, true);
+        defer alloc.free(norm);
+        const extra_slashes = @min(slash_count - 3, 1);
+        for (0..extra_slashes) |_| try extra.append(alloc, '/');
+        try extra.appendSlice(alloc, norm);
+        break :blk try extra.toOwnedSlice(alloc);
+    } else try normalizeSpecialPathAndEncode(alloc, tail.before, true, true);
+    normalizeFileDriveInPath(path);
     errdefer alloc.free(path);
     const enc = try encodeQueryAndFragment(alloc, tail.has_q, tail.q, tail.has_f, tail.f, .query);
     return .{
@@ -740,6 +941,10 @@ fn parseNonSpecialScheme(alloc: std.mem.Allocator, scheme: []u8, sp_rest: []cons
         var p_list: std.ArrayList(u8) = .empty;
         errdefer p_list.deinit(alloc);
         try percentEncodeAppend(alloc, &p_list, tail.before, .c0);
+        if ((tail.has_q or tail.has_f) and p_list.items.len > 0 and p_list.items[p_list.items.len - 1] == ' ') {
+            p_list.items.len -= 1;
+            try p_list.appendSlice(alloc, "%20");
+        }
         break :blk try p_list.toOwnedSlice(alloc);
     };
     errdefer alloc.free(path);
@@ -774,7 +979,18 @@ pub fn parse(alloc: std.mem.Allocator, raw_input: []const u8, raw_base: ?[]const
         const scheme = try alloc.dupe(u8, sp.scheme);
         errdefer alloc.free(scheme);
         for (scheme) |*ch| ch.* = std.ascii.toLower(ch.*);
-        if (std.mem.eql(u8, scheme, "file")) return try parseFileScheme(alloc, scheme, sp.rest);
+        if (std.mem.eql(u8, scheme, "file")) {
+            if (base_parsed) |base| {
+                const two_slashes = sp.rest.len >= 2 and isSlash(sp.rest[0], true) and isSlash(sp.rest[1], true);
+                if (std.mem.eql(u8, base.scheme, "file") and !two_slashes and
+                    !startsWithWindowsDrive(sp.rest))
+                {
+                    alloc.free(scheme);
+                    return try parseRelativeWithBase(alloc, sp.rest, &base);
+                }
+            }
+            return try parseFileScheme(alloc, scheme, sp.rest);
+        }
         if (isSpecialScheme(scheme)) {
             if (base_parsed) |base| {
                 const two_slashes = sp.rest.len >= 2 and isSlash(sp.rest[0], true) and isSlash(sp.rest[1], true);
@@ -792,8 +1008,12 @@ pub fn parse(alloc: std.mem.Allocator, raw_input: []const u8, raw_base: ?[]const
     return try parseRelativeWithBase(alloc, input, &base);
 }
 
-fn parseSchemeRelative(alloc: std.mem.Allocator, rest: []const u8, base: *const ParsedUrl) Error!ParsedUrl {
+fn parseSchemeRelative(alloc: std.mem.Allocator, raw_rest: []const u8, base: *const ParsedUrl) Error!ParsedUrl {
     const special = isSpecialScheme(base.scheme);
+    var rest = raw_rest;
+    if (special and !std.mem.eql(u8, base.scheme, "file")) {
+        while (rest.len > 0 and isSlash(rest[0], true)) : (rest = rest[1..]) {}
+    }
     const auth_end = findAuthorityEnd(rest, special);
     const auth = rest[0..auth_end];
     const tail = splitQueryAndFragment(rest[auth_end..]);
@@ -804,6 +1024,35 @@ fn parseSchemeRelative(alloc: std.mem.Allocator, rest: []const u8, base: *const 
     if (std.mem.eql(u8, base.scheme, "file")) {
         user = try alloc.dupe(u8, "");
         pass = try alloc.dupe(u8, "");
+        const auth_is_drive = startsWithWindowsDrive(auth);
+        if (auth_is_drive) {
+            host = try alloc.dupe(u8, "");
+            const tail2 = splitQueryAndFragment(rest);
+            var path2 = try normalizeSpecialPathAndEncode(alloc, tail2.before, true, true);
+            if (path2.len < 3 or !isWindowsDriveSeg(path2[1..3])) {
+                const prefix = [_]u8{ '/', auth[0], ':' };
+                const restored = try std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, path2 });
+                alloc.free(path2);
+                path2 = restored;
+            }
+            normalizeFileDriveInPath(path2);
+            errdefer alloc.free(path2);
+            const enc2 = try encodeQueryAndFragment(alloc, tail2.has_q, tail2.q, tail2.has_f, tail2.f, .query);
+            return .{
+                .scheme = try alloc.dupe(u8, base.scheme),
+                .username = user,
+                .password = pass,
+                .has_authority = true,
+                .host = host,
+                .port = null,
+                .opaque_path = false,
+                .path = path2,
+                .has_query = tail2.has_q,
+                .query = enc2.query,
+                .has_fragment = tail2.has_f,
+                .fragment = enc2.fragment,
+            };
+        }
         host = if (std.ascii.eqlIgnoreCase(auth, "localhost")) try alloc.dupe(u8, "") else try parseHost(alloc, auth, false);
     } else {
         try parseAuthority(alloc, auth, special, &user, &pass, &host, &port);
@@ -886,15 +1135,34 @@ fn parseRelativeWithBase(alloc: std.mem.Allocator, input: []const u8, base: *con
         return try parseSchemeRelative(alloc, input[2..], base);
     }
 
+    const is_file = std.mem.eql(u8, base.scheme, "file");
     const tail = splitQueryAndFragment(input);
-    const path = if (isSlash(tail.before[0], special))
-        try normalizeSpecialPathAndEncode(alloc, tail.before, special, true)
-    else blk: {
+    const base_has_drive = is_file and base.path.len >= 3 and base.path[0] == '/' and isWindowsDriveSeg(base.path[1..3]);
+    const input_is_drive = is_file and startsWithWindowsDrive(tail.before);
+    const path = if (tail.before.len == 0 and is_file)
+        try alloc.dupe(u8, base.path)
+    else if (input_is_drive)
+        try normalizeSpecialPathAndEncode(alloc, tail.before, true, true)
+    else if (isSlash(tail.before[0], special)) blk: {
+        if (base_has_drive and !(tail.before.len >= 3 and isWindowsDriveSeg(tail.before[1..3]))) {
+            const combined = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base.path[0..3], tail.before });
+            defer alloc.free(combined);
+            break :blk try normalizeSpecialPathAndEncode(alloc, combined, special, true);
+        }
+        break :blk try normalizeSpecialPathAndEncode(alloc, tail.before, special, true);
+    } else blk: {
         const dir_end = if (std.mem.lastIndexOfScalar(u8, base.path, '/')) |idx| idx + 1 else 0;
         const merged = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base.path[0..dir_end], tail.before });
         defer alloc.free(merged);
-        break :blk try normalizeSpecialPathAndEncode(alloc, merged, special, true);
+        const norm = try normalizeSpecialPathAndEncode(alloc, merged, special, true);
+        if (base_has_drive and (norm.len < 3 or !isWindowsDriveSeg(norm[1..3]))) {
+            const restored = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base.path[0..3], norm });
+            alloc.free(norm);
+            break :blk restored;
+        }
+        break :blk norm;
     };
+    if (is_file) normalizeFileDriveInPath(path);
     errdefer alloc.free(path);
     const enc = try encodeQueryAndFragment(alloc, tail.has_q, tail.q, tail.has_f, tail.f, if (special) .special_query else .query);
     return .{
@@ -983,4 +1251,130 @@ test "whatwg_url parses tabs/newlines, backslashes, IPv4, IPv6, and opaque bases
     try std.testing.expectError(error.InvalidUrl, parse(a, "http://example.org:abc/", null));
     try std.testing.expectError(error.InvalidUrl, parse(a, "http://[1:2:3:4:5:6:7:8:9]/", null));
     try std.testing.expectError(error.InvalidUrl, parse(a, "http://[1:2:3]/", null));
+}
+
+test "whatwg_url IDNA, file drives, opaque paths, and scheme-relative edge cases" {
+    const a = std.testing.allocator;
+
+    // IDNA Punycode, non-transitional ß, ignored & disallowed chars, single-dot host, surrogates
+    var idn1 = try parse(a, "http://é@É.example。com/", null);
+    defer idn1.deinit(a);
+    try std.testing.expectEqualStrings("xn--9ca.example.com", idn1.host);
+
+    var idn2 = try parse(a, "https://ß/", null);
+    defer idn2.deinit(a);
+    try std.testing.expectEqualStrings("xn--zca", idn2.host);
+
+    var idn3 = try parse(a, "http://GOO\xE2\x80\x8Bgoo\xEF\xBC\xA1.com/", null);
+    defer idn3.deinit(a);
+    try std.testing.expectEqualStrings("googooa.com", idn3.host);
+
+    var dot = try parse(a, "http://./", null);
+    defer dot.deinit(a);
+    try std.testing.expectEqualStrings(".", dot.host);
+
+    try std.testing.expectError(error.InvalidUrl, parse(a, "https://\xC2\xAD/", null));
+    try std.testing.expectError(error.InvalidUrl, parse(a, "http://\xC2\xA0/", null));
+    try std.testing.expectError(error.InvalidUrl, parse(a, "http://\xED\xA0\x80.com/", null));
+    try std.testing.expectError(error.InvalidUrl, parse(a, "sc://@/", null));
+    try std.testing.expectError(error.InvalidUrl, parse(a, "sc://:12/", null));
+
+    // file: Windows drive letters & relative file: resolution
+    var f_drv = try parse(a, "file:///c|/m", null);
+    defer f_drv.deinit(a);
+    try std.testing.expectEqualStrings("/c:/m", f_drv.path);
+
+    var f_extra = try parse(a, "file:\\\\\\\\", null);
+    defer f_extra.deinit(a);
+    try std.testing.expectEqualStrings("//", f_extra.path);
+
+    var f_rel1 = try parse(a, "file:test", "file:///tmp/mock/path");
+    defer f_rel1.deinit(a);
+    try std.testing.expectEqualStrings("/tmp/mock/test", f_rel1.path);
+
+    var f_rel2 = try parse(a, "//d:/..", "file:///C:/a/b");
+    defer f_rel2.deinit(a);
+    try std.testing.expectEqualStrings("/d:/", f_rel2.path);
+
+    var f_rel3 = try parse(a, "C|/foo/bar", "file:///tmp/mock/path");
+    defer f_rel3.deinit(a);
+    try std.testing.expectEqualStrings("/C:/foo/bar", f_rel3.path);
+
+    var f_rel4 = try parse(a, "/", "file:///C:/a/b");
+    defer f_rel4.deinit(a);
+    try std.testing.expectEqualStrings("/C:/", f_rel4.path);
+
+    var f_rel5 = try parse(a, "..", "file:///C:/");
+    defer f_rel5.deinit(a);
+    try std.testing.expectEqualStrings("/C:/", f_rel5.path);
+
+    var f_rel6 = try parse(a, "file:", "file:///test?test#test");
+    defer f_rel6.deinit(a);
+    try std.testing.expectEqualStrings("/test", f_rel6.path);
+
+    // Special scheme-relative triple slash
+    var sr = try parse(a, "///example.org/../path", "http://other.org/");
+    defer sr.deinit(a);
+    try std.testing.expectEqualStrings("example.org", sr.host);
+    try std.testing.expectEqualStrings("/path", sr.path);
+
+    // Opaque path trailing space before query/fragment & backtick in query vs ^ in path
+    var opq = try parse(a, "non-special:opaque  ?`#`", null);
+    defer opq.deinit(a);
+    try std.testing.expectEqualStrings("opaque %20", opq.path);
+    try std.testing.expectEqualStrings("`", opq.query);
+    try std.testing.expectEqualStrings("%60", opq.fragment);
+
+    var p_caret = try parse(a, "http://h/^?`", null);
+    defer p_caret.deinit(a);
+    try std.testing.expectEqualStrings("/%5E", p_caret.path);
+    try std.testing.expectEqualStrings("`", p_caret.query);
+
+    // Uppercase IPv6 hex, percentDecode, CESU-8 surrogate preprocessing, mixed ASCII+Unicode punycode
+    var v6u = try parse(a, "http://[2001:DB8::1]/", null);
+    defer v6u.deinit(a);
+    try std.testing.expectEqualStrings("[2001:db8::1]", v6u.host);
+
+    const dec = try percentDecode(a, "a%41%ZZb");
+    defer a.free(dec);
+    try std.testing.expectEqualStrings("aA%ZZb", dec);
+
+    const pre = try preprocessUrlInput(a, " \xED\xA0\x80x\t ", true);
+    defer a.free(pre);
+    try std.testing.expectEqualStrings("\xEF\xBF\xBDx", pre);
+
+    var puny_mix = try parse(a, "http://caf\xC3\xA9.example/\xF0\x9F\x98\x80", null);
+    defer puny_mix.deinit(a);
+    try std.testing.expectEqualStrings("xn--caf-dma.example", puny_mix.host);
+
+    var puny_adapt = try parse(a, "http://a\xF0\x9F\x98\x80.example/", null);
+    defer puny_adapt.deinit(a);
+    try std.testing.expect(std.mem.startsWith(u8, puny_adapt.host, "xn--"));
+
+    var rel_dp = try parse(a, "//host:80/p", "http://base/");
+    defer rel_dp.deinit(a);
+    try std.testing.expectEqual(@as(?u16, null), rel_dp.port);
+
+    var rel_frag = try parse(a, "#frag", "http://base/path");
+    defer rel_frag.deinit(a);
+    try std.testing.expectEqualStrings("/path", rel_frag.path);
+    try std.testing.expectEqualStrings("frag", rel_frag.fragment);
+}
+
+test "whatwg_url FailingAllocator OOM cleanup" {
+    for (0..64) |fail_idx| {
+        var fa_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const fa = fa_state.allocator();
+        if (percentDecode(fa, "a%41b")) |s| fa.free(s) else |_| {}
+        if (preprocessUrlInput(fa, " a\xED\xA0\x80b ", true)) |s| fa.free(s) else |_| {}
+        var arena = std.heap.ArenaAllocator.init(fa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        _ = parse(aa, "https://u:p@[2001:db8::1]:8080/a/b?q=1#f", null) catch {};
+        _ = parse(aa, "file:////a/b?q=1#f", null) catch {};
+        _ = parse(aa, "custom://u:p@h/p?q=1#f", null) catch {};
+        _ = parse(aa, "custom:opaque ?q=1#f", null) catch {};
+        _ = parse(aa, "//u:p@h:80/a?q=1#f", "http://base/x") catch {};
+        _ = parse(aa, "#frag", "http://base/x") catch {};
+    }
 }

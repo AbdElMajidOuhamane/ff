@@ -1,11 +1,14 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const c = @import("../c.zig").c;
 const gpa = std.heap.smp_allocator;
 const PoolSlice = @import("../types/pool_slice.zig").PoolSlice;
 const whatwg = @import("whatwg_url.zig");
+const web_events = @import("web_events.zig");
 
 var url_class_id: c.ClassID = 0;
 var sp_class_id: c.ClassID = 0;
+var sp_iter_class_id: c.ClassID = 0;
 
 // ============================================================
 // Helpers
@@ -241,11 +244,13 @@ pub const URLSearchParamsData = struct {
         appendFormDecoded(&self.merge_buf, raw_name);
         const n_len = self.merge_buf.items.len;
         appendFormDecoded(&self.merge_buf, raw_val);
-        self.appendEntry(self.merge_buf.items[0..n_len], self.merge_buf.items[n_len..]);
+        const raw_n = self.merge_buf.items[0..n_len];
+        const raw_v = self.merge_buf.items[n_len..];
+        self.appendEntry(raw_n, raw_v);
     }
-    pub fn parseFromString(self: *URLSearchParamsData, raw_str: []const u8) void {
+    pub fn parseFromString(self: *URLSearchParamsData, raw_str: []const u8, strip_leading_q: bool) void {
         var str = raw_str;
-        if (str.len > 0 and str[0] == '?') str = str[1..];
+        if (strip_leading_q and str.len > 0 and str[0] == '?') str = str[1..];
         if (str.len == 0) return;
         var rest = str;
         while (true) {
@@ -423,25 +428,38 @@ fn syncUrlFromSP(ctx: ?*c.Context, sp_val: c.Value, data: *URLSearchParamsData) 
         }
         buf.appendSlice(gpa, old.host_str) catch return;
     }
-    buf.appendSlice(gpa, old.path) catch return;
+    var path_slice: []const u8 = old.path;
+    var encoded_path: std.ArrayList(u8) = .empty;
+    defer encoded_path.deinit(gpa);
+    if (new_query.len == 0 and old.opaque_path and old.path.len > 0 and old.path[old.path.len - 1] == ' ') {
+        var trim_end = old.path.len;
+        while (trim_end > 0 and old.path[trim_end - 1] == ' ') : (trim_end -= 1) {}
+        encoded_path.appendSlice(gpa, old.path[0..trim_end]) catch return;
+        for (old.path[trim_end..]) |_| encoded_path.appendSlice(gpa, "%20") catch return;
+        path_slice = encoded_path.items;
+    }
+    buf.appendSlice(gpa, path_slice) catch return;
     if (new_query.len > 0) {
         buf.append(gpa, '?') catch return;
         buf.appendSlice(gpa, new_query) catch return;
     }
-    buf.appendSlice(gpa, old.hash) catch return;
+    if (old.hash.len > 0) {
+        buf.appendSlice(gpa, old.hash) catch return;
+    } else if (old.has_fragment) {
+        buf.append(gpa, '#') catch return;
+    }
     const new_block = parseUrlAbsolute(buf.items) catch return;
-    // Copy updated url slices' backing into old? No, swap block slices by updating old.url from new_block?
-    // Wait: url object holds &block.url, so we can't swap pointer without url_val.
-    // Instead, allocate a small buffer or re-derive in place if it fits in block.pool!
-    const needed = new_block.url.query.len + new_block.url.search.len + new_block.url.href.len + 16;
+    const needed = new_block.url.path.len + new_block.url.query.len + new_block.url.search.len + new_block.url.href.len + 16;
     const hdr = std.mem.alignForward(usize, @sizeOf(UrlBlock), 8);
     const pool_cap = block.mem_len - hdr;
     const end_used = @intFromPtr(old.href.ptr + old.href.len) - (@intFromPtr(block) + hdr);
     if (end_used <= pool_cap and end_used + needed <= pool_cap) {
         var w = PoolWriter{ .pool = block.poolSlice(), .used = end_used };
+        old.path = w.put(new_block.url.path);
         old.query = w.put(new_block.url.query);
         old.search = w.put(new_block.url.search);
         old.href = w.put(new_block.url.href);
+        old.has_query = new_block.url.has_query;
     }
     new_block.release();
 }
@@ -510,42 +528,100 @@ fn spSizeGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) c
     return c.newInt32(ctx, @intCast(data.entries.items.len));
 }
 
-fn arrayToIterator(ctx: ?*c.Context, arr: c.Value) c.Value {
-    defer c.freeValue(ctx, arr);
-    const values_fn = c.getPropertyStr(ctx, arr, "values");
-    if (c.isException(values_fn) != 0) return values_fn;
-    defer c.freeValue(ctx, values_fn);
-    return c.call(ctx, values_fn, arr, 0, null);
+const SPIterKind = enum(u8) { entries = 0, keys = 1, values = 2 };
+
+const SPIterator = struct {
+    sp_obj: c.Value,
+    idx: u32 = 0,
+    kind: SPIterKind,
+    done: bool = false,
+};
+
+fn spIterGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) callconv(.c) void {
+    const ptr = c.getOpaque(val, sp_iter_class_id) orelse return;
+    const it: *const SPIterator = @ptrCast(@alignCast(ptr));
+    c.markValue(rt, it.sp_obj, mark_func);
+}
+
+fn spIterFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
+    const ptr = c.getOpaque(val, sp_iter_class_id) orelse return;
+    const it: *SPIterator = @ptrCast(@alignCast(ptr));
+    if (rt) |r| c.freeValueRT(r, it.sp_obj);
+    gpa.destroy(it);
+}
+
+fn spIterSelf(_: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    return c.dupValue(null, this_val);
+}
+
+fn spIterNext(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const ptr = c.getOpaque2(ctx, this_val, sp_iter_class_id) orelse {
+        return c.throwTypeError(ctx, "Illegal invocation");
+    };
+    const it: *SPIterator = @ptrCast(@alignCast(ptr));
+    const res = c.newObject(ctx);
+    if (it.done) {
+        _ = c.definePropertyValueStr(ctx, res, "done", c.JS_TRUE, c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, res, "value", c.JS_UNDEFINED, c.PROP_C_W_E);
+        return res;
+    }
+    const data = requireSPData(ctx, it.sp_obj) orelse {
+        c.freeValue(ctx, res);
+        return c.JS_EXCEPTION;
+    };
+    if (it.idx >= data.entries.items.len) {
+        it.done = true;
+        _ = c.definePropertyValueStr(ctx, res, "done", c.JS_TRUE, c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, res, "value", c.JS_UNDEFINED, c.PROP_C_W_E);
+        return res;
+    }
+    const e = data.entries.items[it.idx];
+    it.idx += 1;
+    const val = switch (it.kind) {
+        .entries => blk: {
+            const pair = c.newArray(ctx);
+            _ = c.definePropertyValueUint32(ctx, pair, 0, zigStringToJS(ctx, data.nameOf(e)), c.PROP_C_W_E);
+            _ = c.definePropertyValueUint32(ctx, pair, 1, zigStringToJS(ctx, data.valueOf(e)), c.PROP_C_W_E);
+            break :blk pair;
+        },
+        .keys => zigStringToJS(ctx, data.nameOf(e)),
+        .values => zigStringToJS(ctx, data.valueOf(e)),
+    };
+    _ = c.definePropertyValueStr(ctx, res, "done", c.JS_FALSE, c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, res, "value", val, c.PROP_C_W_E);
+    return res;
+}
+
+fn createSPIterator(ctx: ?*c.Context, this_val: c.Value, kind: SPIterKind) c.Value {
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const it = gpa.create(SPIterator) catch return c.throwOutOfMemory(ctx);
+    it.* = .{
+        .sp_obj = c.dupValue(ctx, this_val),
+        .idx = 0,
+        .kind = kind,
+    };
+    const proto = c.getClassProto(ctx, sp_iter_class_id);
+    defer c.freeValue(ctx, proto);
+    const obj = c.newObjectProtoClass(ctx, proto, @intCast(sp_iter_class_id));
+    if (c.isException(obj) != 0) {
+        c.freeValue(ctx, it.sp_obj);
+        gpa.destroy(it);
+        return obj;
+    }
+    c.setOpaque(obj, it);
+    return obj;
 }
 
 fn spEntries(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
-    const arr = c.newArray(ctx);
-    for (data.entries.items, 0..) |e, i| {
-        const pair_arr = c.newArray(ctx);
-        _ = c.definePropertyValueUint32(ctx, pair_arr, 0, zigStringToJS(ctx, data.nameOf(e)), c.PROP_C_W_E);
-        _ = c.definePropertyValueUint32(ctx, pair_arr, 1, zigStringToJS(ctx, data.valueOf(e)), c.PROP_C_W_E);
-        _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), pair_arr, c.PROP_C_W_E);
-    }
-    return arrayToIterator(ctx, arr);
+    return createSPIterator(ctx, this_val, .entries);
 }
 
 fn spKeys(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
-    const arr = c.newArray(ctx);
-    for (data.entries.items, 0..) |e, i| {
-        _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), zigStringToJS(ctx, data.nameOf(e)), c.PROP_C_W_E);
-    }
-    return arrayToIterator(ctx, arr);
+    return createSPIterator(ctx, this_val, .keys);
 }
 
 fn spValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
-    const arr = c.newArray(ctx);
-    for (data.entries.items, 0..) |e, i| {
-        _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), zigStringToJS(ctx, data.valueOf(e)), c.PROP_C_W_E);
-    }
-    return arrayToIterator(ctx, arr);
+    return createSPIterator(ctx, this_val, .values);
 }
 
 fn spForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -712,7 +788,7 @@ fn spConstructor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c
                 return c.JS_EXCEPTION;
             };
             defer s.deinit();
-            data.parseFromString(s.slice);
+            data.parseFromString(s.slice, true);
         }
     }
     const proto = c.getClassProto(ctx, sp_class_id);
@@ -910,6 +986,9 @@ fn deriveStrings(url: *UrlData, w: *PoolWriter) void {
         }
         _ = w.put(url.host_str);
     }
+    if (!url.has_authority and !url.opaque_path and std.mem.startsWith(u8, url.path, "//")) {
+        _ = w.put("/.");
+    }
     _ = w.put(url.path);
     if (url.search.len > 0) {
         _ = w.put(url.search);
@@ -943,7 +1022,7 @@ fn parsedToBlock(parsed: *const whatwg.ParsedUrl, extra_len: usize) !*UrlBlock {
     url.fragment = w.put(parsed.fragment);
     url.username = w.put(parsed.username);
     url.password = w.put(parsed.password);
-    block.sp.parseFromString(url.query);
+    block.sp.parseFromString(url.query, false);
     deriveStrings(url, &w);
     if (w.overflowed) return error.OutOfPool;
     return block;
@@ -1030,17 +1109,32 @@ fn composeHostField(old: *const UrlData, field: UrlField, raw: []const u8, buf: 
             if (std.mem.indexOfScalar(u8, host_part, ']')) |close| {
                 if (close + 1 < host_part.len and host_part[close + 1] == ':') {
                     const p = host_part[close + 2 ..];
-                    if (p.len > 0) port_part = p;
+                    var d_end: usize = 0;
+                    while (d_end < p.len and std.ascii.isDigit(p[d_end])) : (d_end += 1) {}
+                    if (d_end > 0) {
+                        if (std.fmt.parseInt(u16, p[0..d_end], 10)) |_| {
+                            port_part = p[0..d_end];
+                        } else |_| {}
+                    }
                     host_part = host_part[0 .. close + 1];
                 }
             }
         } else if (std.mem.lastIndexOfScalar(u8, truncated, ':')) |ci| {
             host_part = truncated[0..ci];
             const p = truncated[ci + 1 ..];
-            if (p.len > 0) port_part = p;
+            var d_end: usize = 0;
+            while (d_end < p.len and std.ascii.isDigit(p[d_end])) : (d_end += 1) {}
+            if (d_end > 0) {
+                if (std.fmt.parseInt(u16, p[0..d_end], 10)) |_| {
+                    port_part = p[0..d_end];
+                } else |_| {}
+            }
         }
     }
-    if (special and host_part.len == 0 and !std.mem.eql(u8, old.scheme, "file")) return false;
+    if (host_part.len == 0) {
+        if (special and !std.mem.eql(u8, old.scheme, "file")) return false;
+        if (old.username.len > 0 or old.password.len > 0 or port_part.len > 0) return false;
+    }
     const validated_host = whatwg.parseHost(gpa, host_part, !special) catch return false;
     defer gpa.free(validated_host);
     if (!appendAuthorityHead(buf, old.scheme, old.username, old.password)) return false;
@@ -1081,10 +1175,22 @@ fn composePortField(old: *const UrlData, raw: []const u8, buf: *std.ArrayList(u8
 
 fn composePathnameField(old: *const UrlData, raw: []const u8, buf: *std.ArrayList(u8)) bool {
     if (old.opaque_path) return false;
-    const need_slash = raw.len == 0 or raw[0] != '/';
-    if (!appendAuthorityHead(buf, old.scheme, old.username, old.password)) return false;
-    buf.appendSlice(gpa, old.host_str) catch return false;
+    const special = isSpecialScheme(old.scheme);
+    if (old.has_authority) {
+        if (!appendAuthorityHead(buf, old.scheme, old.username, old.password)) return false;
+        buf.appendSlice(gpa, old.host_str) catch return false;
+    } else {
+        buf.appendSlice(gpa, old.scheme) catch return false;
+        buf.append(gpa, ':') catch return false;
+    }
+    const need_slash = if (!special and old.has_authority and raw.len == 0)
+        false
+    else
+        raw.len == 0 or !(raw[0] == '/' or (special and raw[0] == '\\'));
     if (need_slash) buf.append(gpa, '/') catch return false;
+    if (!old.has_authority and raw.len >= 2 and raw[0] == '/' and raw[1] == '/') {
+        buf.appendSlice(gpa, "/.") catch return false;
+    }
     whatwg.percentEncodeAppend(gpa, buf, raw, .path) catch return false;
     buf.appendSlice(gpa, old.search) catch return false;
     buf.appendSlice(gpa, old.hash) catch return false;
@@ -1100,7 +1206,7 @@ fn composeSearchHashField(old: *const UrlData, field: UrlField, raw: []const u8,
     else
         (std.mem.indexOfScalar(u8, old.href, '#') orelse old.href.len);
     buf.appendSlice(gpa, old.href[0..cut]) catch return false;
-    if (v.len > 0) {
+    if (raw.len > 0) {
         buf.append(gpa, lead) catch return false;
         const set: whatwg.EncodeSet = if (field == .search)
             (if (isSpecialScheme(old.scheme)) .special_query else .query)
@@ -1133,6 +1239,9 @@ fn composeUserinfoField(old: *const UrlData, field: UrlField, raw_unclean: []con
 
 fn setUrlField(ctx: ?*c.Context, this_val: c.Value, field: UrlField, raw_unclean: []const u8) void {
     const old = extractUrlData(ctx, this_val) orelse return;
+    if ((field == .host or field == .hostname) and !old.opaque_path and whatwg.containsCesu8Surrogate(raw_unclean)) {
+        return;
+    }
     const cleaned = whatwg.preprocessUrlInput(gpa, raw_unclean, field == .href) catch return;
     defer gpa.free(cleaned);
     const raw: []const u8 = cleaned;
@@ -1513,6 +1622,20 @@ pub fn setup(ctx: *c.Context) void {
         defer c.freeAtom(ctx, sym_atom);
         const entries_fn = c.getPropertyStr(ctx, sp_proto, "entries");
         _ = c.definePropertyValue(ctx, sp_proto, sym_atom, entries_fn, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+        web_events.setToStringTag(ctx, sp_proto, "URLSearchParams");
+
+        var iter_def = c.ClassDef{
+            .class_name = "URLSearchParams Iterator",
+            .finalizer = spIterFinalizer,
+            .gc_mark = spIterGcMark,
+        };
+        if (sp_iter_class_id == 0) _ = c.newClassID(rt, &sp_iter_class_id);
+        _ = c.newClass(rt, sp_iter_class_id, &iter_def);
+        const iter_proto = c.newObject(ctx);
+        _ = c.definePropertyValueStr(ctx, iter_proto, "next", c.newCFunction(ctx, &spIterNext, "next", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+        _ = c.definePropertyValue(ctx, iter_proto, sym_atom, c.newCFunction(ctx, &spIterSelf, "[Symbol.iterator]", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+        web_events.setToStringTag(ctx, iter_proto, "URLSearchParams Iterator");
+        c.setClassProto(ctx, sp_iter_class_id, iter_proto);
 
         c.setClassProto(ctx, sp_class_id, c.dupValue(ctx, sp_proto));
         const ctor = c.newCFunction2(ctx, &spConstructor, "URLSearchParams", 0, c.JS_CFUNC_constructor, 0);
@@ -1599,7 +1722,7 @@ test "URLSearchParamsData parse, get, set, delete, sort, and serialize" {
     var sp = URLSearchParamsData.init();
     defer sp.deinit();
 
-    sp.parseFromString("?b=2&a=1&b=3&flag");
+    sp.parseFromString("?b=2&a=1&b=3&flag", true);
     try std.testing.expectEqual(@as(usize, 4), sp.entries.items.len);
     try std.testing.expectEqualStrings("2", sp.getFirst("b").?);
     try std.testing.expectEqualStrings("", sp.getFirst("flag").?);
@@ -1722,4 +1845,187 @@ test "removeDotSegmentsInto handles dot segments and OutOfPool" {
 
     n = try removeDotSegmentsInto(&out, ".././../..");
     try std.testing.expectEqualStrings("/", out[0..n]);
+}
+
+test "QuickJS URL setters, opaque-path sync, and live URLSearchParams iterator" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  // Live URLSearchParams iterator + Symbol.toStringTag + mutation during for..of
+        \\  const u = new URL('http://a.b/c?a=1&b=2&c=3&d=4');
+        \\  const sp = u.searchParams;
+        \\  const out = [];
+        \\  for (const pair of sp) {
+        \\    u.search = 'x=1&y=2&z=3';
+        \\    out.push(pair.join('='));
+        \\  }
+        \\  if (out.join(',') !== 'a=1,y=2,z=3') return 'iter_mut:' + out.join(',');
+        \\  const it = sp.keys();
+        \\  if (Object.prototype.toString.call(it) !== '[object URLSearchParams Iterator]') return 'iter_tag';
+        \\  if (it[Symbol.iterator]() !== it) return 'iter_self';
+        \\  while (!it.next().done) {}
+        \\  if (!it.next().done) return 'iter_done';
+        \\  try { it.next.call({}); return 'iter_brand'; } catch {}
+        \\  for (const v of sp.values()) { if (!v) return 'iter_val'; }
+        \\
+        \\  // ?? leading question mark & lone surrogates
+        \\  const u2 = new URL('http://example.org/file??a=b&c=d');
+        \\  if (u2.searchParams.toString() !== '%3Fa=b&c=d') return 'qq';
+        \\  const spSur = new URLSearchParams([['a', '\uD800\uD800']]);
+        \\  if (spSur.get('a') !== '\uFFFD\uFFFD') return 'sur';
+        \\  const spSurStr = new URLSearchParams('a=\uD800');
+        \\  if (!spSurStr.get('a')) return 'sur_str';
+        \\
+        \\  // Opaque path trailing space & empty hash on searchParams mutation
+        \\  const op = new URL('non-special:space   ?a=1#');
+        \\  op.searchParams.delete('a');
+        \\  if (op.href !== 'non-special:space  %20#') return 'op:' + op.href;
+        \\
+        \\  // Setters: host, hostname, pathname, search, hash, /. prefix
+        \\  const s1 = new URL('http://example.net:8080/p');
+        \\  s1.host = 'example.com:';
+        \\  if (s1.href !== 'http://example.com:8080/p') return 'host_colon:' + s1.href;
+        \\  s1.host = 'example.org:9090bad';
+        \\  if (s1.href !== 'http://example.org:9090/p') return 'host_trail:' + s1.href;
+        \\  s1.host = 'exa\uD800mple.com';
+        \\  if (s1.host !== 'example.org:9090') return 'host_sur';
+        \\
+        \\  const s2 = new URL('foo://somehost/some/path');
+        \\  s2.pathname = '';
+        \\  if (s2.href !== 'foo://somehost') return 'path_empty:' + s2.href;
+        \\  const s3 = new URL('non-spec:/');
+        \\  s3.pathname = '//p';
+        \\  if (s3.href !== 'non-spec:/.//p') return 'path_dot:' + s3.href;
+        \\  const s4 = new URL('https://example.net?a=1#h');
+        \\  s4.search = '?';
+        \\  s4.hash = '#';
+        \\  if (s4.href !== 'https://example.net/?#') return 'sh:' + s4.href;
+        \\
+        \\  // Constructor, static parse/canParse, and error paths
+        \\  let threw = 0;
+        \\  try { URL('http://a.com'); } catch { threw++; }
+        \\  try { new URL(); } catch { threw++; }
+        \\  try { new URL('http://[invalid'); } catch { threw++; }
+        \\  try { new URL('/rel', 'not a base'); } catch { threw++; }
+        \\  if (threw !== 4) return 'ctor_threw:' + threw;
+        \\  if (URL.parse() !== null) return 'parse_noarg';
+        \\  if (URL.parse('not a url') !== null) return 'parse_bad';
+        \\  if (URL.parse('/p', 'http://ex.com').href !== 'http://ex.com/p') return 'parse_rel';
+        \\  if (URL.canParse() !== false) return 'can_noarg';
+        \\  if (URL.canParse('not a url') !== false) return 'can_bad';
+        \\  if (!URL.canParse('/p', 'http://ex.com')) return 'can_rel';
+        \\
+        \\  // All URL getters + toString/toJSON + illegal invocation
+        \\  const full = new URL('https://usr:pwd@ex.com:8443/p/q?k=v#frag');
+        \\  if (full.origin !== 'https://ex.com:8443') return 'origin';
+        \\  if (full.protocol !== 'https:') return 'protocol';
+        \\  if (full.host !== 'ex.com:8443') return 'host';
+        \\  if (full.hostname !== 'ex.com') return 'hostname';
+        \\  if (full.port !== '8443') return 'port';
+        \\  if (full.pathname !== '/p/q') return 'pathname';
+        \\  if (full.search !== '?k=v') return 'search';
+        \\  if (full.hash !== '#frag') return 'hash';
+        \\  if (full.username !== 'usr') return 'username';
+        \\  if (full.password !== 'pwd') return 'password';
+        \\  if (full.toString() !== full.href || full.toJSON() !== full.href) return 'tostr';
+        \\  for (const prop of ['href','origin','protocol','host','hostname','port','pathname','search','hash','username','password']) {
+        \\    try { Object.getOwnPropertyDescriptor(URL.prototype, prop).get.call({}); return 'ill_g:' + prop; } catch {}
+        \\  }
+        \\  try { URL.prototype.toString.call({}); return 'ill_ts'; } catch {}
+        \\  try { URL.prototype.toJSON.call({}); return 'ill_tj'; } catch {}
+        \\
+        \\  // All URL setters
+        \\  full.href = 'http://u2:p2@a.org:8080/x?m=1#z';
+        \\  if (full.href !== 'http://u2:p2@a.org:8080/x?m=1#z') return 'set_href';
+        \\  try { full.href = 'bad url'; return 'set_href_bad'; } catch {}
+        \\  full.protocol = 'https:';
+        \\  full.protocol = '1bad:';
+        \\  full.protocol = 'ws:';
+        \\  full.protocol = 'custom:'; // special -> non-special ignored
+        \\  full.protocol = 'file:'; // creds/port present -> ignored
+        \\  const fUrl = new URL('file:///tmp/a');
+        \\  fUrl.protocol = 'http:'; // file with empty host -> ignored
+        \\  fUrl.host = 'myhost';
+        \\  fUrl.host = '';
+        \\  full.hostname = 'b.org';
+        \\  full.port = '443'; // default port for https -> cleared
+        \\  full.port = '9443';
+        \\  full.port = 'bad';
+        \\  full.port = '99999';
+        \\  full.username = 'u3';
+        \\  full.password = 'p3';
+        \\  full.search = '';
+        \\  full.hash = '';
+        \\  if (full.host !== 'b.org:9443' || full.username !== 'u3' || full.password !== 'p3') return 'set_fields:' + full.href;
+        \\  full.host = '[::1]:8081';
+        \\  full.host = '[::1]:bad';
+        \\  if (full.hostname !== '[::1]') return 'ipv6_host:' + full.href;
+        \\  const spOnly = new URL('http://a.com/p');
+        \\  spOnly.searchParams.append('a', '1');
+        \\  spOnly.href = 'http://b.com/q';
+        \\  if (spOnly.search !== '') return 'href_sync';
+        \\
+        \\  // URLSearchParams constructors, methods, and error paths
+        \\  try { URLSearchParams('a=1'); return 'sp_nonew'; } catch {}
+        \\  const spEmpty = new URLSearchParams();
+        \\  if (spEmpty.size !== 0) return 'sp_empty';
+        \\  const spRec = new URLSearchParams({ a: '1', b: '2', c: '3' });
+        \\  if (spRec.size !== 3 || !spRec.has('a') || !spRec.has('a', '1') || spRec.has('a', '9')) return 'sp_rec';
+        \\  const spArr = new URLSearchParams([['x', '10'], ['x', '20'], ['y', '5']]);
+        \\  if (spArr.getAll('x').join(',') !== '10,20') return 'sp_getall';
+        \\  spArr.set('x', '99');
+        \\  spArr.append('a', '1');
+        \\  spArr.delete('y', '999');
+        \\  spArr.delete('y', '5');
+        \\  spArr.sort();
+        \\  if (spArr.toString() !== 'a=1&x=99') return 'sp_sort:' + spArr.toString();
+        \\  const fe = [];
+        \\  spArr.forEach((v, k, self) => { if (self !== spArr) fe.push('bad'); fe.push(k + '=' + v); }, { tag: 1 });
+        \\  if (fe.join(',') !== 'a=1,x=99') return 'sp_fe:' + fe.join(',');
+        \\  try { spArr.forEach(123); return 'sp_fe_bad'; } catch {}
+        \\  try { new URLSearchParams([123]); return 'sp_pair_nonobj'; } catch {}
+        \\  try { new URLSearchParams([['only1']]); return 'sp_pair_len'; } catch {}
+        \\  try { spArr.getAll(); return 'sp_ga_noarg'; } catch {}
+        \\  try { spArr.has(); return 'sp_has_noarg'; } catch {}
+        \\  try { spArr.set('a'); return 'sp_set_noarg'; } catch {}
+        \\  try { spArr.append('a'); return 'sp_app_noarg'; } catch {}
+        \\  try { spArr.delete(); return 'sp_del_noarg'; } catch {}
+        \\  for (const [k, v] of spArr.entries()) { if (!k || !v) return 'sp_ent'; }
+        \\  const spCopy = new URLSearchParams(spArr);
+        \\  if (spCopy.toString() !== 'a=1&x=99') return 'sp_copy';
+        \\
+        \\  // syncUrlFromSP with userinfo + hash, form decoding %ZZ, lone surrogate key, and GC mark on iterator
+        \\  const uSync = new URL('http://u:p@ex.com/p?a=1#h');
+        \\  uSync.searchParams.set('b', '2');
+        \\  if (uSync.href !== 'http://u:p@ex.com/p?a=1&b=2#h') return 'sync_up:' + uSync.href;
+        \\  const spPct = new URLSearchParams('k=%41%ZZ%2');
+        \\  if (spPct.get('k') !== 'A%ZZ%2') return 'sp_pct:' + spPct.get('k');
+        \\  const spSurK = new URLSearchParams([['\uD800k', 'v']]);
+        \\  if (!spSurK.has('\uFFFDk')) return 'sp_surk';
+        \\  const spAstral = new URLSearchParams([['\uD83D\uDE01', '2'], ['\uD83D\uDE00', '1']]);
+        \\  spAstral.sort();
+        \\  const spSurDec = new URLSearchParams('a=%ED%A0%80&b=ok');
+        \\  if (!spSurDec.get('a')) return 'sp_surdec';
+        \\  const uNoSp = new URL('http://a.com/x');
+        \\  uNoSp.href = 'http://b.com/y';
+        \\  if (uNoSp.href !== 'http://b.com/y') return 'unosp';
+        \\  try { URLSearchParams.prototype.entries.call({}); return 'sp_ent_ill'; } catch {}
+        \\  const spDelMatch = new URLSearchParams([['x', '10'], ['x', '20']]);
+        \\  spDelMatch.delete('x', '10');
+        \\  if (spDelMatch.toString() !== 'x=20') return 'sp_delm';
+        \\  globalThis.__keepIt = spCopy.entries();
+        \\  return 'ok';
+        \\})()
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<url_test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    const s = c.toCString(ctx, res).?;
+    defer c.freeCString(ctx, s);
+    try std.testing.expectEqualStrings("ok", std.mem.span(s));
+    c.runGC(rt);
 }
