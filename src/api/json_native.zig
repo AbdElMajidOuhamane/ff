@@ -1192,6 +1192,8 @@ test "json_native: SIMD boundary lengths, fallbacks, boxed primitives, BigInt, t
         "01",
         "\"\\u12\"",
         "\"\\x\"",
+        "\"\\",
+        "\"\\uZZZZ\"",
     };
     for (bad_inputs) |bad| {
         const bv = parseSlice(ctx, bad);
@@ -1203,9 +1205,9 @@ test "json_native: SIMD boundary lengths, fallbacks, boxed primitives, BigInt, t
     try std.testing.expect(c.isException(pair_bad) == 0);
     c.freeValue(ctx, pair_bad);
 
-    var deep_buf: [512]u8 = undefined;
+    var deep_buf: [3072]u8 = undefined;
     var di: usize = 0;
-    for (0..70) |_| {
+    for (0..520) |_| {
         @memcpy(deep_buf[di .. di + 5], "{\"a\":");
         di += 5;
     }
@@ -1213,18 +1215,54 @@ test "json_native: SIMD boundary lengths, fallbacks, boxed primitives, BigInt, t
     try std.testing.expect(c.isException(dv) != 0);
     c.freeValue(ctx, c.getException(ctx));
 
-    // JS callbacks: zero-arg parse, undefined stringify, circular stringify error
+    // JS callbacks: zero-arg parse, undefined stringify, circular stringify error, depth/scratch limits
     const js2 =
-        \\let p0 = false, circ = false;
+        \\let p0 = false, circ = false, dStr = false;
         \\try { JSON.parse(); } catch (e) { p0 = true; }
         \\const o = {}; o.self = o;
         \\try { JSON.stringify(o); } catch (e) { circ = true; }
+        \\let deepObj = 1;
+        \\for (let i = 0; i < 520; i++) deepObj = { a: deepObj };
+        \\try { JSON.stringify(deepObj); } catch (e) { dStr = true; }
+        \\const bigStr = JSON.stringify('x'.repeat(20000));
+        \\const bigParsed = JSON.parse(bigStr);
         \\const toJsonUndef = { a: { toJSON() { return undefined; } }, b: 2 };
-        \\`${p0}:${circ}:${JSON.stringify(undefined)}:${JSON.stringify(toJsonUndef)}:${JSON.parse('{"a":1}').a}`;
+        \\`${p0}:${circ}:${dStr}:${bigParsed.length}:${JSON.stringify(undefined)}:${JSON.stringify(toJsonUndef)}:${JSON.parse('{"a":1}').a}:${JSON.stringify([undefined, NaN])}`;
     ;
     const res2 = c.eval(ctx, js2.ptr, js2.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, res2);
     const s2 = c.toCString(ctx, res2).?;
     defer c.freeCString(ctx, s2);
-    try std.testing.expectEqualStrings("true:true:undefined:{\"b\":2}:1", std.mem.span(s2));
+    try std.testing.expectEqualStrings("true:true:true:20000:undefined:{\"b\":2}:1:[null,null]", std.mem.span(s2));
+
+    // setup() when globalThis.JSON is missing
+    const del_js = "delete globalThis.JSON;";
+    const del_res = c.eval(ctx, del_js.ptr, del_js.len, "<del>", c.EVAL_TYPE_GLOBAL);
+    c.freeValue(ctx, del_res);
+    setup(ctx);
+}
+
+test "json_native extreme limits, empty parse, and parse scratch shrink" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\let hits = 0;
+        \\try { JSON.parse("   "); } catch { hits++; }
+        \\const longEsc = JSON.parse('"' + 'a\\n'.repeat(10000) + '"');
+        \\if (longEsc.length !== 20000) throw new Error('esc');
+        \\const sp = []; sp.length = 1000001;
+        \\try { JSON.stringify(sp); } catch { hits++; }
+        \\const big = 'a'.repeat(33 * 1024 * 1024);
+        \\try { JSON.stringify([big, big]); } catch { hits++; }
+        \\const bigArrJson = '[' + '0,'.repeat(1000000) + '0]';
+        \\try { JSON.parse(bigArrJson); } catch { hits++; }
+        \\hits;
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<json_lim>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expectEqual(@as(i32, 4), res.u.int32);
 }

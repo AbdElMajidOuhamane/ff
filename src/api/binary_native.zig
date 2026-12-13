@@ -339,6 +339,10 @@ test "binary_native: SIMD alignments 0..48 and error paths" {
         \\const bigHex = Uint8Array.fromHex(bigU8.toHex());
         \\const bigB64 = Uint8Array.fromBase64(bigU8.toBase64());
         \\const bigCat = Uint8Array.concat([bigHex, bigB64]);
+        \\let errB64Char = false, errCatLim = false;
+        \\try { Uint8Array.fromBase64('!!!!'); } catch (e) { errB64Char = true; }
+        \\try { const c33 = new Uint8Array(33 * 1024 * 1024); Uint8Array.concat([c33, c33]); } catch (e) { errCatLim = true; }
+        \\if (!errB64Char || !errCatLim) throw new Error('b64_cat');
         \\`${errHex}:${errOdd}:${errB64}:${empty.length}:${a.toHex()}:${b.toBase64()}:${j.length}:${idx}:${sidx}:${e0.toHex()}:${e0.toBase64()}:${Uint8Array.fromHex('').length}:${Uint8Array.fromBase64('').length}:${invErrs}:${noNeedle}:${fromIdx}:${u16Hex.length}:${upperHex.length}:${bigCat.length}`;
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
