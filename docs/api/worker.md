@@ -95,7 +95,7 @@ Values are **structured-cloned** across the boundary:
 | Cloneable | Not cloneable (throws `TypeError: value could not be cloned`) |
 |---|---|
 | primitives, `null`, `undefined`, `BigInt`, boxed primitives | functions, `Promise` |
-| `Date`, `RegExp`, `Error` (subclasses + stack preserved) | `WeakMap` / `WeakSet`, non-registered `Symbol` |
+| `Date`, `RegExp`, `Error` (subclasses + stack preserved), `Symbol` (registered symbols keep identity; non-registered symbols get a new identity) | `WeakMap` / `WeakSet` |
 | `Array`, plain objects (incl. class instances as plain objects, methods lost) | objects with getter/setter accessors, `SharedArrayBuffer` |
 | cyclic object graphs, `Map`, `Set`, `ArrayBuffer`, `TypedArray`, `DataView` | native objects (`Blob`, `Headers`, `Request`, `Response`, `URL`, `FormData`, `ReadableStream`, `AbortSignal`, `CryptoKey`, `FfiPtr`, etc.) |
 

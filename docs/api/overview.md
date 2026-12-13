@@ -53,13 +53,14 @@ flag a global needs; `—` means it is always available. Full model:
 | `Schema`, `validate` | Runtime schema validator (`parse` / `safeParse`) | — | [Schema](/docs/api/schema) |
 | `cookies`, `Cache`, `RateLimiter` | Cookie helpers, LRU+TTL cache, fixed-window rate limiter | — | [Web Store](/docs/api/web-store) |
 | `Logger`, `log` | Structured JSON logger with child bindings | — | [Logger](/docs/api/logger) |
-| `Router`, `URLPattern` | URL pattern matching and route dispatch | — | [http](/docs/api/http) |
-| `escapeHtml` | HTML entity escaping helper | — | — |
+| `Router`, `URLPattern` | URL pattern matching and route dispatch | — | [http](/docs/api/http#router-and-urlpattern) |
+| `escapeHtml` | HTML entity escaping helper | — | [Global helpers](/docs/api/global-helpers) |
 | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` | Web Streams writable, transform, and queuing primitives | — | [Streams](/docs/api/streams) |
 | `CompressionStream`, `DecompressionStream` | Streaming `gzip`, `deflate`, `deflate-raw` (plus `zstd` decompression) | — | [Streams](/docs/api/streams) |
-| `Event`, `CustomEvent`, `ErrorEvent`, `MessageEvent`, `CloseEvent`, `PromiseRejectionEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | — |
-| `navigator`, `reportError` | `navigator.userAgent` and global error reporter | — | — |
-| `Uint8Array` (extensions) | Native `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` | — | — |
+| `Event`, `CustomEvent`, `ErrorEvent`, `MessageEvent`, `CloseEvent`, `PromiseRejectionEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | [Web events](/docs/api/web-events) |
+| `navigator`, `reportError` | `navigator.userAgent` and global error reporter | — | [Global helpers](/docs/api/global-helpers) |
+| `Uint8Array` (extensions) | Native `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` | — | [Global helpers](/docs/api/global-helpers#uint8array-extensions) |
+| `JSON` (native engine) | Native `parse`/`stringify` with a 512-level nesting cap and 64 MiB output cap | — | [Global helpers](/docs/api/global-helpers#native-json) |
 | `ffi` | C-ABI shared libraries (`--allow-ffi`) | `ffi` | [FFI](/docs/api/ffi) |
 | `permissions` | Enabled categories as live booleans + `revoke({ name, path?, host?, variable? })` | — | [Permissions](/docs/concepts/permissions) |
 | `import.meta.url` | `file://` URL of imported modules (`undefined` in entry modules) | — | [Modules](/docs/guides/modules) |

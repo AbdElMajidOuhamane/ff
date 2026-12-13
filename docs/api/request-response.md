@@ -211,6 +211,7 @@ res.headers.forEach((v, k) => console.log(k, v));
 - `new Response(body)` copies the bytes; mutating the original afterwards
   does not change the response.
 - `Response.redirect(url)` without a URL **throws** — and with one it still sends no `Location` header, so clients never follow it.
+- **Do not use `val instanceof Response`** — `Response` is a native factory without a standard JS prototype chain, so `val instanceof Response` throws `TypeError: operand 'prototype' property is not an object`. Duck-type instead (for example, `typeof val?.status === "number" && val.headers && typeof val.text === "function"`).
 - In a handler, the third argument (`body`) is already a **string** — you
   don't call `.text()` on it.
 

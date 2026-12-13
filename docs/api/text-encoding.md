@@ -57,7 +57,7 @@ new TextDecoder(label?, options?)
 - **UTF-16LE / UTF-16BE** (`"utf-16le"`, `"utf-16"`, `"utf-16be"`)
 - **CJK multi-byte:** `"gb18030"`, `"gbk"`, `"euc-jp"`, `"shift_jis"`, `"big5"`, `"euc-kr"`, `"iso-2022-jp"`
 - **`x-user-defined`**
-- **Single-byte encodings:** `"windows-1252"` (`"latin1"`, `"iso-8859-1"`, `"ascii"`), `"iso-8859-2"` through `"iso-8859-16"` (except `"iso-8859-11"`), `"koi8-r"`, `"koi8-u"`, `"windows-1250"` through `"windows-1258"`, `"ibm866"`, `"macintosh"`, `"x-mac-cyrillic"`.
+- **Single-byte encodings:** `"windows-1252"` (`"latin1"`, `"iso-8859-1"`, `"ascii"`), `"iso-8859-2"` through `"iso-8859-16"` (except the nonexistent `"iso-8859-12"`; `"iso-8859-9"` normalizes to `"windows-1254"`, and `"iso-8859-11"` / `"tis-620"` normalize to `"windows-874"`), `"windows-874"`, `"koi8-r"`, `"koi8-u"`, `"windows-1250"` through `"windows-1258"`, `"ibm866"`, `"macintosh"`, `"x-mac-cyrillic"`.
 
 Unknown labels or `"replacement"` throw `RangeError: The given encoding is not supported.`.
 

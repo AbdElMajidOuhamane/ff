@@ -49,7 +49,7 @@ boundary for hostile code.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Concurrent connections | `512` default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at `512`) | Excess connections are accepted and immediately closed (no internal wait queue beyond the OS `listen(128)` backlog) |
+| Concurrent connections | `512` default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at `512`) | Excess connections are accepted and immediately closed (the OS listen backlog is `max(128, --max-connections)` capped at `4096`, so `512` by default) |
 | Request head (HTTP/1.1) | 4 KB (request line + header block) | Beyond → `431 Request Header Fields Too Large` |
 | Request body (HTTP/1.1) | 1 MB hard cap (4 KB static buffer spills to heap; 64 MB global spill budget) | Beyond 1 MB → `413 Payload Too Large`; global budget exhausted → `503 Service Unavailable` |
 | Response body | 10 MB hard cap (64 KB HTTP/1.1 stage buffer spills to the heap; 64 MB process-wide spill budget; up to 256 KB retained per slot) | Beyond 10 MB → `500`; spill budget exhausted → `503` for `Response`/`ArrayBuffer` bodies and `500` for plain `{status, body}` objects; `Response.file(path)` reads up to 50 MB (still subject to the 10 MB cap when sent over `http.serve`) |
@@ -59,7 +59,8 @@ boundary for hostile code.
 | Graceful drain | `SHUTDOWN_DRAIN_MS = 5000` ms | Remaining active sockets force-closed after 5s on `server.close()` |
 | Framing strictness | Duplicate/ambiguous Content-Length, Transfer-Encoding, obs-fold, or BWS | Terminated with `400 Bad Request` |
 | Response status | 100..999 | Values outside 100..999 fall back to default (`200`, or `302` in `Response.redirect`) |
-| Bind address | Defaults to `0.0.0.0`; `hostname` accepts IPv4/IPv6 literals (optional `reusePort`); `port` must be an integer `0..65535` | No DNS hostnames, no `FF_PORT`; out-of-range ports throw `TypeError`; `--allow-net` must match `<hostname>:<port>` |
+| Bind address | Defaults to `0.0.0.0`; `hostname` accepts IPv4/IPv6 literals (optional `reusePort`); `port` is coerced with JS `ToInt32` and must land in `0..65535` | No DNS hostnames, no `FF_PORT`; out-of-range ports throw `TypeError`; `--allow-net` must match `<hostname>:<port>` |
+| Server instances | One listener per process | A second `http.serve()` reuses the first listener, overwrites the global handler, and both handles report the first port |
 | Plain listener protocol | HTTP/1.1 | No HTTP/2 framing without TLS |
 | Routes object | Up to 16 `:param` captures/route; route key `< 512` B | Oversized URLs never reach routing: the request head is bounded first (`431` on HTTP/1.1, `400` on HTTP/2) |
 | HTTP/2 | TLS + ALPN (nghttp2); `MAX_STREAMS = 100`/conn — a 101st concurrent stream is refused with `RST_STREAM(REFUSED_STREAM)`; req headers `<= 64 KB` (`431`); `:path <= 512 B`, `:method <= 16 B`, `:authority <= 255 B` (`400`); req body `<= 10 MB/stream` (`413`), `16 MB/session` (session failed, connection closed); staged response bytes `<= 16 MiB/session` (connection closed on overflow) | Plain sockets stay HTTP/1.1; `ReadableStream` response body returns `501` |
@@ -141,11 +142,11 @@ queueMicrotask(fn);
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Path length | 4096 bytes | Longer paths fail, including permission scopes |
+| Path length | `1024` bytes on macOS / `4096` bytes on Linux (`std.fs.max_path_bytes`) | Longer paths fail, including permission scopes |
 | Read per call | 10MB, sync | Larger reads fail |
-| Write per call | 10MB hard cap (sync and async) | Beyond 10MB throws/rejects instead of truncating |
+| Write per call | 10 MiB hard cap (sync and async) | Beyond 10 MiB: `fs.writeFileAsync` throws `TypeError` synchronously; sync `fs.writeFile` writes nothing and returns `undefined` |
 | Permission scopes | Canonicalized at launch | `chdir` does not move them; symlink targets must stay inside a scope |
-| API style | Sync + six `*Async` Promise variants (`readFileAsync`, `writeFileAsync`, `existsAsync`, `mkdirAsync`, `rmAsync`, `readdirAsync`) | No `fs.watch` — poll with timers |
+| API style | Sync + six `*Async` Promise variants (`readFileAsync`, `writeFileAsync`, `existsAsync`, `mkdirAsync`, `rmAsync`, `readdirAsync`) + `fs.glob` / `fs.matchGlob` | No `fs.watch` — poll with timers |
 
 ## Console
 
@@ -211,6 +212,19 @@ queueMicrotask(fn);
 | stdin, streams, events | Missing | Use `wait()` + captured `stdout` / `stderr` |
 | ff exit | Children are not killed | Call `kill()` yourself |
 | `exec` shell | `exec` / `execSync` always run `/bin/sh -c` | `/bin/sh` must be in `--allow-run`; permitting it permits any command string |
+
+## Web APIs and helpers
+
+| Area | Limit | When hit |
+|------|-------|----------|
+| `CompressionStream` / `DecompressionStream` | `64 MiB` output; decompression buffers at most `64 MiB` of input | `RangeError: … exceeds 64 MiB limit`; streaming decompression emits only once a complete compressed stream is buffered |
+| Compression formats | `CompressionStream`: `gzip`, `deflate`, `deflate-raw`. `DecompressionStream`: those plus `zstd` | Unknown formats, or `zstd` compression, throw `TypeError` |
+| `Router` | `4096` nodes/router, `32` params/route, `64` segments/pattern, `65535` bytes/segment | `RangeError: Router capacity exceeded` |
+| `URLPattern` | Pathname-pattern matching only (string or `{ pathname }`); same radix matcher as `Router` | No full WHATWG URLPattern features (hostname/search/hash patterns, regex groups) |
+| `EventTarget` | `256` listeners per target | `RangeError: EventTarget listener limit exceeded` |
+| `escapeHtml` | `64 MiB` input | `RangeError: escapeHtml input exceeds 64 MiB` |
+| `Uint8Array` helpers | `fromBase64` / `fromHex` / `toBase64` / `concat`: `64 MiB`; `toHex`: `32 MiB` input | `RangeError` |
+| Native `JSON` | nesting depth `512`; `1,000,000` elements/properties per container; `64 MiB` `stringify` output | `RangeError`; `replacer`/`space`/`reviver` fall back to the engine implementation |
 
 ## TLS and bytecode
 

@@ -42,7 +42,7 @@ Modern backend and serverless workloads don't need a 50+ MB runtime just to boot
 - **Tight memory budgets** — run dense workloads in strictly capped containers without V8 heap overhead.
 - **Batteries included** — HTTP/1.1 & HTTP/2, TLS, WebSockets, SQLite, Postgres, Redis, `fetch`, native TypeScript stripping, JWT, S3/R2, Schema validation, `Cache`/`RateLimiter`, structured `Logger`, workers, crypto, and cron all ship in one `ff` binary.
 - **Lazy by design** — 27 built-in subsystems are registered via self-replacing globals (`src/engine/lazy_api.zig`), so scripts only pay for the APIs they touch.
-- **A codebase that fits in your head** — ~57k lines of auditable Zig across 117 files, running on a single OS thread with `libxev`.
+- **A codebase that fits in your head** — ~62k lines of auditable Zig across 119 files, running on a single OS thread with `libxev`.
 
 **When NOT to use Fairyfly:** Fairyfly is *not* a browser engine or a Node.js drop-in clone. There is no DOM, no `window`, no `require()` / CommonJS, and no `node:` builtins — only pure-JS ESM packages (`ff imprint`). If you need full npm or browser parity, use Node.js, Bun, or Deno.
 
@@ -159,9 +159,9 @@ No `npm install` required for core backend primitives. Full signatures live in t
 | **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/api/jwt) · [S3](https://www.fairyfly.dev/docs/api/s3) |
 | **Validation, Web Store & Logging** | `Schema`/`validate`, `cookies`, LRU+TTL `Cache`, `RateLimiter`, structured JSON `Logger`/`log` | [Schema](https://www.fairyfly.dev/docs/api/schema) · [Web Store](https://www.fairyfly.dev/docs/api/web-store) · [Logger](https://www.fairyfly.dev/docs/api/logger) |
 | **WebSocket, TCP & UDP** | Automatic server upgrades, `WebSocket` client, `tcp.connect` (128 slots), `udp` datagrams | [`WebSocket`](https://www.fairyfly.dev/docs/api/websocket) · [`tcp`](https://www.fairyfly.dev/docs/api/tcp) · [`udp`](https://www.fairyfly.dev/docs/api/udp) |
-| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream` | [`fetch`](https://www.fairyfly.dev/docs/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/api/streams) |
+| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream` | [`fetch`](https://www.fairyfly.dev/docs/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/api/streams) |
 | **Workers & Processes** | Up to 8 OS-thread `Worker`s, `child_process` (`spawn`/`exec`/`execSync`), `ffi` (source builds) | [`Worker`](https://www.fairyfly.dev/docs/api/worker) · [`child_process`](https://www.fairyfly.dev/docs/api/child-process) |
-| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder` | [`crypto`](https://www.fairyfly.dev/docs/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/api/url) |
+| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder`, `EventTarget`/`DOMException`, `navigator`, `escapeHtml`, `Uint8Array` helpers | [`crypto`](https://www.fairyfly.dev/docs/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/api/url) · [Web events](https://www.fairyfly.dev/docs/api/web-events) · [Global helpers](https://www.fairyfly.dev/docs/api/global-helpers) |
 | **FS, Timers & Cron** | Sync & `*Async` `fs`, `setTimeout`/`setInterval`, `queueMicrotask`, `ff.cron` (UTC cron & `@every`) | [`fs`](https://www.fairyfly.dev/docs/api/fs) · [`ff.cron`](https://www.fairyfly.dev/docs/api/cron) |
 | **Packaging & Binaries** | Pure-JS ESM package manager (`ff imprint`/`sever`) + bytecode & standalone executables (`ff compile`) | [Packages](https://www.fairyfly.dev/docs/guides/packages) · [Bytecode](https://www.fairyfly.dev/docs/guides/bytecode) |
 
@@ -269,13 +269,13 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 └──────────────────────────────────────────────────┘
 ```
 
-**Hot-path & startup design:** 27 subsystems (50 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; 512-slot Structure-of-Arrays (SoA) connection table with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
+**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; 512-slot Structure-of-Arrays (SoA) connection table with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
 
 ---
 
 ## Documentation
 
-The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 56 pages):
+The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 58 pages):
 
 | Section | What it covers |
 |---|---|

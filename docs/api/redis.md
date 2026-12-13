@@ -23,7 +23,7 @@ const client = new Redis("redis://127.0.0.1:6379");
 // Or use zero-arg `new Redis()` / global `redis`, which falls back to `REDIS_URL`
 // (read directly by the runtime without --allow-env) or "redis://127.0.0.1:6379".
 
-await client.connect(); // optional explicit pool warm-up
+client.connect(); // synchronous one-connection warm-up (returns undefined)
 const pong = await client.ping(); // "PONG"
 // ...
 client.close();

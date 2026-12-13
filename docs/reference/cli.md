@@ -30,9 +30,12 @@ hint: <what to try next>
   network error, `ff start`/`--watch start` with no `ff.json`, `ff imprint` or
   `ff sever` with a malformed manifest, TLS setup errors in `ff start` — now exit
   `1`.
-- An unknown option prints `error: unknown option '--x'` and a hint to run
-  `ff --help`; a missing argument prints the same `error:` plus the command's
-  one-line `Usage:`.
+- When running a file (`ff <file> [options]`), an unknown option prints
+  `error: unknown option '--x'` and a hint to run `ff --help`; a missing
+  argument prints the same `error:` plus the command's one-line `Usage:`.
+  Subcommands differ: `ff init` may treat an unrecognized token as the target
+  directory, `ff compile` as the input path, and `ff start` ignores unknown
+  options.
 - JavaScript exceptions are **not** part of this shape: they keep their own
   `Error: …` output from the runtime and REPL. A permission denial is one of
   these — an `Error` named `PermissionDenied` with

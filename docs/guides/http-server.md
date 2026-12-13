@@ -8,6 +8,10 @@ order: 1
 
 `http.serve` starts an HTTP server (bound to `0.0.0.0` by default, or `options.hostname`). You can pass either a request handler function `(url, method, body, headers) => Response` or a declarative routes table `{ "GET /path/:id": handler }`.
 
+> **One listener per process.** Call `http.serve` once and mount all routes on
+> that server. A second call reuses the first listener, replaces the global
+> handler, and reports the first server's port.
+
 ## Permissions
 
 Servers are deny-by-default. Every `http.serve` needs `--allow-net` on the
@@ -366,5 +370,6 @@ pass inline PEM, which needs no file grant.
 
 - [Permissions](/docs/concepts/permissions) — flags, scopes, denial contract
 - [http API](/docs/api/http) — full `http.serve` reference
+- [Global helpers](/docs/api/global-helpers) — built-in `escapeHtml` for HTML responses
 - [TLS guide](/docs/guides/tls) — HTTPS/WSS setup
 - [Limitations](/docs/reference/limitations) — every hard cap

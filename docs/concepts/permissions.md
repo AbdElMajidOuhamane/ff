@@ -64,7 +64,7 @@ Rules:
 - Symlinks are resolved before matching. The resolved target must be inside a
   scope. A symlink inside an allowed directory that points outside is denied.
 - Writes through a dangling symlink are denied.
-- `..` traversal, NUL bytes, and paths at or beyond `PATH_MAX` (`4096` bytes on Linux, `1024` bytes on macOS) are denied.
+- `..` traversal that resolves outside a scope, NUL bytes, and paths at or beyond `PATH_MAX` (`4096` bytes on Linux, `1024` bytes on macOS) are denied. In-scope `..` is lexically normalized and allowed (`/etc/../etc/hosts` is accepted under `--allow-read=/etc`).
 - `process.chdir()` does **not** move the scope roots. After a `chdir`, a
   relative API path resolves against the new cwd and must still land inside a
   scope captured at startup.
@@ -136,7 +136,7 @@ Rules:
 
 - Bare only: `--allow-ffi=.` is invalid.
 - `--allow-all` includes FFI.
-- `ffi.allowed` reports the current state. Every other `ffi` entry point —
+- `ffi.allowed` is the startup snapshot; every other `ffi` entry point —
   `dlopen`, `callback`, `ptr`, `view`, `cstring`, `read`, `write`,
   `copyBytes`, `writeBytes`, `struct`, `union`, `isNull` — requires the flag.
 - Native code runs with the full privileges of the `ff` process. FFI bypasses
@@ -156,7 +156,7 @@ Rules:
 | `http.serve` | `net` on `<hostname>:<port>` (default `0.0.0.0:port`) | before the listener starts |
 | `http.serve({ tls })` | `read` for file paths | before the TLS files are loaded |
 | `tcp.connect(host, port)` | `net` on `host:port` | before connecting |
-| `udp.bind` / `connect` / `sendto` | `net` on the address | before the syscall |
+| `udp.socket(...).bind()` / `.connect()` / `.sendto()` | `net` on the address | before the syscall |
 | `Database.open` | `read` + `write` on the file, `write` on the parent | before `sqlite3_open` |
 | `new SQL(dsn \| options)` | `net` on host/port, plus `read` on `sslrootcert` if TLS is enabled | before the pool is created |
 | global `sql` | `net`, `read` on `sslrootcert` (if TLS enabled), plus `env` for `PG*` / `PG_TEST_DSN` / `DATABASE_URL` / `PGSSL*` | before the first query |

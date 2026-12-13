@@ -68,7 +68,7 @@ curl http://127.0.0.1:3000/
 ```sh
 git clone <repo-url>
 cd fairyfly
-./scripts/fetch-vendors.sh   # pinned vendors, SHA-256 verified
+./scripts/fetch-vendors.sh   # pinned vendors (SHA-256 verified for BearSSL)
 make build          # zig build -Doptimize=ReleaseFast -> ./zig-out/bin/ff
 make install        # copy to ~/.local/bin/ff
 ```

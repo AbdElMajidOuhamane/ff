@@ -316,4 +316,4 @@ match `127.0.0.1`. The constructor throws before any socket is opened.
 
 **Binary arrives as `Uint8Array`, not string** — check `typeof data === "string"` first, per the table above.
 
-**Client connect fails** — confirm the `ws://`/`wss://` scheme, the 512-byte path limit, and (for `wss://`) the CA trust setup from the fetch guide. With `--deny-private-net`, connections resolving to a private/loopback/link-local/CGNAT IP close with code `1006` and reason `"PermissionDenied: private network"`.
+**Client connect fails** — confirm the `ws://`/`wss://` scheme, the 512-byte path limit, and (for `wss://`) the CA trust setup from the fetch guide. With `--deny-private-net`, connections resolving to a private/loopback/link-local/CGNAT IP close with code `1006` and an **empty** reason (no `onerror` fires; the denial text is not exposed to JS).

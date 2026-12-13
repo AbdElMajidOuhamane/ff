@@ -92,7 +92,7 @@ ff client.js --allow-net=127.0.0.1:3000
 
 ## Server: upgrading connections
 
-Add a `websocket` block to the options. Its presence enables upgrades; the upgrade itself fires when a request arrives with the handshake headers (`Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Key`) — on any path, before your handler runs. The handler only ever sees plain HTTP, so it returns normal responses for every path:
+Add a `websocket` block to the options. Its presence enables upgrades; an upgrade fires for a `GET` on HTTP/1.1 with no body, `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`, and a single valid 24-character base64 `Sec-WebSocket-Key` — on any path, before your handler runs. A request with upgrade headers but no key is ordinary HTTP and reaches the handler; a present-but-invalid key is answered `400`. The handler only ever sees plain HTTP, so it returns normal responses for every path:
 
 ```js
 http.serve(
@@ -275,7 +275,7 @@ Connect the clients with `--allow-net=127.0.0.1:3000`.
 | Socket handles | Generation-tagged `{slot, gen}` | Retained handles cannot address recycled slots; post-close `send` is a silent no-op |
 | Server socket API | `send` (string) / `sendBinary` only | No `id`, `readyState`, or `close` server-side |
 | Client send buffer | 32 KB per socket (`TX_BUF_SIZE = 32768`) | Outbound queue full or sending before `OPEN` throws `TypeError: WebSocket: send buffer full` |
-| Permission scope | Listener: `<hostname>:<port>` (default `0.0.0.0:<port>`); client: URL host and port | Denied before the socket opens; with `--deny-private-net`, private/loopback/link-local/CGNAT IPs close with code `1006` and reason `"PermissionDenied: private network"` |
+| Permission scope | Listener: `<hostname>:<port>` (default `0.0.0.0:<port>`); client: URL host and port | Denied before the socket opens; with `--deny-private-net`, private/loopback/link-local/CGNAT IPs close with code `1006` and an empty reason |
 
 ## Troubleshooting
 

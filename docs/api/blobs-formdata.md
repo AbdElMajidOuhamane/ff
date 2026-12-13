@@ -55,7 +55,7 @@ console.log(await b.slice(0, 5).text()); // "hello"
 console.log((await b.bytes()).length); // 11
 ```
 
-> **Known issue:** a `Blob` body is stringified to `"[object Object]"`, not sent as bytes — and no `content-type` is inferred. Send the text yourself:
+> **Known issue:** a `Blob` body is stringified to `"[object Blob]"` (and `FormData` to `"[object Object]"`), not sent as bytes — and no `content-type` is inferred. Send the text yourself:
 
 ```js
 const blob = new Blob([json], { type: "application/json" });

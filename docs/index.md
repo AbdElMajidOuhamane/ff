@@ -9,7 +9,7 @@ Fairyfly is a fast backend JavaScript and TypeScript runtime — one `ff` binary
 included (HTTP, fetch, WebSocket, SQLite, Postgres, Redis, JWT, S3, Schema, Logger, workers). Scripts, `.ts` files, and
 ES modules all work — the runtime auto-detects per file.
 
-56 pages in five sections. If you're new: read the three getting-started
+58 pages in five sections. If you're new: read the three getting-started
 pages in order, then read [Permissions](/docs/concepts/permissions) before
 your first server — it explains the deny-by-default flags. Keep **Concepts**
 open while you build; it explains *why* the runtime behaves the way it does.
@@ -69,7 +69,7 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | [`http`](/docs/api/http) | `http.serve` signatures, `hostname`, routes, chunked streaming, handler contract |
 | [`fetch`](/docs/api/fetch) | `fetch()` — init keys, redirects, limits |
 | [Request / Response / Headers](/docs/api/request-response) | Constructors, `Response.file`, `res.body`, body readers, `Headers` |
-| [`ReadableStream`](/docs/api/streams) | `ReadableStream`, reader, controller, HTTP/1.1 chunked streaming |
+| [`ReadableStream`](/docs/api/streams) | `ReadableStream`, reader, controller, HTTP/1.1 chunked streaming, compression |
 | [`WebSocket`](/docs/api/websocket) | Client API and server socket API |
 | [`tcp`](/docs/api/tcp) | Direct TCP client sockets (`tcp.connect`) |
 | [`udp`](/docs/api/udp) | Datagram sockets — bind, sendto, recvfrom, connected send/recv |
@@ -93,6 +93,8 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | [Cookies, Cache & RateLimiter](/docs/api/web-store) | `cookies`, LRU+TTL `Cache`, fixed-window `RateLimiter` |
 | [Structured Logger](/docs/api/logger) | `Logger`, `log` — JSON logs, child bindings, levels |
 | [FFI](/docs/api/ffi) | Load C-ABI shared libraries and call them from JS |
+| [Web events](/docs/api/web-events) | `DOMException`, `Event`, `CustomEvent`, `EventTarget`, and specialized events |
+| [Global helpers](/docs/api/global-helpers) | `navigator`, `reportError`, `escapeHtml`, `Uint8Array` binary helpers, native `JSON` |
 
 ## Reference
 
@@ -111,7 +113,9 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | `setTimeout` / `setInterval` / `ff.cron` / `queueMicrotask` | [API: Cron](/docs/api/cron) · [Timers](/docs/guides/timers) · [Event loop](/docs/concepts/event-loop) |
 | `performance.now()` | [API: performance](/docs/api/performance) |
 | `http.serve` (HTTP, TLS, HTTP/2, WebSocket, routes, streaming) | [API: http](/docs/api/http) · [HTTP Server](/docs/guides/http-server) |
+| `Router` / `URLPattern` | [API: http](/docs/api/http#router-and-urlpattern) |
 | `fetch`, `Request`, `Response`, `Headers`, `ReadableStream` | [API: fetch](/docs/api/fetch) · [API: Request/Response](/docs/api/request-response) · [API: ReadableStream](/docs/api/streams) |
+| `WritableStream` / `TransformStream` / `CompressionStream` | [API: Streams](/docs/api/streams) |
 | `WebSocket` client | [API: WebSocket](/docs/api/websocket) · [WebSocket](/docs/guides/websocket) |
 | `tcp` client & UDP datagram sockets | [API: tcp](/docs/api/tcp) · [API: UDP](/docs/api/udp) |
 | `fs` sync + `*Async` | [API: fs](/docs/api/fs) |
@@ -129,6 +133,9 @@ open while you build; it explains *why* the runtime behaves the way it does.
 | `crypto` (including `bcrypt`), `btoa`, `atob` | [API: crypto](/docs/api/crypto) |
 | `TextEncoder` / `TextDecoder` | [API: Text encoding](/docs/api/text-encoding) |
 | `Blob` / `FormData` | [Blob and FormData](/docs/api/blobs-formdata) |
+| `Event` / `EventTarget` / `DOMException` | [Web events](/docs/api/web-events) |
+| `navigator` / `reportError` / `escapeHtml` | [Global helpers](/docs/api/global-helpers) |
+| `Uint8Array` binary helpers, native `JSON` | [Global helpers](/docs/api/global-helpers) |
 | `process` (`env`, `stdout`, `stdin`, signals) | [API: process](/docs/api/process) · [Process](/docs/guides/process) |
 | `child_process` | [API: child_process](/docs/api/child-process) |
 | `ffi` (needs `--allow-ffi`) | [API: FFI](/docs/api/ffi) |

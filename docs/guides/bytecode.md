@@ -61,7 +61,7 @@ Rules:
 ff app.ffbc --allow-net=0.0.0.0:3000
 ```
 
-No special flag is needed — `ff` checks for the `.ffbc` filename extension and loads bytecode instead of source (while `--standalone` executables detect their appended `FFSTANDA` trailer). `--ca`, `FF_CA_FILE`, `FF_ECHO`, `http.serve({ tls })`, permission flags, and env vars all work the same; CLI `--cert`/`--key` and `FF_CERT`/`FF_KEY` are `ff start`-only and do not apply to `ff app.ffbc` (or `ff start` itself — see below).
+No special flag is needed — `ff` checks for the `.ffbc` filename extension and loads bytecode instead of source (while `--standalone` executables detect their appended `FFSTANDA` trailer). `--ca`, `FF_CA_FILE`, `FF_ECHO`, `http.serve({ tls })`, permission flags, and env vars all work the same; CLI `--cert`/`--key` and `FF_CERT`/`FF_KEY` are `ff start`-only and do not apply to `ff app.ffbc`.
 
 ```sh
 FF_ECHO=1 ff app.ffbc --allow-net=0.0.0.0:3000

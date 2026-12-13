@@ -92,6 +92,11 @@ const srv = http.serve({ port: 3000 }, routes);  // declarative routes object
 
 By default the server binds `0.0.0.0`. Pass `options.hostname` (an IPv4/IPv6 literal, e.g. `"127.0.0.1"` or `"::1"`, max 128 bytes) to bind a specific interface. When `port: 0` is passed, `srv.port` contains the actual bound port assigned by the OS.
 
+> **One listener per process.** A second `http.serve()` call does not bind a new
+> port: it reuses the already-initialized listener, overwrites the global
+> handler, and both handles report the first server's `port`. Serve every route
+> from a single `http.serve()` (use the declarative routes object or `Router`).
+
 > **Note:** the one-argument form `http.serve(handler)` is **not** supported by
 > the current runtime — it throws `TypeError: http.serve: http.serve requires (options, handler)`.
 > Use `http.serve(3000, handler)` or `http.serve({}, handler)` for the default port.
@@ -118,7 +123,7 @@ const server = http.serve(
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `port` | `number` | `3000` | Listen port (`0` lets the OS pick an available port). Must be an integer in `0..65535`; anything else throws `TypeError: http.serve: port must be an integer in 0..65535` |
+| `port` | `number` | `3000` | Listen port (`0` lets the OS pick an available port). Coerced with JS `ToInt32`: numeric strings, booleans, and fractions are accepted (`"4015"` → `4015`, `4014.9` → `4014`, `true` → `1`, `NaN` → `0`). Values whose coercion throws or that fall outside `0..65535` throw `TypeError: http.serve: port must be an integer in 0..65535` |
 | `hostname` | `string` | `"0.0.0.0"` | Bind IPv4 or IPv6 literal (`max 128` B; hostnames such as `"localhost"` throw `TypeError`) |
 | `reusePort` | `boolean` | `false` | Enables `SO_REUSEPORT` on the listening socket |
 | `signal` | `AbortSignal` | none | Aborting the signal triggers `server.close()` |
@@ -158,11 +163,13 @@ If you do **not** register your own `SIGINT` or `SIGTERM` listener via
 When the `websocket` block is present, a request is upgraded **before your
 handler runs** only if it is a `GET` on HTTP/1.1 with no body,
 `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`,
-and exactly one valid 24-character base64 `Sec-WebSocket-Key`. A request
-that carries upgrade headers but fails any check is answered `400 Bad
-Request` and never reaches the handler. An upgraded request never reaches
-the handler and no `{ status: 101 }` branch is needed (a handler that would
-return 404 still gets the `101`). The handler serves plain HTTP only:
+and exactly one valid 24-character base64 `Sec-WebSocket-Key`. If a
+`Sec-WebSocket-Key` is present but the handshake is invalid, the request is
+answered `400 Bad Request` and never reaches the handler; upgrade headers
+without a key are treated as ordinary HTTP and **do** reach the handler. An
+upgraded request never reaches the handler and no `{ status: 101 }` branch is
+needed (a handler that would return 404 still gets the `101`). The handler
+serves plain HTTP only:
 
 ```js
 // server.js

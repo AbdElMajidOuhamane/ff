@@ -108,6 +108,12 @@ These are the ones that bite during a port:
 | `child_process` | No streams/events — use `wait()` + captured `stdout`/`stderr`; children are not killed on exit |
 | Stream binary chunk borrow | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (> `16352` bytes) are sliced zero-copy across consecutive HTTP chunk writes by borrowing the backing memory rather than copying/transferring. In-place mutations made to the buffer mid-stream are reflected in subsequent slices. |
 | HTTP/2 stream body | Stream response bodies over HTTP/2 return `501 Not Implemented` (HTTP/1.1 chunked streaming is fully supported). |
+| `EventTarget` | Fully functional standalone class, but dispatch invokes listeners on the target only — no capture/bubble tree propagation. Listener exceptions are swallowed. |
+| `URLPattern` | Pathname matcher built on the radix `Router` (`:param`, `*`); it is **not** the full WHATWG URLPattern (no hostname/search/hash patterns or regex groups). |
+| `JSON` | Native `parse`/`stringify` when no `reviver`/`replacer`/`space` is passed: 512-level nesting, 1,000,000-element containers, 64 MiB `stringify` output. Other calls delegate to QuickJS. |
+| `Uint8Array` helpers | Non-standard `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` installed on `Uint8Array` only. |
+| `navigator` / `reportError` | Minimal: `navigator.userAgent` (`"fairyfly/<version>"`); `reportError(value)` prints `reportError: …` to stderr and returns without dispatching an event. |
+| Compression streams | Streaming decompression buffers input until a complete compressed stream is available; output is capped at 64 MiB. |
 
 ## Porting checklist
 

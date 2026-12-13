@@ -124,7 +124,7 @@ if (!res.ok) {
 ff client.js --allow-net=api.example.com:443
 ```
 
-`string` bodies — and `URLSearchParams`, which coerces to its query string — reach the wire intact. Passing `body` with omitted `method` (or `method: "GET"`) auto-promotes the request method to `"POST"`, and body-carrying methods (`POST`, `PUT`, `PATCH`) with no body explicitly send `Content-Length: 0`. Everything else is coerced with JS `String()` semantics: a `FormData` or `Blob` arrives as `"[object Object]"`, an `ArrayBuffer` as `"[object ArrayBuffer]"`, a `Uint8Array([104, 105])` as `"104,105"`.
+`string` bodies — and `URLSearchParams`, which coerces to its query string — reach the wire intact. Passing `body` with omitted `method` (or `method: "GET"`) auto-promotes the request method to `"POST"`, and body-carrying methods (`POST`, `PUT`, `PATCH`) with no body explicitly send `Content-Length: 0`. Everything else is coerced with JS `String()` semantics: a `FormData` arrives as `"[object Object]"`, a `Blob` as `"[object Blob]"`, an `ArrayBuffer` as `"[object ArrayBuffer]"`, a `Uint8Array([104, 105])` as `"104,105"`.
 
 > **Known issue:** `fetch` does not multipart-encode `FormData` or send binary bodies as bytes. Build the payload yourself:
 
@@ -259,7 +259,7 @@ the chain, or make the redirect target stay within one host.
 
 **Lowercase `method: "post"` arrives as `GET`** — method tokens match exactly; anything unrecognized goes out as `GET` (the body is still attached). Use `"POST"`.
 
-**`FormData` / `Blob` / `Uint8Array` body arrives mangled** — bodies are string-coerced, not serialized (`"[object Object]"`, `"104,105"`). Send `string`, `URLSearchParams`, or a hand-built multipart string instead.
+**`FormData` / `Blob` / `Uint8Array` body arrives mangled** — bodies are string-coerced, not serialized (`FormData` → `"[object Object]"`, `Blob` → `"[object Blob]"`, `Uint8Array` → `"104,105"`). Send `string`, `URLSearchParams`, or a hand-built multipart string instead.
 
 **Caught fetch error usually has no `.message`** — most failures reject with plain strings (`"Network error"`, `"Invalid URL"`, `"Too many redirects"`, `"Failed to start fetch"`, and the redirect-hop permission string). Log `String(e)`. Two exceptions carry an `Error`: an abort rejects with `signal.reason` (so `.message` is set), and the initial permission denial throws synchronously.
 

@@ -6,7 +6,7 @@ order: 25
 
 # JWT (`jwt`)
 
-The global `jwt` object provides constant-time HMAC JSON Web Token signing, verification, and decoding with no external dependencies and no extra permission flags. Tokens are capped at `64 KiB` (`RangeError` when exceeded).
+The global `jwt` object provides constant-time HMAC JSON Web Token signing, verification, and decoding with no external dependencies and no extra permission flags. `jwt.sign` caps its output at `64 KiB` and throws `RangeError` beyond it; `verify` rejects oversized input as a malformed token (`TypeError: Invalid JWT format`), and `decode` returns `null`.
 
 ## `jwt.sign(payload, secret, options?)`
 

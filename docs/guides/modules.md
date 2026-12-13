@@ -155,6 +155,14 @@ curl http://127.0.0.1:3000/              # rendered list
 curl http://127.0.0.1:3000/api/products  # JSON
 ```
 
+## Dynamic `import()`
+
+`await import(specifier)` works with the same resolution rules as static `import`:
+
+- Relative specifiers (`./`, `../`) resolve against the **calling module's** directory, not `process.cwd()`.
+- Absolute paths (`/abs/path.js`) resolve directly.
+- `import.meta.url` is `undefined` in entry scripts launched via `ff <file>` or `ff start` (it is populated for imported modules). When building dynamic paths from the project root, resolve against `process.cwd()` or compute a relative specifier from the calling module.
+
 ## Reference
 
 | Specifier | Resolves to |

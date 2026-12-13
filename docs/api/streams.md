@@ -98,7 +98,7 @@ await writer.close();
 
 | Member | Signature / Type | Description |
 |---|---|---|
-| `new WritableStream(underlyingSink?, strategy?)` | `(object?, object?) → WritableStream` | Accepts `{ start?, write?, close?, abort? }`. Max `512` live writable streams. |
+| `new WritableStream(underlyingSink?, strategy?)` | `(object?, object?) → WritableStream` | Accepts `{ write?, close?, abort? }` (`start` is not called). Max `512` live writable streams. |
 | `locked` | `boolean` (getter) | `true` while locked to a writer. |
 | `getWriter()` | `() → WritableStreamDefaultWriter` | Locks the stream and returns a writer. |
 | `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
@@ -128,7 +128,7 @@ const out = readable.pipeThrough(upper);
 
 | Member | Signature / Type | Description |
 |---|---|---|
-| `new TransformStream(transformer?, writableStrategy?, readableStrategy?)` | `(object?, object?, object?) → TransformStream` | Accepts `{ start?, transform?(chunk, controller), flush?(controller) }`. |
+| `new TransformStream(transformer?, writableStrategy?, readableStrategy?)` | `(object?, object?, object?) → TransformStream` | Accepts `{ transform?(chunk, controller), flush?(controller) }` (`start` is not called). |
 | `readable` | `ReadableStream` | Output readable side. |
 | `writable` | `WritableStream` | Input writable side. |
 
@@ -141,9 +141,10 @@ const out = readable.pipeThrough(upper);
 
 ## `CompressionStream` and `DecompressionStream`
 
-- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"`.
+- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"` (`"zstd"` throws `TypeError`).
 - `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
-- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.), validate zlib headers and Adler-32 / CRC-32 / ISIZE trailers, and enforce a `64 MiB` input/output limit.
+- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression also caps buffered input at `64 MiB`.
+- `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid data rejects the write or close with `TypeError: DecompressionStream: invalid compressed data`.
 
 ## HTTP & `Response` integration
 

@@ -41,7 +41,7 @@ if (result.ok) {
 
 | Rule | Applies to | Description |
 | --- | --- | --- |
-| `type` | all | `"string"`, `"number"`, `"integer"`, `"boolean"`, `"object"`, `"array"`, `"any"` (use `nullable: true` for `null`) |
+| `type` | all | `"string"`, `"number"`, `"integer"`, `"boolean"`, `"object"`, `"array"`, `"any"` (`"any"` accepts `null` as well as every other value) |
 | `optional` | object fields | Allow `undefined` / missing key |
 | `nullable` | all | Allow `null` |
 | `enum` | all | Array of allowed values |
@@ -49,7 +49,7 @@ if (result.ok) {
 | `minLength` / `maxLength` | `string` | String length bounds |
 | `format` | `string` | `"uuid"`, `"email"`, `"url"`, `"iso-date"`, `"date-time"` |
 | `properties` | `object` | Map of nested field schemas |
-| `additionalProperties` | `object` | Set `false` to reject unknown keys |
+| `additionalProperties` | `object` | Set `false` to reject unknown keys; enforcement requires a `properties` map (even `{}`) to be present |
 | `items` | `array` | Schema applied to each element |
 | `minItems` / `maxItems` | `array` | Array length bounds |
 

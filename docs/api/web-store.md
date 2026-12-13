@@ -38,7 +38,7 @@ cache.set("user:1", { name: "Alice" }); // returns `this` (chainable)
 cache.set("temp", 123, 5000);           // optional per-entry TTL override (ms)
 cache.has("user:1"); // true
 cache.get("user:1"); // { name: "Alice" } | undefined
-cache.size;          // number of live entries
+cache.size;          // stored entry count; expired rows are purged lazily on get()/has()
 cache.delete("temp");
 cache.clear();
 ```

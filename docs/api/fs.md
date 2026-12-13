@@ -109,7 +109,12 @@ console.log(fs.readdir("."));
 ```
 
 Returns an array of names (files and directories), or `undefined` when
-the path is missing. Needs `--allow-read` on the directory.
+the path is missing or not a directory. Needs `--allow-read` on the directory.
+
+> **Note:** Only call `fs.readdir()` on directories. Calling it on a file or
+> missing path currently sets a pending native error (`NotDir` / `FileNotFound`)
+> while returning `undefined`, which can surface on a subsequent `import()` or
+> async operation. Use `fs.glob()` when walking directory trees for files.
 
 ## Glob matching (`fs.glob` / `fs.matchGlob`)
 
@@ -184,6 +189,6 @@ ff example.js --allow-read=. --allow-write=.
 - Max read 10 MiB per call.
 - Max write 10 MiB per call — `fs.writeFileAsync` throws `TypeError` synchronously above 10 MiB; sync `fs.writeFile` currently writes nothing and returns `undefined` without throwing in JS.
 - Max **16 concurrent** `fs.*Async` calls in flight (backed by a 4-thread pool); submitting a 17th throws `OutOfMemory` synchronously.
-- Sync **I/O** failures (and > 10 MiB sync `writeFile`) return `undefined` — no exception is raised in JS, so a `try/catch` catches nothing. Permission denial throws `PermissionDenied` synchronously.
+- Sync **I/O** failures (and > 10 MiB sync `writeFile`) return `undefined` — no exception is raised in JS, so a `try/catch` catches nothing (except `fs.readdir` on a non-directory or missing path, which leaves a pending `NotDir`/`FileNotFound` error). Permission denial throws `PermissionDenied` synchronously.
 - Scope roots are fixed at launch; `process.chdir()` does not move them.
 - No file watching — poll with timers instead.
