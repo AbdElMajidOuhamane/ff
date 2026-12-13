@@ -55,7 +55,7 @@ new TextDecoder(label?, options?)
 
 - **UTF-8** (`"utf-8"`, `"utf8"`, `"unicode-1-1-utf-8"`, etc. — default)
 - **UTF-16LE / UTF-16BE** (`"utf-16le"`, `"utf-16"`, `"utf-16be"`)
-- **ISO-2022-JP** (`"iso-2022-jp"`)
+- **CJK multi-byte:** `"gb18030"`, `"gbk"`, `"euc-jp"`, `"shift_jis"`, `"big5"`, `"euc-kr"`, `"iso-2022-jp"`
 - **`x-user-defined`**
 - **Single-byte encodings:** `"windows-1252"` (`"latin1"`, `"iso-8859-1"`, `"ascii"`), `"iso-8859-2"` through `"iso-8859-16"` (except `"iso-8859-11"`), `"koi8-r"`, `"koi8-u"`, `"windows-1250"` through `"windows-1258"`, `"ibm866"`, `"macintosh"`, `"x-mac-cyrillic"`.
 
@@ -83,7 +83,7 @@ strict.decode(new Uint8Array([0xff]));
 
 ### Streaming decode
 
-Pass `{ stream: true }` to preserve partial multi-byte UTF-8, UTF-16, or ISO-2022-JP state across chunks, then call `decode()` (or `decode(lastChunk)`) without `stream: true` to flush:
+Pass `{ stream: true }` to preserve partial multi-byte UTF-8, UTF-16, and CJK (`gb18030`, `gbk`, `euc-jp`, `shift_jis`, `big5`, `euc-kr`, `iso-2022-jp`) state across chunks, then call `decode()` (or `decode(lastChunk)`) without `stream: true` to flush:
 
 ```js
 const dec = new TextDecoder();
@@ -100,7 +100,7 @@ dec.decode("not bytes");
 // TypeError: TextDecoder.decode requires ArrayBuffer or ArrayBufferView input
 ```
 
-Strings are rejected — convert with `encode()` first. Both `ArrayBuffer` and any `ArrayBufferView` (`Uint8Array`, `DataView`, etc.) are accepted.
+Strings are rejected — convert with `encode()` first. Both `ArrayBuffer` and any `ArrayBufferView` (`Uint8Array`, `DataView`, etc.) are accepted; detached buffers decode as `""` per WHATWG.
 
 ## `TextEncoderStream` and `TextDecoderStream`
 

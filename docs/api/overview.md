@@ -56,8 +56,8 @@ flag a global needs; `—` means it is always available. Full model:
 | `Router`, `URLPattern` | URL pattern matching and route dispatch | — | [http](/docs/api/http) |
 | `escapeHtml` | HTML entity escaping helper | — | — |
 | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` | Web Streams writable, transform, and queuing primitives | — | [Streams](/docs/api/streams) |
-| `CompressionStream`, `DecompressionStream` | Streaming `gzip`, `deflate`, `deflate-raw` (plus `zstd` decompression) | — | — |
-| `Event`, `CustomEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | — |
+| `CompressionStream`, `DecompressionStream` | Streaming `gzip`, `deflate`, `deflate-raw` (plus `zstd` decompression) | — | [Streams](/docs/api/streams) |
+| `Event`, `CustomEvent`, `ErrorEvent`, `MessageEvent`, `CloseEvent`, `PromiseRejectionEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | — |
 | `navigator`, `reportError` | `navigator.userAgent` and global error reporter | — | — |
 | `Uint8Array` (extensions) | Native `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` | — | — |
 | `ffi` | C-ABI shared libraries (`--allow-ffi`) | `ffi` | [FFI](/docs/api/ffi) |

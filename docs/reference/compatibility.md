@@ -70,7 +70,7 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | Browser API | Status | Use instead |
 |---|---|---|
 | `window`, `document`, DOM | absent | backend runtime |
-| `addEventListener` | partial | Present on `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
+| `addEventListener` | partial | Present on `EventTarget` and `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
 | `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). HTTP/1.1 chunked response streaming slices payloads larger than `16352` bytes (~16 KB); HTTP/2 returns `501` for stream bodies |
 | `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
@@ -96,7 +96,7 @@ These are the ones that bite during a port:
 | `fetch` rejection | Ordinary failures reject with a **string** (`"Network error"`); initial permission denial is an `Error`; redirect-hop denial is a string |
 | `btoa` | Non-Latin-1 input does **not** throw — it UTF-8-encodes first (`btoa("😀")` → `"8J+YgA=="`) |
 | `atob` | Throws `TypeError: atob: invalid base64 input` |
-| `Headers.size` / `URLSearchParams.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` |
+| `Headers.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` (`URLSearchParams.size` is a getter property) |
 | `Headers.getAll(name)` | Non-standard; returns `string[]` |
 | `TextDecoder` | Supports UTF-8, UTF-16LE/BE, single-byte encodings, GBK/GB18030, ISO-2022-JP, `x-user-defined`, `fatal`, and `ignoreBOM` |
 | `performance.now()` | Origin is the **first call**, not navigation/start |

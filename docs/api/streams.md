@@ -61,13 +61,13 @@ new ReadableStream(underlyingSource?)
 
 | Member | Signature / Type | Description |
 |---|---|---|
+| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes or cancels; rejects if the stream errors or the reader is invalid. |
 | `read()` | `() → Promise<{ value, done }>` | Calls `pull(controller)` if empty, rejects if errored, resolves `{ value, done: false }` if queued, resolves `{ value: undefined, done: true }` once closed & empty, or queues a pending reader (max 4). |
 | `releaseLock()` | `() → undefined` | Unlocks the stream and invalidates the reader. Throws `TypeError: Cannot release lock with pending reads` while reads are pending, or `TypeError: Reader is closed or already released` if already released. |
 | `cancel(reason?)` | `(any?) → Promise<undefined>` | Closes the stream, drops queued chunks, unlocks the stream, and invalidates the reader. |
 
 - Calling `read()` on a released/invalid reader throws `TypeError: Stream is closed, released, or invalid`.
 - Calling `read()` with 4 reads already pending throws `TypeError: Max concurrent reads exceeded`.
-- `reader.closed` is not implemented (`undefined`).
 
 ## `ReadableStreamDefaultController`
 
@@ -108,6 +108,7 @@ await writer.close();
 
 | Member | Signature | Description |
 |---|---|---|
+| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes; rejects if the stream errors or the writer is invalid. |
 | `write(chunk)` | `(any) → Promise<undefined>` | Writes `chunk` to the underlying sink. |
 | `close()` | `() → Promise<undefined>` | Closes the stream. |
 | `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
@@ -137,6 +138,12 @@ const out = readable.pipeThrough(upper);
 
 - `new CountQueuingStrategy({ highWaterMark })` — counts each chunk as size `1`.
 - `new ByteLengthQueuingStrategy({ highWaterMark })` — measures chunk size via `chunk.byteLength`.
+
+## `CompressionStream` and `DecompressionStream`
+
+- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"`.
+- `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
+- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.), validate zlib headers and Adler-32 / CRC-32 / ISIZE trailers, and enforce a `64 MiB` input/output limit.
 
 ## HTTP & `Response` integration
 

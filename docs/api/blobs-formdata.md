@@ -39,7 +39,7 @@ const b2 = new Blob(["<svg/>"], { type: "image/svg+xml" });
 
 | Member | Description |
 |--------|-------------|
-| `new Blob(parts?, options?)` | `parts`: any iterable of strings / buffers / blobs; `options.type`: MIME string (normalized: lowercase, `; params` stripped; `""` when omitted — never sniffed); `options.endings`: `"transparent"` (default) or `"native"` |
+| `new Blob(parts?, options?)` | `parts`: any iterable of strings / buffers / blobs; `options.type`: MIME string (WHATWG normalized: ASCII-lowercased, `""` if omitted or containing bytes outside `0x20`–`0x7E` — never sniffed); `options.endings`: `"transparent"` (default) or `"native"` |
 | `size` | Byte length (number property) |
 | `type` | MIME type string (property, `""` when unknown) |
 | `slice(start?, end?, type?)` | New `Blob` windowed over the bytes |

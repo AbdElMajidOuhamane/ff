@@ -28,7 +28,7 @@ u.hash;       // "#frag"
 | Signature | `(string, string?) → URL` |
 | Throws | `TypeError: Invalid URL` (or `URL constructor requires at least 1 argument`) |
 
-With a base, relative inputs resolve against it:
+With a base, relative inputs resolve against it (IDNA/Punycode hostnames and `file:` URLs are also supported):
 
 ```js
 new URL("api/users", "https://x.dev/v1/").href;   // "https://x.dev/v1/api/users"
@@ -120,7 +120,7 @@ sp.size;              // 3      ← getter property
 | `delete(name, value?)` | `(string, string?) → void` | Removes all entries for `name`, or only entries matching `(name, value)` when `value` is given, preserving order |
 | `sort()` | `() → void` | Stable sort by key (UTF-16 code units) |
 | `toString()` | `() → string` | `application/x-www-form-urlencoded` serialized string (` ` → `+`, non-unreserved → `%XX`) |
-| `entries()` / `keys()` / `values()` | `() → Iterator` | Return standard JS iterators |
+| `entries()` / `keys()` / `values()` | `() → Iterator` | Return live `[object URLSearchParams Iterator]` iterators reflecting mutations during iteration |
 | `[Symbol.iterator]` | `() → Iterator` | Alias of `entries()` — `for (const [k, v] of sp)` works |
 | `forEach(fn)` | `((value, key, parent) => void)` | |
 
