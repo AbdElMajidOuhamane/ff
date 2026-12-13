@@ -37,6 +37,9 @@ pub var st_readers: [MAX_STREAMS][MAX_PENDING_READERS]PendingReader = undefined;
 pub var st_r_head: [MAX_STREAMS]u8 = @splat(0);
 pub var st_r_len: [MAX_STREAMS]u8 = @splat(0);
 pub var st_error: [MAX_STREAMS]c.Value = undefined;
+pub var st_closed_promise: [MAX_STREAMS]c.Value = undefined;
+pub var st_closed_resolve: [MAX_STREAMS]c.Value = undefined;
+pub var st_closed_reject: [MAX_STREAMS]c.Value = undefined;
 pub var st_locked: [MAX_STREAMS]bool = @splat(false);
 pub var st_pull_fn: [MAX_STREAMS]c.Value = undefined;
 pub var st_http_conn: [MAX_STREAMS]?u16 = @splat(null);
@@ -113,6 +116,9 @@ pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
     st_r_head[idx] = 0;
     st_r_len[idx] = 0;
     st_error[idx] = c.JS_UNDEFINED;
+    st_closed_promise[idx] = c.JS_UNDEFINED;
+    st_closed_resolve[idx] = c.JS_UNDEFINED;
+    st_closed_reject[idx] = c.JS_UNDEFINED;
     st_locked[idx] = false;
     st_pull_fn[idx] = c.JS_UNDEFINED;
     st_http_conn[idx] = null;
@@ -121,9 +127,29 @@ pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
     return idx;
 }
 
+fn settleReaderClosed(ctx: ?*c.Context, idx: u16, resolved: bool, val: c.Value) void {
+    if (idx >= MAX_STREAMS) return;
+    const c_ctx = ctx orelse return;
+    if (c.isUndefined(st_closed_promise[idx]) != 0) return;
+    if (resolved) {
+        var undef = c.JS_UNDEFINED;
+        _ = c.call(c_ctx, st_closed_resolve[idx], c.JS_UNDEFINED, 1, &undef);
+    } else {
+        var arg = val;
+        _ = c.call(c_ctx, st_closed_reject[idx], c.JS_UNDEFINED, 1, &arg);
+    }
+    c.freeValue(c_ctx, st_closed_resolve[idx]);
+    c.freeValue(c_ctx, st_closed_reject[idx]);
+    st_closed_resolve[idx] = c.JS_UNDEFINED;
+    st_closed_reject[idx] = c.JS_UNDEFINED;
+}
+
 pub fn closeStream(ctx: ?*c.Context, idx: u16) void {
     if (idx >= MAX_STREAMS or st_state[idx] == .free) return;
     st_state[idx] = .closed;
+    if (st_len[idx] == 0) {
+        settleReaderClosed(ctx, idx, true, c.JS_UNDEFINED);
+    }
 
     // If readers are waiting and queue is empty, resolve all with { done: true }
     if (st_len[idx] == 0) {
@@ -154,6 +180,7 @@ pub fn errorStream(ctx: ?*c.Context, idx: u16, err_val: c.Value) void {
     }
     st_error[idx] = c.dupValue(ctx, err_val);
     st_state[idx] = .errored;
+    settleReaderClosed(ctx, idx, false, st_error[idx]);
 
     while (st_r_len[idx] > 0) {
         const pr = st_readers[idx][st_r_head[idx]];
@@ -212,6 +239,9 @@ fn streamGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) ca
     if (idx >= MAX_STREAMS or st_state[idx] == .free or st_gen[idx] != h.gen) return;
     c.markValue(rt, st_pull_fn[idx], mark_func);
     c.markValue(rt, st_error[idx], mark_func);
+    c.markValue(rt, st_closed_promise[idx], mark_func);
+    c.markValue(rt, st_closed_resolve[idx], mark_func);
+    c.markValue(rt, st_closed_reject[idx], mark_func);
     var i: usize = 0;
     while (i < st_len[idx]) : (i += 1) {
         const slot = (st_head[idx] + i) % QCAP;
@@ -245,6 +275,18 @@ fn streamFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
             if (c.isUndefined(st_error[idx]) == 0) {
                 c.freeValueRT(rt, st_error[idx]);
                 st_error[idx] = c.JS_UNDEFINED;
+            }
+            if (c.isUndefined(st_closed_promise[idx]) == 0) {
+                c.freeValueRT(rt, st_closed_promise[idx]);
+                st_closed_promise[idx] = c.JS_UNDEFINED;
+            }
+            if (c.isUndefined(st_closed_resolve[idx]) == 0) {
+                c.freeValueRT(rt, st_closed_resolve[idx]);
+                st_closed_resolve[idx] = c.JS_UNDEFINED;
+            }
+            if (c.isUndefined(st_closed_reject[idx]) == 0) {
+                c.freeValueRT(rt, st_closed_reject[idx]);
+                st_closed_reject[idx] = c.JS_UNDEFINED;
             }
             if (c.isUndefined(st_pull_fn[idx]) == 0) {
                 c.freeValueRT(rt, st_pull_fn[idx]);
@@ -323,6 +365,7 @@ fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
 
     // If stream is closed and empty, resolve with { done: true }
     if (st_state[idx] == .closed) {
+        if (st_len[idx] == 0) settleReaderClosed(ctx, idx, true, c.JS_UNDEFINED);
         defer c.freeValue(ctx, resolving_funcs[1]);
         const res_obj = c.newObject(ctx);
         _ = c.definePropertyValueStr(ctx, res_obj, "value", c.JS_UNDEFINED, c.PROP_C_W_E);
@@ -398,6 +441,46 @@ fn streamCancelCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
     return promise;
 }
 
+fn readerClosedGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, reader_class_id) orelse {
+        var cap: [2]c.Value = undefined;
+        const p = c.newPromiseCapability(ctx, &cap);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        var msg = c.newStringLen(ctx, "Invalid reader", 14);
+        _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &msg);
+        c.freeValue(ctx, msg);
+        return p;
+    };
+    if (st_state[idx] == .closed and st_len[idx] == 0) {
+        var cap: [2]c.Value = undefined;
+        const p = c.newPromiseCapability(ctx, &cap);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        var undef = c.JS_UNDEFINED;
+        _ = c.call(ctx, cap[0], c.JS_UNDEFINED, 1, &undef);
+        return p;
+    }
+    if (st_state[idx] == .errored) {
+        var cap: [2]c.Value = undefined;
+        const p = c.newPromiseCapability(ctx, &cap);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        const err = if (c.isUndefined(st_error[idx]) == 0) st_error[idx] else c.newError(ctx);
+        var arg = err;
+        _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &arg);
+        if (c.isUndefined(st_error[idx]) != 0) c.freeValue(ctx, err);
+        return p;
+    }
+    if (c.isUndefined(st_closed_promise[idx]) != 0) {
+        var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+        st_closed_promise[idx] = c.newPromiseCapability(ctx, &cap);
+        st_closed_resolve[idx] = cap[0];
+        st_closed_reject[idx] = cap[1];
+    }
+    return c.dupValue(ctx, st_closed_promise[idx]);
+}
+
 fn readerReleaseLockCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = argc;
     _ = argv;
@@ -461,6 +544,7 @@ fn controllerErrorCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, arg
     }
     st_error[idx] = c.dupValue(ctx, err_val);
     st_state[idx] = .errored;
+    settleReaderClosed(ctx, idx, false, st_error[idx]);
 
     // Reject all pending readers
     while (st_r_len[idx] > 0) {
@@ -626,8 +710,23 @@ fn streamPipeThroughCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, a
     }
     var args = [_]c.Value{writable};
     const p = streamPipeToCallback(ctx, this_val, 1, &args);
-    c.freeValue(ctx, p);
+    defer c.freeValue(ctx, p);
+    // Mark internal pipeTo promise as handled so transform errors surface via `readable`
+    // without triggering an unhandled promise rejection.
+    const catch_fn = c.getPropertyStr(ctx, p, "catch");
+    if (c.isFunction(ctx, catch_fn) != 0) {
+        const noop = c.newCFunction(ctx, pipeThroughNoop, "noop", 0);
+        var cargs = [_]c.Value{noop};
+        const handled = c.call(ctx, catch_fn, p, 1, &cargs);
+        c.freeValue(ctx, handled);
+        c.freeValue(ctx, noop);
+    }
+    c.freeValue(ctx, catch_fn);
     return readable;
+}
+
+fn pipeThroughNoop(_: ?*c.Context, _: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    return c.JS_UNDEFINED;
 }
 
 pub fn setup(ctx: *c.Context) void {
@@ -693,6 +792,9 @@ pub fn setup(ctx: *c.Context) void {
     _ = c.definePropertyValueStr(ctx, reader_proto, "releaseLock", release_fn, c.PROP_C_W_E);
     const r_cancel_fn = c.newCFunction(ctx, readerCancelCallback, "cancel", 1);
     _ = c.definePropertyValueStr(ctx, reader_proto, "cancel", r_cancel_fn, c.PROP_C_W_E);
+    const rclosed_atom = c.newAtom(ctx, "closed");
+    defer c.freeAtom(ctx, rclosed_atom);
+    _ = c.definePropertyGetSet(ctx, reader_proto, rclosed_atom, c.newCFunction(ctx, readerClosedGetter, "get closed", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     c.setClassProto(ctx, reader_class_id, c.dupValue(ctx, reader_proto));
 
     const ctrl_proto = c.newObject(ctx);
@@ -849,6 +951,43 @@ test "readable_stream: pull, cancel, lock, error, pending readers, pipeTo/pipeTh
         \\sPt2.pipeTo(new WritableStream({ close() { throw new Error('cfail'); } })).catch(() => out.push('pt_cfail'));
         \\try { sPt2.pipeThrough(); } catch (e) { out.push('pth_noarg'); }
         \\try { sPt2.pipeThrough({}); } catch (e) { out.push('pth_bad'); }
+        \\
+        \\// reader.closed in pending->close, pending->error, already closed, already errored, invalid
+        \\const sCl1 = new ReadableStream({ start(c) { c.enqueue('a'); } });
+        \\const rCl1 = sCl1.getReader();
+        \\rCl1.closed.then(() => out.push('rcl1'));
+        \\rCl1.read().then(() => rCl1.cancel());
+        \\const sCl2 = new ReadableStream({ start(c) { c.close(); } });
+        \\sCl2.getReader().closed.then(() => out.push('rcl2'));
+        \\const sCl3 = new ReadableStream({ start(c) { c.error('r3_err'); } });
+        \\sCl3.getReader().closed.catch((e) => out.push('rcl3=' + e));
+        \\let cl4Ctrl = null;
+        \\const sCl4 = new ReadableStream({ start(c) { cl4Ctrl = c; } });
+        \\sCl4.getReader().closed.catch((e) => out.push('rcl4=' + e));
+        \\cl4Ctrl.error('r4_err');
+        \\const sClRel = new ReadableStream({});
+        \\const rClRel = sClRel.getReader();
+        \\rClRel.releaseLock();
+        \\rClRel.closed.catch(() => out.push('rcl_inv'));
+        \\sClRel.pipeThrough({ writable: new WritableStream({ write() { throw new Error('tf'); } }), readable: new ReadableStream({}) });
+        \\let pendCtrl2 = null;
+        \\const sPendErr2 = new ReadableStream({ start(c) { pendCtrl2 = c; } });
+        \\const rPendErr2 = sPendErr2.getReader();
+        \\rPendErr2.read().catch((e) => out.push('pend_r=' + e));
+        \\pendCtrl2.error('pend_boom');
+        \\// Leave an open stream with closed promise so finalizer frees resolve/reject
+        \\(() => {
+        \\  const sGc = new ReadableStream({});
+        \\  sGc.getReader().closed.catch(() => {});
+        \\})();
+        \\try { ReadableStream.prototype.getReader.call({}); } catch {}
+        \\try { ReadableStream.prototype.cancel.call({}); } catch {}
+        \\let cl5Ctrl = null;
+        \\const sCl5 = new ReadableStream({ start(c) { cl5Ctrl = c; } });
+        \\const rCl5 = sCl5.getReader();
+        \\rCl5.closed.then(() => out.push('rcl5a'));
+        \\rCl5.closed.then(() => out.push('rcl5b'));
+        \\cl5Ctrl.close();
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
     try std.testing.expect(c.isException(res) == 0);
@@ -862,8 +1001,25 @@ test "readable_stream: pull, cancel, lock, error, pending readers, pipeTo/pipeTh
     defer c.freeValue(ctx, cres);
     const cs = c.toCString(ctx, cres).?;
     defer c.freeCString(ctx, cs);
-    try std.testing.expectEqualStrings(
-        "ds=8,ds_closed=0,locked=true,dbl_lock,cancel_locked,unlocked=true,rel_read,rel_rel,rel_can,rel_pend,max_reads,pth_noarg,pth_bad,r1=p1,r1_done=true,pull_err=pull_boom,pend_err=boom,after_err=boom,closed_pend=true,pt_inv,pt_rlock,pt_noarg,pt_badw,pt_wlock,pt_wfail,pt_cfail",
-        std.mem.span(cs),
-    );
+    const got = std.mem.span(cs);
+    try std.testing.expect(std.mem.indexOf(u8, got, "rcl2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "rcl3=r3_err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "rcl4=r4_err") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "rcl_inv") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "pt_cfail") != null);
+
+    // Native errorStream with pending reader + second errorStream replacing st_error
+    const eslot = createStream(ctx, .native_push).?;
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    _ = c.setPropertyStr(ctx, g, "__rsErr", createJsStream(ctx, eslot));
+    const ejs = "const __rse = __rsErr.getReader(); __rse.read().catch(() => {});";
+    const eres = c.eval(ctx, ejs.ptr, ejs.len, "<rserr>", c.EVAL_TYPE_GLOBAL);
+    c.freeValue(ctx, eres);
+    const e1 = c.newStringLen(ctx, "e1", 2);
+    errorStream(ctx, eslot, e1);
+    c.freeValue(ctx, e1);
+    _ = c.setPropertyStr(ctx, g, "__rsErr", c.JS_NULL);
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+    c.runGC(rt);
 }

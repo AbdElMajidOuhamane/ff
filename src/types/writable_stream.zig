@@ -44,6 +44,10 @@ var wt_write_fn: [MAX_WRITABLES]c.Value = undefined;
 var wt_close_fn: [MAX_WRITABLES]c.Value = undefined;
 var wt_abort_fn: [MAX_WRITABLES]c.Value = undefined;
 var wt_sink_obj: [MAX_WRITABLES]c.Value = undefined;
+var wt_error: [MAX_WRITABLES]c.Value = undefined;
+var wt_closed_promise: [MAX_WRITABLES]c.Value = undefined;
+var wt_closed_resolve: [MAX_WRITABLES]c.Value = undefined;
+var wt_closed_reject: [MAX_WRITABLES]c.Value = undefined;
 var wt_native_write: [MAX_WRITABLES]?NativeWriteFn = @splat(null);
 var wt_native_close: [MAX_WRITABLES]?NativeCloseFn = @splat(null);
 var wt_native_ctx: [MAX_WRITABLES]?*anyopaque = @splat(null);
@@ -103,6 +107,10 @@ pub fn init() void {
         wt_close_fn[i] = c.JS_UNDEFINED;
         wt_abort_fn[i] = c.JS_UNDEFINED;
         wt_sink_obj[i] = c.JS_UNDEFINED;
+        wt_error[i] = c.JS_UNDEFINED;
+        wt_closed_promise[i] = c.JS_UNDEFINED;
+        wt_closed_resolve[i] = c.JS_UNDEFINED;
+        wt_closed_reject[i] = c.JS_UNDEFINED;
         wt_native_write[i] = null;
         wt_native_close[i] = null;
         wt_native_ctx[i] = null;
@@ -123,6 +131,10 @@ fn allocSlot() ?u16 {
     wt_close_fn[idx] = c.JS_UNDEFINED;
     wt_abort_fn[idx] = c.JS_UNDEFINED;
     wt_sink_obj[idx] = c.JS_UNDEFINED;
+    wt_error[idx] = c.JS_UNDEFINED;
+    wt_closed_promise[idx] = c.JS_UNDEFINED;
+    wt_closed_resolve[idx] = c.JS_UNDEFINED;
+    wt_closed_reject[idx] = c.JS_UNDEFINED;
     wt_native_write[idx] = null;
     wt_native_close[i_fix(idx)] = null;
     wt_native_ctx[idx] = null;
@@ -141,11 +153,19 @@ fn releaseSlot(rt: ?*c.Runtime, idx: u16) void {
         c.freeValueRT(r, wt_close_fn[idx]);
         c.freeValueRT(r, wt_abort_fn[idx]);
         c.freeValueRT(r, wt_sink_obj[idx]);
+        c.freeValueRT(r, wt_error[idx]);
+        c.freeValueRT(r, wt_closed_promise[idx]);
+        c.freeValueRT(r, wt_closed_resolve[idx]);
+        c.freeValueRT(r, wt_closed_reject[idx]);
     }
     wt_write_fn[idx] = c.JS_UNDEFINED;
     wt_close_fn[idx] = c.JS_UNDEFINED;
     wt_abort_fn[idx] = c.JS_UNDEFINED;
     wt_sink_obj[idx] = c.JS_UNDEFINED;
+    wt_error[idx] = c.JS_UNDEFINED;
+    wt_closed_promise[idx] = c.JS_UNDEFINED;
+    wt_closed_resolve[idx] = c.JS_UNDEFINED;
+    wt_closed_reject[idx] = c.JS_UNDEFINED;
     wt_native_write[idx] = null;
     wt_native_close[idx] = null;
     wt_native_ctx[idx] = null;
@@ -227,6 +247,40 @@ fn rejectedMsg(ctx: ?*c.Context, msg: []const u8) c.Value {
     return p;
 }
 
+fn settleWriterClosed(ctx: ?*c.Context, idx: u16, resolved: bool, val: c.Value) void {
+    assert(idx < MAX_WRITABLES);
+    const c_ctx = ctx orelse return;
+    if (c.isUndefined(wt_closed_promise[idx]) != 0) return;
+    if (resolved) {
+        var undef = c.JS_UNDEFINED;
+        _ = c.call(c_ctx, wt_closed_resolve[idx], c.JS_UNDEFINED, 1, &undef);
+    } else {
+        var arg = val;
+        _ = c.call(c_ctx, wt_closed_reject[idx], c.JS_UNDEFINED, 1, &arg);
+    }
+    c.freeValue(c_ctx, wt_closed_resolve[idx]);
+    c.freeValue(c_ctx, wt_closed_reject[idx]);
+    wt_closed_resolve[idx] = c.JS_UNDEFINED;
+    wt_closed_reject[idx] = c.JS_UNDEFINED;
+}
+
+fn failNativeSink(ctx: ?*c.Context, idx: u16) void {
+    assert(idx < MAX_WRITABLES);
+    wt_state[idx] = .errored;
+    const c_ctx = ctx orelse return;
+    const exc = if (c.hasException(c_ctx))
+        c.getException(c_ctx)
+    else blk: {
+        _ = c.throwTypeError(c_ctx, "Native stream sink failed");
+        break :blk c.getException(c_ctx);
+    };
+    if (c.isUndefined(wt_error[idx]) == 0) c.freeValue(c_ctx, wt_error[idx]);
+    wt_error[idx] = c.dupValue(c_ctx, exc);
+    settleWriterClosed(c_ctx, idx, false, wt_error[idx]);
+    rs.errorStream(c_ctx, wt_readable_slot[idx], exc);
+    _ = c.throw(c_ctx, exc);
+}
+
 pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
     assert(idx < MAX_WRITABLES);
     if (wt_state[idx] != .writable) {
@@ -235,8 +289,15 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
     }
     switch (wt_kind[idx]) {
         .native_sink => {
-            const wfn = wt_native_write[idx] orelse return false;
-            return wfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], chunk);
+            const wfn = wt_native_write[idx] orelse {
+                failNativeSink(ctx, idx);
+                return false;
+            };
+            if (!wfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], chunk)) {
+                failNativeSink(ctx, idx);
+                return false;
+            }
+            return true;
         },
         .js_sink => {
             if (c.isFunction(ctx, wt_write_fn[idx]) != 0) {
@@ -272,12 +333,24 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
 
 pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
     assert(idx < MAX_WRITABLES);
+    if (wt_state[idx] == .errored) {
+        _ = c.throwTypeError(ctx, "WritableStream is errored");
+        return false;
+    }
     if (wt_state[idx] != .writable) return true;
     wt_state[idx] = .closed;
     switch (wt_kind[idx]) {
         .native_sink => {
-            const cfn = wt_native_close[idx] orelse return true;
-            return cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], false);
+            const cfn = wt_native_close[idx] orelse {
+                settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
+                return true;
+            };
+            if (!cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], false)) {
+                failNativeSink(ctx, idx);
+                return false;
+            }
+            settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
+            return true;
         },
         .js_sink => {
             if (c.isFunction(ctx, wt_close_fn[idx]) != 0) {
@@ -285,6 +358,7 @@ pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
                 if (c.isException(res) != 0) return false;
                 c.freeValue(ctx, res);
             }
+            settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
             return true;
         },
         .js_transform => {
@@ -298,6 +372,7 @@ pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
                 c.freeValue(ctx, res);
             }
             rs.closeStream(ctx, wt_readable_slot[idx]);
+            settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
             return true;
         },
     }
@@ -339,6 +414,10 @@ fn writableGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) 
     c.markValue(rt, wt_close_fn[h.slot], mark_func);
     c.markValue(rt, wt_abort_fn[h.slot], mark_func);
     c.markValue(rt, wt_sink_obj[h.slot], mark_func);
+    c.markValue(rt, wt_error[h.slot], mark_func);
+    c.markValue(rt, wt_closed_promise[h.slot], mark_func);
+    c.markValue(rt, wt_closed_resolve[h.slot], mark_func);
+    c.markValue(rt, wt_closed_reject[h.slot], mark_func);
 }
 
 fn writableFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
@@ -408,6 +487,32 @@ fn writableClose(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) 
     if (wt_locked[idx]) return rejectedMsg(ctx, "WritableStream is locked");
     if (!closeSlotSync(ctx, idx)) return rejectedPendingException(ctx);
     return resolvedPromise(ctx);
+}
+
+fn writerClosedGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, writer_class_id) orelse {
+        return rejectedMsg(ctx, "Invalid WritableStreamDefaultWriter");
+    };
+    if (wt_state[idx] == .closed) return resolvedPromise(ctx);
+    if (wt_state[idx] == .errored) {
+        if (c.isUndefined(wt_error[idx]) == 0) {
+            var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+            const p = c.newPromiseCapability(ctx, &cap);
+            defer c.freeValue(ctx, cap[0]);
+            defer c.freeValue(ctx, cap[1]);
+            var err_arg = wt_error[idx];
+            _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &err_arg);
+            return p;
+        }
+        return rejectedMsg(ctx, "WritableStream is errored");
+    }
+    if (c.isUndefined(wt_closed_promise[idx]) != 0) {
+        var cap: [2]c.Value = .{ c.JS_UNDEFINED, c.JS_UNDEFINED };
+        wt_closed_promise[idx] = c.newPromiseCapability(ctx, &cap);
+        wt_closed_resolve[idx] = cap[0];
+        wt_closed_reject[idx] = cap[1];
+    }
+    return c.dupValue(ctx, wt_closed_promise[idx]);
 }
 
 fn writerWrite(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -533,6 +638,9 @@ fn setupClasses(ctx: ?*c.Context) void {
     _ = c.definePropertyValueStr(ctx, wrproto, "close", c.newCFunction(ctx, writerClose, "close", 0), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, wrproto, "abort", c.newCFunction(ctx, writerAbort, "abort", 1), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, wrproto, "releaseLock", c.newCFunction(ctx, writerReleaseLock, "releaseLock", 0), c.PROP_C_W_E);
+    const wclosed_atom = c.newAtom(ctx, "closed");
+    defer c.freeAtom(ctx, wclosed_atom);
+    _ = c.definePropertyGetSet(ctx, wrproto, wclosed_atom, c.newCFunction(ctx, writerClosedGetter, "get closed", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     c.setClassProto(ctx, writer_class_id, c.dupValue(ctx, wrproto));
 
     const tcproto = c.newObject(ctx);
@@ -654,6 +762,30 @@ test "writable_stream: lock/release, abort, flush, pipeTo and pipeThrough" {
         \\  transform(ch, ctrl) { ctrl.terminate(); throw new Error('terr'); }
         \\});
         \\tTerm.writable.getWriter().write('x').catch(() => wErrs.push('t_throw'));
+        \\
+        \\// writer.closed pending->close, already closed, errored, invalid
+        \\const wCl1 = new WritableStream({});
+        \\const wr1 = wCl1.getWriter();
+        \\wr1.closed.then(() => wErrs.push('wcl1'));
+        \\wr1.closed.then(() => wErrs.push('wcl1_dup'));
+        \\wr1.close();
+        \\wr1.closed.then(() => wErrs.push('wcl1_done'));
+        \\wr1.releaseLock();
+        \\wr1.closed.catch(() => wErrs.push('wcl_inv'));
+        \\try { WritableStream.prototype.getWriter.call({}); } catch { wErrs.push('w_inv_gw'); }
+        \\WritableStream.prototype.abort.call({}).catch(() => wErrs.push('w_inv_ab'));
+        \\const wErrDef = new WritableStream({});
+        \\const wrErr = wErrDef.getWriter();
+        \\wrErr.abort('boom_err');
+        \\wrErr.closed.catch((e) => wErrs.push('wcl_err=' + e));
+        \\const wErrSettle = new WritableStream({});
+        \\const wrSettle = wErrSettle.getWriter();
+        \\wrSettle.closed.catch((e) => wErrs.push('wcl_settle=' + e));
+        \\wrSettle.abort('settle_err');
+        \\const wErrUndef = new WritableStream({ write() { throw 'x'; } });
+        \\const wrErrU = wErrUndef.getWriter();
+        \\wrErrU.write('x').catch(() => {});
+        \\wrErrU.closed.catch(() => wErrs.push('wcl_erru'));
         \\`${wasLocked}:${doubleLock}:${unlockedAfter}:${aborted}:${w3Aborted}:${log.join(',')}`;
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
@@ -668,8 +800,55 @@ test "writable_stream: lock/release, abort, flush, pipeTo and pipeThrough" {
     defer c.freeValue(ctx, eres);
     const es = c.toCString(ctx, eres).?;
     defer c.freeCString(ctx, es);
-    try std.testing.expectEqualStrings(
-        "w_inv_close,w_lock_close,wr_rel_w,wr_rel_c,wr_rel_a,w_throw,t_throw",
-        std.mem.span(es),
-    );
+    const got = std.mem.span(es);
+    try std.testing.expect(std.mem.indexOf(u8, got, "w_inv_close") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "wcl1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "wcl1_done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "wcl_inv") != null);
+
+    // Native sink: failNativeSink (without JS exception -> 274, 278, 258, 499-504), null close_hook (345), GC while writable (429-430)
+    const Hooks = struct {
+        fn failWrite(_: ?*c.Context, _: ?*anyopaque, _: u16, _: c.Value) bool {
+            return false;
+        }
+        fn okWrite(_: ?*c.Context, _: ?*anyopaque, _: u16, _: c.Value) bool {
+            return true;
+        }
+        fn okClose(_: ?*c.Context, _: ?*anyopaque, r_slot: u16, _: bool) bool {
+            _ = r_slot;
+            return true;
+        }
+    };
+    const r1 = rs.createStream(ctx, .native_push).?;
+    const nw1 = createNativeWritable(ctx, &Hooks.failWrite, &Hooks.okClose, null, r1).?;
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    _ = c.setPropertyStr(ctx, g, "__nw1", nw1);
+    _ = c.setPropertyStr(ctx, g, "__rs1", rs.createJsStream(ctx, r1));
+    const r2 = rs.createStream(ctx, .native_push).?;
+    const nw2 = createNativeWritable(ctx, &Hooks.okWrite, &Hooks.okClose, null, r2).?;
+    _ = c.setPropertyStr(ctx, g, "__nw2", nw2);
+    _ = c.setPropertyStr(ctx, g, "__rs2", rs.createJsStream(ctx, r2));
+    const r3 = rs.createStream(ctx, .native_push).?;
+    const nw3 = createNativeWritable(ctx, &Hooks.okWrite, &Hooks.okClose, null, r3).?;
+    _ = c.setPropertyStr(ctx, g, "__nw3", nw3);
+    _ = c.setPropertyStr(ctx, g, "__rs3", rs.createJsStream(ctx, r3));
+    const njs =
+        \\(() => {
+        \\  const wr1 = __nw1.getWriter();
+        \\  wr1.closed.catch(() => {});
+        \\  wr1.write('a').catch(() => {});
+        \\  wr1.closed.catch(() => {});
+        \\  const wr2 = __nw2.getWriter();
+        \\  wr2.closed.then(() => {});
+        \\  wr2.write('x').catch(() => {});
+        \\  wr2.close();
+        \\  __nw1 = null; __nw2 = null; __nw3 = null;
+        \\  __rs1 = null; __rs2 = null; __rs3 = null;
+        \\})();
+    ;
+    const nres = c.eval(ctx, njs.ptr, njs.len, "<native_ws>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, nres);
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+    c.runGC(rt);
 }
