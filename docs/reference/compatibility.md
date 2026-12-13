@@ -14,7 +14,7 @@ This page is the gap list.
 
 Every global in `Object.getOwnPropertyNames(globalThis)`:
 
-**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
+**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `ErrorEvent` · `MessageEvent` · `CloseEvent` · `PromiseRejectionEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
 
 **Fairyfly:** `http` · `Router` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
 
@@ -98,7 +98,7 @@ These are the ones that bite during a port:
 | `atob` | Throws `TypeError: atob: invalid base64 input` |
 | `Headers.size` / `URLSearchParams.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` |
 | `Headers.getAll(name)` | Non-standard; returns `string[]` |
-| `TextDecoder` | Always lossy (`fatal: true` ignored); labels ignored — always UTF-8 |
+| `TextDecoder` | Supports UTF-8, UTF-16LE/BE, single-byte encodings, GBK/GB18030, ISO-2022-JP, `x-user-defined`, `fatal`, and `ignoreBOM` |
 | `performance.now()` | Origin is the **first call**, not navigation/start |
 | `process.exit(300)` | Clamps to `255`; `-5` → `0`; non-numeric → `0` |
 | Uncaught error format | `Error: TypeError: msg` + stack, exit `1` |

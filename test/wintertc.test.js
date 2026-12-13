@@ -61,7 +61,7 @@ const f = new File(["hello ", "world"], "greet.txt", {
   lastModified: 1700000000000,
 });
 check("File instanceof Blob & File", f instanceof File && f instanceof Blob);
-check("File metadata", f.name === "greet.txt" && f.lastModified === 1700000000000 && f.size === 11 && f.type === "text/plain");
+check("File metadata", f.name === "greet.txt" && f.lastModified === 1700000000000 && f.size === 11 && f.type === "text/plain; charset=utf-8");
 check("File text()", (await f.text()) === "hello world");
 const ab = await f.arrayBuffer();
 check("File arrayBuffer()", ab.byteLength === 11);
