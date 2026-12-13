@@ -45,6 +45,17 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             return error.ValidChanged;
         const n2 = te.decodeUtf8Lossy(dec, &out2);
         if (!std.mem.eql(u8, out2[0..n2], dec)) return error.NotIdempotent;
+
+        // Exercise multi-byte CJK DecoderState state machines under fuzzing.
+        if (events % 8 == 0) {
+            const encs = [_]@import("encoding_tables.zig").Encoding{
+                .gb18030, .euc_jp, .shift_jis, .big5, .euc_kr, .iso_2022_jp,
+            };
+            var st = te.DecoderState{ .encoding = encs[rand.intRangeLessThan(usize, 0, encs.len)] };
+            var list: std.ArrayList(u8) = .empty;
+            defer list.deinit(std.heap.smp_allocator);
+            st.decodeChunk(input, false, &list) catch {};
+        }
     }
 }
 

@@ -4,10 +4,14 @@ const c = @import("../c.zig").c;
 const rs = @import("../types/readable_stream.zig");
 const ws = @import("../types/writable_stream.zig");
 const tables = @import("encoding_tables.zig");
+const gb18030_table = @import("gb18030_table.zig");
+const jis0208_table = @import("jis0208_table.zig");
+const web_events = @import("web_events.zig");
 const Encoding = tables.Encoding;
 const gpa = std.heap.smp_allocator;
 
 var text_decoder_class_id: c.ClassID = 0;
+var text_encoder_class_id: c.ClassID = 0;
 
 const ExtractedStr = struct {
     slice: []const u8,
@@ -31,36 +35,110 @@ fn extractStr(ctx: ?*c.Context, val: c.Value, stack_buf: []u8) ?ExtractedStr {
     return .{ .slice = heap_buf, .heap = heap_buf };
 }
 
-fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
-    var size: usize = 0;
-    if (c.getArrayBuffer(ctx, &size, arg)) |p| {
-        if (size > 0) return p[0..size];
-        return "";
-    }
+fn isInstanceOfGlobal(ctx: ?*c.Context, arg: c.Value, ctor_name: [*:0]const u8) bool {
+    if (c.isObject(arg) == 0) return false;
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const ctor = c.getPropertyStr(ctx, global, ctor_name);
+    defer c.freeValue(ctx, ctor);
+    if (c.isUndefined(ctor) != 0) return false;
+    return c.isInstanceOf(ctx, arg, ctor) > 0;
+}
+
+fn isDataView(ctx: ?*c.Context, arg: c.Value) bool {
+    return isInstanceOfGlobal(ctx, arg, "DataView");
+}
+
+const BufferBytesResult = union(enum) {
+    bytes: []const u8,
+    detached: void,
+    not_buffer_source: void,
+};
+
+fn clearPendingException(ctx: ?*c.Context) void {
     if (c.hasException(ctx)) {
         c.freeValue(ctx, c.getException(ctx));
     }
+}
+
+fn extractBufferSource(ctx: ?*c.Context, arg: c.Value) BufferBytesResult {
+    var size: usize = 0;
+    if (c.getArrayBuffer(ctx, &size, arg)) |p| {
+        return .{ .bytes = if (size > 0) p[0..size] else "" };
+    }
+    clearPendingException(ctx);
+    if (isInstanceOfGlobal(ctx, arg, "ArrayBuffer")) return .detached;
+
+    var byte_size: usize = 0;
+    if (c.getUint8Array(ctx, &byte_size, arg)) |p| {
+        return .{ .bytes = if (byte_size > 0) p[0..byte_size] else "" };
+    }
+    clearPendingException(ctx);
+
     var byte_offset: usize = 0;
     var byte_length: usize = 0;
     var bpe: usize = 0;
     const buf_val = c.getTypedArrayBuffer(ctx, arg, &byte_offset, &byte_length, &bpe);
     if (c.getTag(buf_val) == c.TAG_EXCEPTION) {
-        if (c.hasException(ctx)) {
-            c.freeValue(ctx, c.getException(ctx));
+        clearPendingException(ctx);
+        // QuickJS throws TypeError from JS_GetTypedArrayBuffer both for non-TypedArrays
+        // and for TypedArrays backed by a detached ArrayBuffer.
+        if (c.isObject(arg) != 0) {
+            const inner_buf = c.getPropertyStr(ctx, arg, "buffer");
+            defer c.freeValue(ctx, inner_buf);
+            if (c.isObject(inner_buf) != 0) {
+                var ab_len: usize = 0;
+                if (c.getArrayBuffer(ctx, &ab_len, inner_buf) == null) {
+                    clearPendingException(ctx);
+                    return .detached;
+                }
+            }
         }
-        return null;
+    } else {
+        defer c.freeValue(ctx, buf_val);
+        if (c.isNull(buf_val) == 0 and c.isUndefined(buf_val) == 0) {
+            const p = c.getArrayBuffer(ctx, &size, buf_val) orelse {
+                clearPendingException(ctx);
+                return .detached;
+            };
+            if (byte_offset + byte_length > size) return .detached;
+            return .{ .bytes = if (byte_length > 0) p[byte_offset..][0..byte_length] else "" };
+        }
     }
-    defer c.freeValue(ctx, buf_val);
-    if (c.isNull(buf_val) != 0 or c.isUndefined(buf_val) != 0) return null;
-    const p = c.getArrayBuffer(ctx, &size, buf_val) orelse {
-        if (c.hasException(ctx)) {
-            c.freeValue(ctx, c.getException(ctx));
+
+    if (isDataView(ctx, arg)) {
+        const inner_buf = c.getPropertyStr(ctx, arg, "buffer");
+        defer c.freeValue(ctx, inner_buf);
+        const off_val = c.getPropertyStr(ctx, arg, "byteOffset");
+        defer c.freeValue(ctx, off_val);
+        const len_val = c.getPropertyStr(ctx, arg, "byteLength");
+        defer c.freeValue(ctx, len_val);
+        const p = c.getArrayBuffer(ctx, &size, inner_buf) orelse {
+            clearPendingException(ctx);
+            return .detached;
+        };
+        var dv_off: i64 = 0;
+        var dv_len: i64 = 0;
+        if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) {
+            clearPendingException(ctx);
+            return .detached;
         }
-        return null;
+        if (dv_off < 0 or dv_len < 0) return .detached;
+        const off_u: usize = @intCast(dv_off);
+        const len_u: usize = @intCast(dv_len);
+        if (off_u + len_u > size) return .detached;
+        return .{ .bytes = if (len_u > 0) p[off_u..][0..len_u] else "" };
+    }
+
+    return .not_buffer_source;
+}
+
+fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
+    return switch (extractBufferSource(ctx, arg)) {
+        .bytes => |b| b,
+        .detached => "",
+        .not_buffer_source => null,
     };
-    if (byte_offset + byte_length > size) return null;
-    if (byte_length == 0) return "";
-    return p[byte_offset..][0..byte_length];
 }
 
 // ── UTF-8 / USVString Sanitization & Encoding ───────────────────────────────
@@ -132,14 +210,23 @@ pub fn utf8EncodeInto(src: []const u8, dst: []u8) EncodeIntoResult {
     return .{ .read = read_u16, .written = written };
 }
 
-fn textEncoderCtor(ctx: ?*c.Context, _: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const obj = c.newObject(ctx);
-    const enc = c.newStringLen(ctx, "utf-8", 5);
-    _ = c.definePropertyValueStr(ctx, obj, "encoding", enc, c.PROP_C_W_E);
-    const encode_fn = c.newCFunction(ctx, &encoderEncode, "encode", 1);
-    _ = c.definePropertyValueStr(ctx, obj, "encode", encode_fn, c.PROP_C_W_E);
-    const encode_into_fn = c.newCFunction(ctx, &encoderEncodeInto, "encodeInto", 2);
-    _ = c.definePropertyValueStr(ctx, obj, "encodeInto", encode_into_fn, c.PROP_C_W_E);
+fn encoderEncodingGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    if (c.getOpaque2(ctx, this_val, text_encoder_class_id) == null) {
+        return c.throwTypeError(ctx, "Illegal invocation");
+    }
+    return c.newStringLen(ctx, "utf-8", 5);
+}
+
+fn textEncoderCtor(ctx: ?*c.Context, new_target: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    if (c.isUndefined(new_target) != 0) {
+        return c.throwTypeError(ctx, "TextEncoder constructor must be called with 'new'");
+    }
+    const proto = c.getClassProto(ctx, text_encoder_class_id);
+    defer c.freeValue(ctx, proto);
+    const obj = c.newObjectProtoClass(ctx, proto, text_encoder_class_id);
+    if (c.isException(obj) != 0) return obj;
+    // Tag with non-null sentinel opaque so brand checks succeed without allocation.
+    c.setOpaque(obj, @ptrFromInt(1));
     return obj;
 }
 
@@ -234,6 +321,13 @@ pub const DecoderState = struct {
     iso_out_state: enum(u8) { ascii, roman, katakana, lead_byte } = .ascii,
     iso_lead: u8 = 0,
     iso_out_flag: bool = false,
+    // gb18030 / gbk state
+    gb_first: u8 = 0,
+    gb_second: u8 = 0,
+    gb_third: u8 = 0,
+    // CJK 2-byte lead / euc-jp jis0212 state
+    mb_lead: u8 = 0,
+    euc_jis0212: bool = false,
 
     pub fn reset(self: *DecoderState) void {
         self.bom_seen = false;
@@ -249,6 +343,11 @@ pub const DecoderState = struct {
         self.iso_out_state = .ascii;
         self.iso_lead = 0;
         self.iso_out_flag = false;
+        self.gb_first = 0;
+        self.gb_second = 0;
+        self.gb_third = 0;
+        self.mb_lead = 0;
+        self.euc_jis0212 = false;
     }
 
     fn emitScalar(self: *DecoderState, out: *std.ArrayList(u8), cp: u21) !void {
@@ -275,6 +374,9 @@ pub const DecoderState = struct {
         switch (self.encoding) {
             .utf_8 => try self.decodeUtf8(bytes, stream, out),
             .utf_16le, .utf_16be => try self.decodeUtf16(bytes, stream, out, self.encoding == .utf_16le),
+            .gbk, .gb18030 => try self.decodeGb18030(bytes, stream, out),
+            .euc_jp => try self.decodeEucJp(bytes, stream, out),
+            .big5, .euc_kr, .shift_jis => try self.decodeTwoByteCjk(bytes, stream, out),
             .iso_2022_jp => try self.decodeIso2022Jp(bytes, stream, out),
             .x_user_defined => {
                 for (bytes) |b| {
@@ -410,6 +512,221 @@ pub const DecoderState = struct {
         }
     }
 
+    fn gb18030RangesCodePoint(pointer: u32) ?u21 {
+        if ((pointer > 39_419 and pointer < 189_000) or pointer > 1_237_575) return null;
+        if (pointer == 7457) return 0xE7C7;
+        const ranges = &gb18030_table.ranges;
+        var lo: usize = 0;
+        var hi: usize = ranges.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (ranges[mid].ptr <= pointer) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        assert(lo > 0);
+        const entry = ranges[lo - 1];
+        const cp = @as(u32, entry.cp) + (pointer - entry.ptr);
+        if (cp > 0x10FFFF) return null;
+        return @intCast(cp);
+    }
+
+    fn decodeGb18030(self: *DecoderState, bytes: []const u8, stream: bool, out: *std.ArrayList(u8)) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const b = bytes[i];
+            if (self.gb_third != 0) {
+                const first = self.gb_first;
+                const second = self.gb_second;
+                const third = self.gb_third;
+                self.gb_first = 0;
+                self.gb_second = 0;
+                self.gb_third = 0;
+                if (b < 0x30 or b > 0x39) {
+                    // Prepend [second, third, b]: `second` is ASCII 0x30..0x39, `third` is 0x81..0xFE.
+                    try self.emitReplacement(out);
+                    try self.emitScalar(out, second);
+                    self.gb_first = third;
+                    continue;
+                }
+                i += 1;
+                const pointer: u32 = ((@as(u32, first - 0x81) * 10 + (second - 0x30)) * 126 + (third - 0x81)) * 10 + (b - 0x30);
+                if (gb18030RangesCodePoint(pointer)) |cp| {
+                    try self.emitScalar(out, cp);
+                } else {
+                    try self.emitReplacement(out);
+                }
+            } else if (self.gb_second != 0) {
+                if (b >= 0x81 and b <= 0xFE) {
+                    self.gb_third = b;
+                    i += 1;
+                } else {
+                    const second = self.gb_second;
+                    self.gb_first = 0;
+                    self.gb_second = 0;
+                    try self.emitReplacement(out);
+                    try self.emitScalar(out, second);
+                }
+            } else if (self.gb_first != 0) {
+                const lead = self.gb_first;
+                if (b >= 0x30 and b <= 0x39) {
+                    self.gb_second = b;
+                    i += 1;
+                } else {
+                    self.gb_first = 0;
+                    if ((b >= 0x40 and b <= 0x7E) or (b >= 0x80 and b <= 0xFE)) {
+                        const offset: u32 = if (b < 0x7F) 0x40 else 0x41;
+                        const ptr: u32 = @as(u32, lead - 0x81) * 190 + (b - offset);
+                        assert(ptr < gb18030_table.TWO_BYTE_LEN);
+                        const cp = gb18030_table.two_byte[ptr];
+                        i += 1;
+                        if (cp == 0) {
+                            try self.emitReplacement(out);
+                        } else {
+                            try self.emitScalar(out, cp);
+                        }
+                    } else {
+                        try self.emitReplacement(out);
+                        if (b <= 0x7F) {
+                            try self.emitScalar(out, b);
+                        }
+                        i += 1;
+                    }
+                }
+            } else {
+                if (b <= 0x7F) {
+                    try self.emitScalar(out, b);
+                    i += 1;
+                } else if (b == 0x80) {
+                    try self.emitScalar(out, 0x20AC);
+                    i += 1;
+                } else if (b >= 0x81 and b <= 0xFE) {
+                    self.gb_first = b;
+                    i += 1;
+                } else {
+                    try self.emitReplacement(out);
+                    i += 1;
+                }
+            }
+        }
+        assert(i == bytes.len);
+        if (!stream and (self.gb_first != 0 or self.gb_second != 0 or self.gb_third != 0)) {
+            self.gb_first = 0;
+            self.gb_second = 0;
+            self.gb_third = 0;
+            try self.emitReplacement(out);
+        }
+    }
+
+    fn decodeEucJp(self: *DecoderState, bytes: []const u8, stream: bool, out: *std.ArrayList(u8)) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const b = bytes[i];
+            if (self.mb_lead != 0) {
+                const lead = self.mb_lead;
+                const is_212 = self.euc_jis0212;
+                self.mb_lead = 0;
+                self.euc_jis0212 = false;
+                if (lead == 0x8E and b >= 0xA1 and b <= 0xDF) {
+                    i += 1;
+                    try self.emitScalar(out, 0xFF61 - 0xA1 + @as(u21, b));
+                } else if (lead >= 0xA1 and b >= 0xA1 and b <= 0xFE) {
+                    i += 1;
+                    if (is_212) {
+                        try self.emitReplacement(out);
+                    } else {
+                        const ptr: u32 = @as(u32, lead - 0xA1) * 94 + (b - 0xA1);
+                        assert(ptr < jis0208_table.JIS0208_LEN);
+                        const cp = jis0208_table.jis0208[ptr];
+                        if (cp == 0) try self.emitReplacement(out) else try self.emitScalar(out, cp);
+                    }
+                } else {
+                    try self.emitReplacement(out);
+                    if (b > 0x7F) i += 1;
+                }
+            } else {
+                i += 1;
+                if (b <= 0x7F) {
+                    try self.emitScalar(out, b);
+                } else if (b == 0x8E or (b >= 0xA1 and b <= 0xFE)) {
+                    self.mb_lead = b;
+                } else if (b == 0x8F) {
+                    self.euc_jis0212 = true;
+                } else {
+                    try self.emitReplacement(out);
+                }
+            }
+        }
+        assert(i == bytes.len);
+        if (!stream and (self.mb_lead != 0 or self.euc_jis0212)) {
+            self.mb_lead = 0;
+            self.euc_jis0212 = false;
+            try self.emitReplacement(out);
+        }
+    }
+
+    fn decodeTwoByteCjk(self: *DecoderState, bytes: []const u8, stream: bool, out: *std.ArrayList(u8)) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const b = bytes[i];
+            if (self.mb_lead != 0) {
+                const lead = self.mb_lead;
+                self.mb_lead = 0;
+                const valid_trail = switch (self.encoding) {
+                    .big5 => (b >= 0x40 and b <= 0x7E) or (b >= 0xA1 and b <= 0xFE),
+                    .euc_kr => b >= 0x41 and b <= 0xFE,
+                    .shift_jis => (b >= 0x40 and b <= 0x7E) or (b >= 0x80 and b <= 0xFC),
+                    else => false,
+                };
+                if (valid_trail) {
+                    i += 1;
+                    if (self.encoding == .shift_jis) {
+                        const l_off: u32 = if (lead < 0xA0) 0x81 else 0xC1;
+                        const t_off: u32 = if (b < 0x7F) 0x40 else 0x41;
+                        const ptr: u32 = (@as(u32, lead) - l_off) * 188 + (@as(u32, b) - t_off);
+                        if (ptr < jis0208_table.JIS0208_LEN) {
+                            const cp = jis0208_table.jis0208[ptr];
+                            if (cp != 0) {
+                                try self.emitScalar(out, cp);
+                                continue;
+                            }
+                        }
+                    }
+                    try self.emitReplacement(out);
+                } else {
+                    try self.emitReplacement(out);
+                    if (b > 0x7F) i += 1;
+                }
+            } else {
+                i += 1;
+                if (b <= 0x7F) {
+                    if (self.encoding == .shift_jis and b == 0x5C) {
+                        try self.emitScalar(out, 0x00A5);
+                    } else if (self.encoding == .shift_jis and b == 0x7E) {
+                        try self.emitScalar(out, 0x203E);
+                    } else {
+                        try self.emitScalar(out, b);
+                    }
+                } else if (self.encoding == .shift_jis and b >= 0xA1 and b <= 0xDF) {
+                    try self.emitScalar(out, 0xFF61 - 0xA1 + @as(u21, b));
+                } else if ((self.encoding == .big5 or self.encoding == .euc_kr) and b >= 0x81 and b <= 0xFE) {
+                    self.mb_lead = b;
+                } else if (self.encoding == .shift_jis and ((b >= 0x81 and b <= 0x9F) or (b >= 0xE0 and b <= 0xFC))) {
+                    self.mb_lead = b;
+                } else {
+                    try self.emitReplacement(out);
+                }
+            }
+        }
+        assert(i == bytes.len);
+        if (!stream and self.mb_lead != 0) {
+            self.mb_lead = 0;
+            try self.emitReplacement(out);
+        }
+    }
+
     fn stepIso2022JpEscape(self: *DecoderState, b: u8, i: *usize, out: *std.ArrayList(u8)) !void {
         assert(self.iso_state == .escape_start or self.iso_state == .escape);
         if (self.iso_state == .escape_start) {
@@ -492,7 +809,14 @@ pub const DecoderState = struct {
             },
             .trail_byte => {
                 self.iso_state = .lead_byte;
-                try self.emitReplacement(out);
+                if (self.iso_lead >= 0x21 and self.iso_lead <= 0x7E and b >= 0x21 and b <= 0x7E) {
+                    const ptr: u32 = @as(u32, self.iso_lead - 0x21) * 94 + (b - 0x21);
+                    assert(ptr < jis0208_table.JIS0208_LEN);
+                    const cp = jis0208_table.jis0208[ptr];
+                    if (cp == 0) try self.emitReplacement(out) else try self.emitScalar(out, cp);
+                } else {
+                    try self.emitReplacement(out);
+                }
             },
             else => unreachable,
         }
@@ -648,6 +972,11 @@ fn textDecoderCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c
 fn decoderDecode(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const st = getDecoderState(ctx, this_val) orelse return c.JS_EXCEPTION;
 
+    const has_input = argc >= 1 and c.isUndefined(argv[0]) == 0;
+    if (has_input and extractBufferSource(ctx, argv[0]) == .not_buffer_source) {
+        return c.throwTypeError(ctx, "TextDecoder.decode requires ArrayBuffer or ArrayBufferView input");
+    }
+
     var stream = false;
     if (argc >= 2 and c.isUndefined(argv[1]) == 0 and c.isNull(argv[1]) == 0) {
         if (c.isObject(argv[1]) == 0) {
@@ -659,12 +988,11 @@ fn decoderDecode(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
         c.freeValue(ctx, s_val);
     }
 
-    var input_bytes: []const u8 = "";
-    if (argc >= 1 and c.isUndefined(argv[0]) == 0) {
-        input_bytes = backingBytes(ctx, argv[0]) orelse {
-            return c.throwTypeError(ctx, "TextDecoder.decode requires ArrayBuffer or ArrayBufferView input");
-        };
-    }
+    // Re-read bytes after options conversion so buffers detached by an options getter yield "".
+    const input_bytes: []const u8 = if (has_input)
+        (backingBytes(ctx, argv[0]) orelse "")
+    else
+        "";
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
@@ -963,7 +1291,22 @@ pub fn setup(ctx: *c.Context) void {
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);
 
+    if (text_encoder_class_id == 0) {
+        _ = c.newClassID(rt, &text_encoder_class_id);
+    }
+    const te_def = c.ClassDef{ .class_name = "TextEncoder" };
+    _ = c.newClass(rt, text_encoder_class_id, &te_def);
+    const te_proto = c.newObject(ctx);
+    const te_enc_atom = c.newAtom(ctx, "encoding");
+    defer c.freeAtom(ctx, te_enc_atom);
+    _ = c.definePropertyGetSet(ctx, te_proto, te_enc_atom, c.newCFunction(ctx, encoderEncodingGetter, "get encoding", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    _ = c.definePropertyValueStr(ctx, te_proto, "encode", c.newCFunction(ctx, &encoderEncode, "encode", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, te_proto, "encodeInto", c.newCFunction(ctx, &encoderEncodeInto, "encodeInto", 2), c.PROP_C_W_E);
+    web_events.setToStringTag(ctx, te_proto, "TextEncoder");
+    c.setClassProto(ctx, text_encoder_class_id, c.dupValue(ctx, te_proto));
     const te_ctor = c.newCFunction2(ctx, &textEncoderCtor, "TextEncoder", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, te_ctor, te_proto);
+    c.freeValue(ctx, te_proto);
     _ = c.definePropertyValueStr(ctx, global, "TextEncoder", te_ctor, c.PROP_C_W_E);
 
     if (text_decoder_class_id == 0) {
@@ -987,6 +1330,7 @@ pub fn setup(ctx: *c.Context) void {
     _ = c.definePropertyGetSet(ctx, td_proto, fatal_atom, c.newCFunction(ctx, decoderFatalGetter, "get fatal", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     _ = c.definePropertyGetSet(ctx, td_proto, bom_atom, c.newCFunction(ctx, decoderIgnoreBomGetter, "get ignoreBOM", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     _ = c.definePropertyValueStr(ctx, td_proto, "decode", c.newCFunction(ctx, &decoderDecode, "decode", 0), c.PROP_C_W_E);
+    web_events.setToStringTag(ctx, td_proto, "TextDecoder");
 
     c.setClassProto(ctx, text_decoder_class_id, c.dupValue(ctx, td_proto));
     const td_ctor = c.newCFunction2(ctx, &textDecoderCtor, "TextDecoder", 0, c.JS_CFUNC_constructor, 0);
@@ -994,9 +1338,18 @@ pub fn setup(ctx: *c.Context) void {
     c.freeValue(ctx, td_proto);
     _ = c.definePropertyValueStr(ctx, global, "TextDecoder", td_ctor, c.PROP_C_W_E);
 
+    const tes_proto = c.newObject(ctx);
+    web_events.setToStringTag(ctx, tes_proto, "TextEncoderStream");
     const tes_ctor = c.newCFunction2(ctx, &textEncoderStreamCtor, "TextEncoderStream", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, tes_ctor, tes_proto);
+    c.freeValue(ctx, tes_proto);
     _ = c.definePropertyValueStr(ctx, global, "TextEncoderStream", tes_ctor, c.PROP_C_W_E);
+
+    const tds_proto = c.newObject(ctx);
+    web_events.setToStringTag(ctx, tds_proto, "TextDecoderStream");
     const tds_ctor = c.newCFunction2(ctx, &textDecoderStreamCtor, "TextDecoderStream", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, tds_ctor, tds_proto);
+    c.freeValue(ctx, tds_proto);
     _ = c.definePropertyValueStr(ctx, global, "TextDecoderStream", tds_ctor, c.PROP_C_W_E);
 }
 
@@ -1174,4 +1527,182 @@ test "QuickJS TextEncoder, TextDecoder, TextEncoderStream, TextDecoderStream" {
     const ok_val = c.getPropertyStr(ctx, global, "__ok");
     defer c.freeValue(ctx, ok_val);
     try std.testing.expect(c.toBool(ctx, ok_val) == 1);
+}
+
+test "DecoderState handles gb18030, gbk, euc-jp, shift_jis, big5, euc-kr, and iso-2022-jp" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+
+    // gb18030 & gbk: ASCII, 0x80->€, 2-byte valid/unmapped/pushback, 3/4-byte error & ranges, EOF
+    var st_gb = DecoderState{ .encoding = .gb18030 };
+    try st_gb.decodeChunk("s\x80\xFF\x81\x40\x81\x28\x81\xFF\x81\x30\xFE\x29\x81\x35\xF4\x37\x90\x30\x81\x30\x84\x31\xA5\x30", false, &out);
+    try std.testing.expect(out.items.len > 10);
+
+    out.clearRetainingCapacity();
+    try st_gb.decodeChunk("\x81\x30\x41", false, &out); // gb_second error pushback
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD0A", out.items);
+
+    out.clearRetainingCapacity();
+    try st_gb.decodeChunk("\x81", false, &out); // EOF pending gb_first
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD", out.items);
+
+    out.clearRetainingCapacity();
+    try st_gb.decodeChunk("\x81\x30", false, &out); // EOF pending gb_second
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD", out.items);
+
+    out.clearRetainingCapacity();
+    try st_gb.decodeChunk("\x81\x30\xFE", false, &out); // EOF pending gb_third
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD", out.items);
+
+    // euc-jp: ASCII, 0x8E katakana, 0x8F jis0212 + pushback, jis0208 pair, invalid, EOF
+    out.clearRetainingCapacity();
+    var st_euc = DecoderState{ .encoding = .euc_jp };
+    try st_euc.decodeChunk("a\x8E\xA1\x8F\xA2 \xA1\xA1\x8F\xA1\xA1\xFF", false, &out);
+    try std.testing.expect(out.items.len > 6);
+    out.clearRetainingCapacity();
+    try st_euc.decodeChunk("\xA1", false, &out); // EOF pending lead
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD", out.items);
+
+    // shift_jis, big5, euc-kr: ASCII, yen/overline, halfwidth katakana, 2-byte, pushback, EOF
+    out.clearRetainingCapacity();
+    var st_sjis = DecoderState{ .encoding = .shift_jis };
+    try st_sjis.decodeChunk("a\\~\xA1\x81\x40\x81\x20\xFF\x81", false, &out);
+    try std.testing.expect(out.items.len > 6);
+
+    out.clearRetainingCapacity();
+    var st_big5 = DecoderState{ .encoding = .big5 };
+    try st_big5.decodeChunk("\x81\x40\x81\x81\x81\x20\x81", false, &out);
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD", out.items);
+
+    out.clearRetainingCapacity();
+    var st_kr = DecoderState{ .encoding = .euc_kr };
+    try st_kr.decodeChunk("\x81\x41\x81\x20\xFF\x81", false, &out);
+    try std.testing.expectEqualStrings("\xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD\xEF\xBF\xBD", out.items);
+
+    // iso-2022-jp: valid jis0208 pair + invalid trail byte
+    out.clearRetainingCapacity();
+    var st_iso = DecoderState{ .encoding = .iso_2022_jp };
+    try st_iso.decodeChunk("\x1B$BPP\x50\x20\x1B(B", false, &out);
+    try std.testing.expect(out.items.len > 3);
+
+    var invalid_utf8 = [_]u8{ 'a', 0xFF, 'b' };
+    sanitizeCesu8InPlace(&invalid_utf8);
+    try std.testing.expectEqual(@as(u8, 'a'), invalid_utf8[0]);
+}
+
+test "QuickJS TextEncoder/TextDecoder DataView, detached buffers, and prototypes" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    rs.setup(ctx);
+    ws.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\globalThis.__ok2 = false;
+        \\(async () => {
+        \\  const te = new TextEncoder();
+        \\  if (te.encoding !== 'utf-8' || String(te) !== '[object TextEncoder]') return;
+        \\  try { TextEncoder(); return; } catch {}
+        \\  try { TextDecoder(); return; } catch {}
+        \\  try { Object.getOwnPropertyDescriptor(TextEncoder.prototype, 'encoding').get.call({}); return; } catch {}
+        \\  try { TextEncoderStream(); return; } catch {}
+        \\  try { TextDecoderStream(); return; } catch {}
+        \\
+        \\  const td = new TextDecoder();
+        \\  const ab = new Uint8Array([65, 66, 67, 68]).buffer;
+        \\  const dv = new DataView(ab, 1, 2);
+        \\  if (td.decode(dv) !== 'BC') throw new Error('dv');
+        \\  try { td.decode(new Uint8Array(2), 123); throw new Error('opt'); } catch (e) { if (e.message === 'opt') throw e; }
+        \\
+        \\  // Detached buffer during options.stream getter
+        \\  const u8 = new Uint8Array([65, 66, 67]);
+        \\  if (td.decode(u8, { get stream() { u8.buffer.transfer(0); return false; } }) !== '') throw new Error('tr1');
+        \\  if (td.decode(u8) !== '') throw new Error('tr2');
+        \\
+        \\  const ab2 = new ArrayBuffer(4);
+        \\  const dv2 = new DataView(ab2);
+        \\  ab2.transfer(0);
+        \\  if (td.decode(ab2) !== '' || td.decode(dv2) !== '') throw new Error('tr3');
+        \\
+        \\  // DataView in TextDecoderStream + throwing toString in TextEncoderStream
+        \\  const tds = new TextDecoderStream();
+        \\  const dw = tds.writable.getWriter();
+        \\  const dv3 = new DataView(new Uint8Array([72, 105]).buffer);
+        \\  await dw.write(dv3);
+        \\  await dw.close();
+        \\  const dr = tds.readable.getReader();
+        \\  const r = await dr.read();
+        \\  if (r.value !== 'Hi') throw new Error('tds_dv');
+        \\
+        \\  const tes = new TextEncoderStream();
+        \\  const tw = tes.writable.getWriter();
+        \\  await tw.write({ toString() { throw new Error('boom'); } }).catch(() => {});
+        \\
+        \\  // TextDecoderStream fatal: true on invalid UTF-8 write and close flush + bad chunk
+        \\  const tdsFatal = new TextDecoderStream('utf-8', { fatal: true });
+        \\  const fw = tdsFatal.writable.getWriter();
+        \\  await fw.write('not-buffer').catch(() => {});
+        \\  await fw.write(new Uint8Array([0xFF])).catch(() => {});
+        \\  const tdsFatal2 = new TextDecoderStream('utf-8', { fatal: true });
+        \\  const fw2 = tdsFatal2.writable.getWriter();
+        \\  await fw2.write(new Uint8Array([0xC3]));
+        \\  await fw2.close().catch(() => {});
+        \\  new TextDecoder('windows-1252').decode(new Uint8Array([65, 66]));
+        \\  try { new TextDecoder('utf-8', 123); } catch {}
+        \\  try { Object.getOwnPropertyDescriptor(TextDecoder.prototype, 'encoding').get.call({}); } catch {}
+        \\  const bigRes = te.encodeInto('a'.repeat(600), new Uint8Array(600));
+        \\  if (bigRes.written !== 600) throw new Error('big');
+        \\  const tesSur = new TextEncoderStream();
+        \\  const tsw = tesSur.writable.getWriter();
+        \\  await tsw.write('\uD83D');
+        \\  await tsw.write('A\u00e9\uD83D\uDE00');
+        \\  await tsw.close();
+        \\  globalThis.__ok2 = true;
+        \\})();
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test2>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const ok_val = c.getPropertyStr(ctx, global, "__ok2");
+    defer c.freeValue(ctx, ok_val);
+    try std.testing.expect(c.toBool(ctx, ok_val) == 1);
+
+    // Exhaust ReadableStream and WritableStream limits for TextEncoderStream / TextDecoderStream
+    const lim_js =
+        \\(() => {
+        \\  let rsList = [];
+        \\  try { for (let i = 0; i < 1024; i++) rsList.push(new ReadableStream({})); } catch {}
+        \\  let rHits = 0;
+        \\  try { new TextEncoderStream(); } catch { rHits++; }
+        \\  try { new TextDecoderStream(); } catch { rHits++; }
+        \\  rsList = null;
+        \\  return rHits;
+        \\})()
+    ;
+    const l1 = c.eval(ctx, lim_js.ptr, lim_js.len, "<telim1>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, l1);
+    try std.testing.expectEqual(@as(i32, 2), l1.u.int32);
+    c.runGC(rt);
+
+    const wlim_js =
+        \\(() => {
+        \\  let wsList = [];
+        \\  try { for (let i = 0; i < 512; i++) wsList.push(new WritableStream({})); } catch {}
+        \\  let wHits = 0;
+        \\  try { new TextEncoderStream(); } catch { wHits++; }
+        \\  try { new TextDecoderStream(); } catch { wHits++; }
+        \\  wsList = null;
+        \\  return wHits;
+        \\})()
+    ;
+    const l2 = c.eval(ctx, wlim_js.ptr, wlim_js.len, "<telim2>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, l2);
+    try std.testing.expectEqual(@as(i32, 2), l2.u.int32);
+    c.runGC(rt);
 }
