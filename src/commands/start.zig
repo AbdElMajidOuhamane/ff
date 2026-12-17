@@ -6,6 +6,7 @@ const tls_server = @import("../net/tls_server.zig");
 const http_native = @import("../net/http_native.zig");
 const tls = @import("../net/tls.zig");
 const sandbox = @import("../security/sandbox.zig");
+const limits = @import("../util/limits.zig");
 
 fn envSlice(name: [:0]const u8) ?[]const u8 {
     const v = std.c.getenv(name.ptr) orelse return null;
@@ -93,6 +94,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         runtime.deinitEventLoop();
         runtime.deinit();
     }
+    if (limits.get().sandbox) _ = try runtime.ensureEventLoop();
     sandbox.applyIfRequested();
     cli.step("starting {s}", .{main_name});
     if (!runtime.evalModule(source, main_name_z)) microtasks.had_error = true;

@@ -193,6 +193,14 @@ fn parentWatchdog(parent: std.posix.pid_t) void {
     }
 }
 
+fn applySandboxIfRequested(runtime: *engine.Runtime) !void {
+    if (!limits.get().sandbox) return;
+    // Eagerly initialize libxev (io_uring_setup) before seccomp-bpf blocks
+    // io_uring_setup, so io_uring_enter stays allowed while new rings are blocked.
+    _ = try runtime.ensureEventLoop();
+    sandbox.applyIfRequested();
+}
+
 // Runs the event loop to quiescence, then exits 1 if anything threw —
 // a top-level throw, a rejected module promise, a failed job, or a
 // timer/microtask error. Previously every one of these exited 0.
@@ -252,7 +260,7 @@ fn run(init: std.process.Init) !void {
                                 if (bc_read == bc_size) {
                                     const runtime = try engine.Runtime.init(init.minimal.args);
                                     defer shutdownRuntime(runtime);
-                                    sandbox.applyIfRequested();
+                                    try applySandboxIfRequested(runtime);
                                     if (!runtime.evalBytecode(bc)) microtasks.had_error = true;
                                     runAndExit(runtime);
                                     return;
@@ -359,7 +367,7 @@ fn run(init: std.process.Init) !void {
             parseCaFlag(init);
             const runtime = try engine.Runtime.init(init.minimal.args);
             defer shutdownRuntime(runtime);
-            sandbox.applyIfRequested();
+            try applySandboxIfRequested(runtime);
             interrupt.enterJs(0, interrupt.monotonicNowMs());
             if (!runtime.eval(code, "<eval>")) microtasks.had_error = true;
             interrupt.leaveJs(0);
@@ -375,7 +383,7 @@ fn run(init: std.process.Init) !void {
             parseCaFlag(init);
             const runtime = try engine.Runtime.init(init.minimal.args);
             defer shutdownRuntime(runtime);
-            sandbox.applyIfRequested();
+            try applySandboxIfRequested(runtime);
             const allocator = std.heap.page_allocator;
             const buf = std.Io.Dir.cwd().readFileAllocOptions(
                 init.io,
