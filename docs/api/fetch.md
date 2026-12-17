@@ -218,6 +218,7 @@ h.size();              // header count
 |--------|-------------|
 | `get(name)` | Multi-values joined with `, ` (`; ` for `cookie`, first value only for `set-cookie`), or `null` |
 | `getAll(name)` | All values as an array |
+| `getSetCookie()` | All `set-cookie` header values as `string[]` |
 | `has(name)` | Presence check |
 | `set(name, value)` | Replace all values (uses swap-remove) |
 | `append(name, value)` | Add another value |

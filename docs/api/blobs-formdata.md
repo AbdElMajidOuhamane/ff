@@ -44,6 +44,7 @@ const b2 = new Blob(["<svg/>"], { type: "image/svg+xml" });
 | `type` | MIME type string (property, `""` when unknown) |
 | `slice(start?, end?, type?)` | New `Blob` windowed over the bytes |
 | `stream()` | `ReadableStream` yielding the blob's bytes as a `Uint8Array` chunk |
+| `textStream()` | `ReadableStream` yielding the blob's UTF-8 decoded text as a string chunk (strips a leading UTF-8 BOM, replaces invalid sequences with `U+FFFD`) |
 | `text()` | `Promise<string>` — decode as UTF-8 (strips a leading UTF-8 BOM) |
 | `arrayBuffer()` | `Promise<ArrayBuffer>` |
 | `bytes()` | `Promise<Uint8Array>` |

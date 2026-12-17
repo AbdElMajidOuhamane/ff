@@ -40,9 +40,11 @@ new DOMException(message?, name?)
 | `toString()` | `() → string` | `"<name>: <message>"` (or just the name when the message is empty) |
 
 `DOMException` inherits from `Error`, so `e instanceof DOMException` and
-`e instanceof Error` are both true. Unknown names are accepted with `code: 0`;
-`DOMStringSizeError`, `NoDataAllowedError`, and `ValidationError` also report
-`code: 0`.
+`e instanceof Error` are both true. `name`, `message`, and `code` are
+brand-checked prototype getters (calling them on a non-`DOMException` receiver
+throws `TypeError: Illegal invocation`). Unknown names are accepted with
+`code: 0`; `DOMStringSizeError`, `NoDataAllowedError`, and `ValidationError`
+also report `code: 0` on instances.
 
 ```js
 const e = new DOMException("operation aborted", "AbortError");
@@ -53,11 +55,15 @@ e instanceof Error; // true
 
 ### Legacy code constants
 
-Every recognised name has a matching constant on both the constructor and the
-prototype: `DOMException.INDEX_SIZE_ERR === 1`, `HIERARCHY_REQUEST_ERR === 3`,
+Every recognised name has a matching legacy constant on both the constructor and
+the prototype: `DOMException.INDEX_SIZE_ERR === 1`, `HIERARCHY_REQUEST_ERR === 3`,
 `NOT_FOUND_ERR === 8`, `INVALID_STATE_ERR === 11`, `SYNTAX_ERR === 12`,
 `SECURITY_ERR === 18`, `NETWORK_ERR === 19`, `ABORT_ERR === 20`,
-`TIMEOUT_ERR === 23`, `DATA_CLONE_ERR === 25`, and so on.
+`TIMEOUT_ERR === 23`, `DATA_CLONE_ERR === 25`, and so on. Note that the
+constructor/prototype constants `DOMSTRING_SIZE_ERR` (`2`),
+`NO_DATA_ALLOWED_ERR` (`6`), and `VALIDATION_ERR` (`16`) retain their
+historical numeric values even though `instance.code` returns `0` for those
+three names.
 
 | Name | Code | Name | Code |
 |---|---|---|---|
@@ -121,7 +127,7 @@ Phase constants are available on the constructor and prototype:
 |---|---|---|
 | `new CustomEvent(type, init?)` | `detail` (default `null`) | `type` |
 | `new ErrorEvent(type, init?)` | `message` (`""`), `filename` (`""`), `lineno` (`0`), `colno` (`0`), `error` (`undefined`) | `type` |
-| `new MessageEvent(type, init?)` | `data` (`null`), `origin` (`""`), `lastEventId` (`""`), `source` (`null`), `ports` (`[]`) | `type` |
+| `new MessageEvent(type, init?)` | `data` (`null`), `origin` (`""`), `lastEventId` (`""`), `source` (`null`), `ports` (always `[]`; `init.ports` is ignored) | `type` |
 | `new CloseEvent(type, init?)` | `reason` (`""`), `code` (`0`, masked to 16 bits), `wasClean` (`false`) | `type` |
 | `new PromiseRejectionEvent(type, init)` | `promise`, `reason` | `type` and an object `init` |
 

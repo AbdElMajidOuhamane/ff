@@ -38,7 +38,7 @@ Every command that starts a JS runtime accepts the flags: `ff <file>`,
 | `--deny-write=<paths>` | explicitly deny file paths even when covered by `--allow-write` (`=<paths>` required) | paths |
 | `--deny-net=<hosts>` | explicitly block hosts/ports even when `--allow-net` is active (`=<hosts>` required) | `host`, `host:port`, `*.domain` |
 | `--deny-private-net` | deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS resolution across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres `sql`, `Redis`, and `S3Client` | none — bare only |
-| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes | none — bare only |
+| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes (enforced in `ff <file>`, `ff -e`, `ff start`, `--standalone`, and `ff --watch`; not applied in `ff test` or `ff repl`) | none — bare only |
 
 Rules:
 
@@ -108,8 +108,8 @@ Rules:
   it does not throw.
 - The runtime still reads its own CLI/runtime configuration (`FF_ECHO`,
   `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`,
-  `FF_WALL_TIMEOUT`, `FF_WATCH_PARENT`, `NO_COLOR`, and proxy env vars) outside `--allow-env`.
-  That does not expose those keys in JavaScript `process.env`.
+  `FF_WALL_TIMEOUT`, `FF_WATCH_PARENT`, `NO_COLOR`, `REDIS_URL`, and proxy env vars) outside `--allow-env`.
+  That does not expose those keys in JavaScript `process.env`. (`REDIS_URL` is used as the default URL when `new Redis()` or the global `redis` client is constructed with no argument, falling back to `redis://127.0.0.1:6379`.)
 
 ## Run scopes
 

@@ -68,7 +68,7 @@ launch command grants it with a `--allow-*` flag.
 | `--deny-write=<paths>` | Explicitly deny file paths even when covered by `--allow-write`; scope `=<paths>` is required (e.g. `--deny-write=./secrets`) |
 | `--deny-net=<hosts>` | Explicitly block hosts/ports even when `--allow-net` is active; scope `=<hosts>` is required (e.g. `--deny-net=169.254.169.254`) |
 | `--deny-private-net` | Deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres, Redis, and `S3Client` (bare flag only) |
-| `--simple-sandbox` | Enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf blocking `io_uring_setup`/`io_uring_register`/`execve`/`ptrace`/`mount`/`bpf`/module syscalls while keeping `io_uring_enter` allowed); fails closed on non-Linux OSes |
+| `--simple-sandbox` | Enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf blocking `io_uring_setup`/`io_uring_register`/`execve`/`ptrace`/`mount`/`bpf`/module syscalls while keeping `io_uring_enter` allowed); fails closed on non-Linux OSes. Applied in `ff <file>`, `ff -e`, `ff start`, `--standalone` binaries, and watched children (`ff --watch`), but not in `ff test` or `ff repl` |
 | `--env-file[=]<path>` | Load `.env` variables into `process.env` (max 2 MB, missing/unreadable files ignored, OS env wins, still gated by `--allow-env`) |
 | `--max-heap[=]<size>` | Set max JavaScript main heap size (`64MB` default, range `8MB`–`4GB`; overrides `FF_MAX_HEAP`) |
 | `--worker-heap[=]<size>` | Set per-worker JS heap size (`min(32MB, max-heap)` default, range `1MB`–`max-heap`) |
@@ -110,7 +110,7 @@ Scope rules:
 - `--allow-ffi` is bare only. `--allow-all` is trust-equivalent to full access;
   `run` and `ffi` can execute arbitrary code.
 
-Permission and runtime limit flags are parsed globally before command dispatch, so invalid flags abort every command. They are accepted by every runtime entrypoint — `ff <file>`, `ff -e`, `ff start`, `ff test`, `ff repl`, standalone binaries compiled with `--standalone`, and `ff --watch` (provided the flags follow `--watch` so the supervisor forwards them to the child). `ff compile` initializes QuickJS compile-only without executing user JS (so permissions do not gate compilation), while `ff imprint`, `ff fmt`, and `ff upgrade` do not start a JS runtime.
+Permission and runtime limit flags are parsed globally before command dispatch, so invalid flags abort every command. They are accepted by every runtime entrypoint — `ff <file>`, `ff -e`, `ff start`, `ff test`, `ff repl`, standalone binaries compiled with `--standalone`, and `ff --watch` (provided the flags follow `--watch` so the supervisor forwards them to the child), except `--simple-sandbox` which is only enforced in `ff <file>`, `ff -e`, `ff start`, `--standalone` binaries, and watched children (not `ff test` or `ff repl`). `ff compile` initializes QuickJS compile-only without executing user JS (so permissions do not gate compilation), while `ff imprint`, `ff fmt`, and `ff upgrade` do not start a JS runtime.
 
 A denied call throws before any I/O, job, promise, child, or socket is created:
 

@@ -189,8 +189,8 @@ ff client.js --allow-net=api.example.com:443
 
 | Member | Description |
 |--------|-------------|
-| `send(data)` | Send text (`string`, empty string `""` is silently ignored) or binary (`ArrayBuffer` / `Uint8Array`); throws `TypeError: WebSocket: send buffer full` if called before `OPEN` or when the send buffer is full |
-| `sendBinary(buf)` | Send bytes (`ArrayBuffer` / `Uint8Array`); throws `TypeError: WebSocket: send buffer full` if called before `OPEN` or when the send buffer is full |
+| `send(data)` | Send text (`string`, empty string `""` is silently ignored) or binary (`ArrayBuffer` / `Uint8Array` / any `TypedArray` or `ArrayBufferView`); throws `TypeError: WebSocket: send buffer full` if called before `OPEN` or when the send buffer is full; silent no-op after close |
+| `sendBinary(buf)` | Send bytes (`ArrayBuffer` / `Uint8Array` / any `TypedArray` or `ArrayBufferView`); throws `TypeError: WebSocket: send buffer full` if called before `OPEN` or when the send buffer is full; silent no-op after close |
 | `close(code?, reason?)` | Graceful close, e.g. `ws.close(1000, "done")` |
 | `readyState` | `0` connecting, `1` open, `2` closing, `3` closed |
 | `CONNECTING` / `OPEN` / `CLOSING` / `CLOSED` | Ready-state constants (`0`, `1`, `2`, `3`) on both the `WebSocket` constructor and instances |

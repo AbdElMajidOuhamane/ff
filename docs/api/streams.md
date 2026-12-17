@@ -144,7 +144,7 @@ const out = readable.pipeThrough(upper);
 - `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"` (`"zstd"` throws `TypeError`).
 - `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
 - Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression also caps buffered input at `64 MiB`.
-- `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid data rejects the write or close with `TypeError: DecompressionStream: invalid compressed data`.
+- `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid or truncated compressed data rejects on `close()` with `TypeError: DecompressionStream: invalid compressed data`, while trailing bytes written after a complete compressed stream reject `write()` with `TypeError: DecompressionStream: trailing data after end of compressed stream`.
 
 ## HTTP & `Response` integration
 
@@ -176,7 +176,8 @@ http.serve({ port: 3000 }, () => {
 
 | Area | Cap | When hit |
 |---|---|---|
-| Live streams | `1024` | Throws `TypeError: Max ReadableStreams exceeded` |
+| Live `ReadableStream`s | `1024` | `ReadableStream` throws `TypeError: Max ReadableStreams exceeded`; `TransformStream` / `CompressionStream` / `DecompressionStream` throw `RangeError: ReadableStream limit exceeded` |
+| Live `WritableStream`s | `512` | Throws `RangeError: WritableStream limit exceeded` |
 | Queue capacity per stream | `8` chunks | `controller.enqueue()` throws `TypeError: Stream queue full or stream not readable` |
 | Concurrent pending reads per stream | `4` | `reader.read()` throws `TypeError: Max concurrent reads exceeded` |
 | HTTP/1.1 write slice | `16352` bytes | Larger chunks slice across sequential writes |

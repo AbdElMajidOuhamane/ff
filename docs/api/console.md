@@ -97,7 +97,7 @@ console.log(JSON.stringify({ ok: true }, null, 2));  // use this instead
 ff app.js --max-log-bytes=1MB
 ```
 
-Caps total bytes written across all `console.*` calls (`0` = unlimited, up to `100MB`). Once exceeded, `console` prints `[console] log limit exceeded; further output suppressed` once and drops subsequent `console.*` output.
+Caps total bytes written across `console.log`/`info`/`debug`/`warn`/`error`/`slops`/`detail`/`redbal` (`0` = unlimited, up to `100MB`; `timeLog` and `timeEnd` bypass the cap). Once exceeded, `console` prints `[console] log limit exceeded; further output suppressed` once and drops subsequent capped `console.*` output.
 
 ## Gotchas
 

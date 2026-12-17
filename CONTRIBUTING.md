@@ -66,7 +66,7 @@ Straight from `.gitignore`:
 
 - Build artifacts: `zig-cache/`, `.zig-cache/`, `zig-out/`, `zig-pkg/`
 - Vendored sources: `vendor/` (fetch with `./scripts/fetch-vendors.sh`)
-- Built FFI fixture: `test/fixtures/libaddon_probe.so`
+- Built FFI fixture & coverage output: `test/fixtures/libaddon_probe.so`, `test/fixtures/libaddon_probe.dylib`, `kcov-output/`
 - Local playgrounds: `examples/`, `tests/` (the real suite is `test/`)
 - Bench scratch: everything under `bench/` (harness, temp outputs, results,
   logs, and `node_modules` under bench dirs never ship)
@@ -212,14 +212,22 @@ uncovered; if that noise dominates, use the Zig-aware fork
 ### Where things live
 
     src/
-      engine/    QuickJS bridge + runtime init
-      api/       globals: console, fs, process, crypto, url, fetch, websocket,
-                 sqlite, sql, ffi
-      net/       http_native (server), http2_server, pg_client, async_fetch, tls
+      engine/    QuickJS bridge + lazy API registry + interrupt handling
+      api/       globals: console, fs, process, permissions, crypto, url,
+                 fetch, sqlite, sql, redis, jwt, s3, schema, web_store,
+                 logger, router, websocket, udp, child_process, cron, stdio, ffi
+      net/       http_native (server), http2_server, pg_client, redis_client,
+                 async_fetch, tls, ws_client, ws_native, tcp_api, udp_native
       event/     loop, timers, microtasks (libxev underneath)
-      types/     Headers, Request, Response, Blob, FormData
+      types/     Headers, Request, Response, Blob, FormData, ReadableStream,
+                 WritableStream, PoolSlice
       worker/    worker threads, message_port, serialize
       commands/  CLI subcommands: init, imprint, sever, start, test, repl, ...
+      security/  permissions, deny, sandbox
+      util/      cli, limits, env_file, ts_strip, counting_allocator
+      modules/   ESM module loader & resolver
+      crypto/    bcrypt worker pool
+      testing/   fuzz harness
 
 ### Performance-sensitive changes
 

@@ -6,7 +6,7 @@ order: 16
 
 # TypeScript
 
-Fairyfly executes `.ts`, `.mts`, and `.cts` files directly with **no external transpiler or `node_modules` dependency**. Before passing source to QuickJS-ng, the runtime runs a single-pass, in-place type stripper ([`src/util/ts_strip.zig`](../../src/util/ts_strip.zig)) that blanks TypeScript-only syntax with ASCII spaces—preserving line and column numbers for stack traces.
+Fairyfly executes `.ts`, `.mts`, and `.cts` files directly with **no external transpiler or `node_modules` dependency**. Before passing source to QuickJS-ng, the runtime runs a single-pass, in-place type stripper (`src/util/ts_strip.zig`) that blanks TypeScript-only syntax with ASCII spaces—preserving line and column numbers for stack traces.
 
 ## Running `.ts` files
 

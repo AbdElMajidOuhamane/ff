@@ -248,7 +248,7 @@ For PostgreSQL, only `sslmode=verify-full` and `sslmode=disable` are supported. 
 
 ## Limits you will hit
 
-- Server requires TLS 1.2 minimum (BearSSL profile restricts server versions to TLS 1.2; TLS 1.0 and 1.1 are rejected).
+- Server supports TLS 1.2 only (BearSSL has no TLS 1.3; TLS 1.0 and 1.1 are rejected).
 - IP-literal TLS hosts (`https://127.0.0.1:...` / `wss://127.0.0.1:...`) fail closed: `std.crypto.tls.Client` matches DNS SANs, not IP SANs. Always dial TLS servers using a DNS hostname (e.g. `localhost`).
 - Custom CA bundles loaded via `--ca` or `FF_CA_FILE` are retained across client root bundle rescans and safe to configure before or after server initialization.
 - One listener is TLS-or-plain per `tls` block. No client-certificate auth.

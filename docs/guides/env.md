@@ -200,6 +200,8 @@ ff app.js \
   --allow-read=/etc/ssl/pg-ca.pem
 ```
 
+By contrast, the built-in Redis client (`new Redis()` or the global `redis` client when invoked with no argument) reads `REDIS_URL` directly from the OS environment outside `--allow-env`, falling back to `redis://127.0.0.1:6379` if unset. Like other runtime configuration variables, `REDIS_URL` is not exposed in `process.env` unless `--allow-env=REDIS_URL` is granted.
+
 ## Practical example: dev vs prod startup
 
 ```sh

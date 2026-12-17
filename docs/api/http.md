@@ -253,7 +253,7 @@ http.serve({ port: 3000 }, (url, method, body, headers) => {
   - `router.add(method, pattern, handler)` — registers a route (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, case-insensitive; any other string matches all methods) and returns `this`.
   - Shorthands: `get(pattern, handler)`, `post(...)`, `put(...)`, `delete(...)`, `patch(...)`, `all(...)` (chainable; use `add("HEAD", ...)` / `add("OPTIONS", ...)` for those methods).
   - `router.match(method, pathname)` — strips `?query`, matches with priority static > `:param` > `*wildcard` (bare `*` captures under key `"*"`), and returns `{ handler, params }` or `null`.
-  - Limits: `4096` nodes per router, `32` params per route, `64` segments per pattern, max `65535` bytes per segment (`RangeError` when exceeded).
+  - Limits: `4096` nodes per router and max `65535` bytes per segment (throws `RangeError` in `add()` when exceeded); `match()` silently caps at `64` path segments and `32` captured params (extra segments/params are omitted without throwing).
 - **`new URLPattern(patternOrInit)`**:
   - Accepts a pathname string or `{ pathname: string }`.
   - `pattern.test(input)` — accepts a pathname, full URL string, or `{ pathname }`; returns `boolean`.

@@ -8,7 +8,7 @@ order: 13
 
 The three objects shared by `fetch` and `http.serve`:
 
-- **`Request`** — an outbound request (or the inbound one, in a handler)
+- **`Request`** — an outbound request passed to `fetch()`
 - **`Response`** — what you return from a handler or get from `fetch`
 - **`Headers`** — a case-insensitive header collection
 
@@ -220,4 +220,4 @@ res.headers.forEach((v, k) => console.log(k, v));
 - [`fetch`](/docs/api/fetch) — using `Request` outbound
 - [HTTP Server](/docs/guides/http-server) — returning `Response`
 - [Blob and FormData](/docs/api/blobs-formdata) — `blob()` / `formData()`
-- [WebSocket](/docs/api/websocket) — the `101` response
+- [WebSocket](/docs/api/websocket) — automatic WebSocket upgrades on `http.serve`

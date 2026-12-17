@@ -122,7 +122,7 @@ sp.size;              // 3      ← getter property
 | `toString()` | `() → string` | `application/x-www-form-urlencoded` serialized string (` ` → `+`, non-unreserved → `%XX`) |
 | `entries()` / `keys()` / `values()` | `() → Iterator` | Return live `[object URLSearchParams Iterator]` iterators reflecting mutations during iteration |
 | `[Symbol.iterator]` | `() → Iterator` | Alias of `entries()` — `for (const [k, v] of sp)` works |
-| `forEach(fn)` | `((value, key, parent) => void)` | |
+| `forEach(fn, thisArg?)` | `((value, key, parent) => void, any?)` | |
 
 ### Live two-way sync with `URL`
 

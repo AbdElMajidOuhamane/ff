@@ -15,7 +15,7 @@ Pass the grants the tests need to the runner:
 
 ```sh
 ff test --allow-net=example.com:443
-ff test server-smoke --allow-net=0.0.0.0:3901,127.0.0.1:3901
+ff test/server-smoke.test.js --allow-net=0.0.0.0:3901,127.0.0.1:3901
 ff test --allow-all
 ```
 
@@ -47,7 +47,7 @@ For a server fixture that also fetches itself, grant both the listener and the
 client URL:
 
 ```sh
-ff test server-smoke --allow-net=0.0.0.0:3901,127.0.0.1:3901
+ff test/server-smoke.test.js --allow-net=0.0.0.0:3901,127.0.0.1:3901
 ```
 
 `0.0.0.0:3901` is the `http.serve` bind check; `127.0.0.1:3901` is the
@@ -185,7 +185,7 @@ done("fetch-smoke");
 ```
 
 ```sh
-ff test fetch-smoke --allow-net=example.com:443
+ff test/fetch-smoke.test.js --allow-net=example.com:443
 ```
 
 For a server fixture, serve on a fixed test port, hit it, then `done()` (which exits and closes the listener):

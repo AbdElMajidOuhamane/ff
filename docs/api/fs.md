@@ -13,10 +13,12 @@ File access through the `fs` global. Every operation has two forms: a
 a dedicated 4-thread pool, and **rejects with a real `Error`** (e.g.
 `message === "FileNotFound"`).
 
-Sync calls **never throw on I/O errors** — a missing file or bad path
-silently returns `undefined`. Guard with `fs.exists()`, or use the
-`*Async` form when you want the error. Permission denial is separate: it
-throws `PermissionDenied` before the operation runs.
+Sync calls return `undefined` on I/O errors without throwing at the call site,
+but currently set a pending native string exception (`FileNotFound`, `NotDir`,
+etc.) that can surface on a subsequent `import()` or async operation. Guard
+with `fs.exists()`, or use the `*Async` form when you want the error.
+Permission denial is separate: it throws `PermissionDenied` synchronously before
+the operation runs.
 
 ## Permissions
 
@@ -24,7 +26,7 @@ throws `PermissionDenied` before the operation runs.
 
 | Operations | Flag |
 |---|---|
-| `readFile`, `exists`, `readdir` (sync and async) | `--allow-read` |
+| `readFile`, `exists`, `readdir`, `glob` (sync and async) | `--allow-read` |
 | `writeFile`, `mkdir`, `rm` (sync and async) | `--allow-write` |
 
 ```sh
@@ -71,7 +73,7 @@ Creates the file when missing, overwrites when present. Parent directories must 
 
 `writeFile` and `writeFileAsync` take string data (UTF-8 text); non-string values such as `Uint8Array` or `ArrayBuffer` are coerced via `String()` rather than written as raw bytes.
 
-Writes are capped at **10 MiB** (`10 * 1024 * 1024` bytes). Passing data larger than 10 MiB writes nothing and currently returns `undefined` from synchronous `fs.writeFile` without throwing in JS (same `undefined` return as sync I/O errors), while `fs.writeFileAsync` throws `TypeError: fs.writeFileAsync: data exceeds the 10 MiB limit` synchronously before creating a Promise.
+Writes are capped at **10 MiB** (`10 * 1024 * 1024` bytes). Passing data larger than 10 MiB writes nothing and returns `undefined` from synchronous `fs.writeFile` without throwing at the call site (though it sets a pending native string exception), while `fs.writeFileAsync` throws `TypeError: fs.writeFileAsync: data exceeds the 10 MiB limit` synchronously before creating a Promise.
 
 ## Check existence
 
@@ -111,10 +113,12 @@ console.log(fs.readdir("."));
 Returns an array of names (files and directories), or `undefined` when
 the path is missing or not a directory. Needs `--allow-read` on the directory.
 
-> **Note:** Only call `fs.readdir()` on directories. Calling it on a file or
-> missing path currently sets a pending native error (`NotDir` / `FileNotFound`)
-> while returning `undefined`, which can surface on a subsequent `import()` or
-> async operation. Use `fs.glob()` when walking directory trees for files.
+> **Note:** Sync `fs` I/O failures (`readFile`, `writeFile` I/O errors and > 10 MiB
+> writes, `mkdir`, `rm`, and `readdir` on a file or missing path) all return
+> `undefined` without throwing at the call site, but currently set a pending
+> native string exception (e.g. `NotDir` / `FileNotFound`) that can surface on
+> a subsequent `import()` or async operation. Use `fs.glob()` when walking
+> directory trees for files.
 
 ## Glob matching (`fs.glob` / `fs.matchGlob`)
 
@@ -123,7 +127,7 @@ const matches = fs.glob("*.ts", "src");     // walks "src" (default ".")
 const ok = fs.matchGlob("src/**/*.ts", "src/api/fs.ts"); // true
 ```
 
-- `fs.glob(pattern, rootPath?)` — walks `rootPath` (default `"."`), requires `--allow-read` on `rootPath`, and returns an array of matching paths (capped at `100_000` results). Throws `TypeError` on missing pattern or unreadable directory, and `PermissionDenied` when read access is denied.
+- `fs.glob(pattern, rootPath?)` — walks `rootPath` (default `"."`), requires `--allow-read` on `rootPath`, and returns an array of matching **file** paths only (directories are skipped; capped at `100_000` results). Throws `TypeError` on missing pattern or unreadable directory, and `PermissionDenied` when read access is denied.
 - `fs.matchGlob(pattern, str)` — pure pattern match returning `boolean` (no permission flag required).
 
 ## Async variants
@@ -187,8 +191,8 @@ ff example.js --allow-read=. --allow-write=.
 
 - Max path is OS-dependent (`4096` bytes on Linux, `1024` bytes on macOS `PATH_MAX`).
 - Max read 10 MiB per call.
-- Max write 10 MiB per call — `fs.writeFileAsync` throws `TypeError` synchronously above 10 MiB; sync `fs.writeFile` currently writes nothing and returns `undefined` without throwing in JS.
+- Max write 10 MiB per call — `fs.writeFileAsync` throws `TypeError` synchronously above 10 MiB; sync `fs.writeFile` writes nothing and returns `undefined` without throwing at the call site (setting a pending native string exception).
 - Max **16 concurrent** `fs.*Async` calls in flight (backed by a 4-thread pool); submitting a 17th throws `OutOfMemory` synchronously.
-- Sync **I/O** failures (and > 10 MiB sync `writeFile`) return `undefined` — no exception is raised in JS, so a `try/catch` catches nothing (except `fs.readdir` on a non-directory or missing path, which leaves a pending `NotDir`/`FileNotFound` error). Permission denial throws `PermissionDenied` synchronously.
+- Sync **I/O** failures (`readFile`, `writeFile` I/O errors and > 10 MiB writes, `mkdir`, `rm`, and `readdir`) return `undefined` without throwing at the call site, so a `try/catch` catches nothing, though they currently leave a pending native string exception that can surface on a subsequent `import()` or async operation. Permission denial throws `PermissionDenied` synchronously.
 - Scope roots are fixed at launch; `process.chdir()` does not move them.
 - No file watching — poll with timers instead.

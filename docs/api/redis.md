@@ -89,4 +89,5 @@ If a pipelined command returns a Redis `-ERR`, its slot in the returned array is
 ## Limits
 
 - Pool size: defaults to `4` connections (`DEFAULT_POOL_CONNS`), max `16` (`MAX_POOL_CONNS`), up to `64` in-flight commands per connection (`MAX_INFLIGHT_PER_CONN`).
+- Read buffer cap: `RBUF_CAP_MAX = 256 KiB` per connection (both plaintext and TLS); replies larger than `256 KiB` fail the connection with `"read buffer full"` despite the higher RESP2 codec cap.
 - RESP2 caps: `MAX_DB = 15`, `MAX_ARRAY_LEN = 16_384`, `MAX_BULK_LEN = 16 MiB`, `MAX_DEPTH = 16`.

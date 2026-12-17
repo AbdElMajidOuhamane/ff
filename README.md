@@ -253,7 +253,7 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 │             redis, jwt, s3, schema, web_store,   │
 │             logger, router, websocket, udp,      │
 │             child_process, cron, stdio, ffi      │
-│   net/      http_native (512-slot SoA server),   │
+│   net/      http_native (SoA server, 512 slots default),│
 │             http2_server, pg_client, async_fetch,│
 │             tcp_api, ws_client, ws_native        │
 │   event/    loop, timers, microtasks             │
@@ -269,7 +269,7 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 └──────────────────────────────────────────────────┘
 ```
 
-**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; 512-slot Structure-of-Arrays (SoA) connection table with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
+**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; Structure-of-Arrays (SoA) connection table (512 slots by default, configurable up to 65534 via `--max-connections`; TLS/HTTP/2 capped at 512) with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
 
 ---
 

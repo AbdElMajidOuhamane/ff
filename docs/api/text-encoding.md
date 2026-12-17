@@ -55,7 +55,7 @@ new TextDecoder(label?, options?)
 
 - **UTF-8** (`"utf-8"`, `"utf8"`, `"unicode-1-1-utf-8"`, etc. — default)
 - **UTF-16LE / UTF-16BE** (`"utf-16le"`, `"utf-16"`, `"utf-16be"`)
-- **CJK multi-byte:** `"gb18030"`, `"gbk"`, `"euc-jp"`, `"shift_jis"`, `"big5"`, `"euc-kr"`, `"iso-2022-jp"`
+- **CJK multi-byte:** `"gb18030"`, `"gbk"`, `"euc-jp"`, `"shift_jis"`, `"big5"`, `"euc-kr"`, `"iso-2022-jp"` (note: `big5` and `euc-kr` recognize the label and 2-byte boundaries but currently emit `U+FFFD` — or throw `TypeError` with `fatal: true` — for non-ASCII 2-byte sequences as they have no lookup tables yet; `euc-jp` emits `U+FFFD` for `0x8F` JIS X 0212 sequences)
 - **`x-user-defined`**
 - **Single-byte encodings:** `"windows-1252"` (`"latin1"`, `"iso-8859-1"`, `"ascii"`), `"iso-8859-2"` through `"iso-8859-16"` (except the nonexistent `"iso-8859-12"`; `"iso-8859-9"` normalizes to `"windows-1254"`, and `"iso-8859-11"` / `"tis-620"` normalize to `"windows-874"`), `"windows-874"`, `"koi8-r"`, `"koi8-u"`, `"windows-1250"` through `"windows-1258"`, `"ibm866"`, `"macintosh"`, `"x-mac-cyrillic"`.
 

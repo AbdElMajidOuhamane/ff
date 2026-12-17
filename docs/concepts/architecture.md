@@ -95,9 +95,10 @@ the full inventory.
 
 ## Hot-path design
 
-- **SoA connection table** — 512 slots stored as parallel arrays with packed
-  2-byte flags (`ConnFlags` is a `packed struct(u16)`), so the hot loop
-  touches cache lines, not objects.
+- **SoA connection table** — 512 slots by default (configurable up to 65534 via
+  `--max-connections`; TLS/HTTP/2 connections remain capped at 512) stored as
+  parallel arrays with packed 2-byte flags (`ConnFlags` is a `packed struct(u16)`),
+  so the hot loop touches cache lines, not objects.
 - **Static per-slot buffers** — 4 KB request read buffer (spills to the
   heap up to 1 MB per request, retaining up to 64 KB per slot within a 64 MB
   global budget) and 64 KB response staging per connection (spills to the
@@ -127,7 +128,7 @@ To keep cold starts fast even with 27 built-in subsystems, `src/engine/lazy_api.
 
 ## Zero-Dep TypeScript Stripping
 
-Before passing `.ts` or `.mts` source to QuickJS-ng (in both `ff <file.ts>` and `ff compile`), `src/util/ts_strip.zig` performs a single-pass, in-place scan that blanks TypeScript-only syntax (`interface`, `type`, `import type`, `export type`/`interface`, type annotations, generics, `as`, `satisfies`, `?`, `!`) with ASCII spaces, preserving line and column numbers without an external transpiler.
+Before passing `.ts`, `.mts`, or `.cts` source to QuickJS-ng (in both `ff <file.ts>` and `ff compile`), `src/util/ts_strip.zig` performs a single-pass, in-place scan that blanks TypeScript-only syntax (`interface`, `type`, `import type`, `export type`/`interface`, type annotations, generics, `as`, `satisfies`, `?`, `!`) with ASCII spaces, preserving line and column numbers without an external transpiler.
 
 ## Build options
 
