@@ -231,23 +231,24 @@ curl -k https://localhost:8443/
 # hello over tls
 ```
 
-## TLS with PostgreSQL
+## TLS with PostgreSQL and Redis
 
-Fairyfly's BearSSL engine also secures database connections:
+Fairyfly's BearSSL engine also secures database and Redis connections:
 
 ```js
 const sql = new SQL("postgres://user:pass@db.example.com:5432/app?sslmode=verify-full&sslrootcert=ca.pem");
+const cache = new Redis("rediss://user:pass@redis.example.com:6379");
 ```
 
 ```sh
-ff app.js --allow-net=db.example.com:5432 --allow-read=ca.pem
+ff app.js --allow-net=db.example.com:5432,redis.example.com:6379 --allow-read=ca.pem
 ```
 
-Only `sslmode=verify-full` and `sslmode=disable` are supported. Full details: [Postgres API](/docs/api/postgres#tls--ssl-configuration).
+For PostgreSQL, only `sslmode=verify-full` and `sslmode=disable` are supported. Full details: [Postgres API](/docs/api/postgres#tls--ssl-configuration) and [Redis API](/docs/api/redis).
 
 ## Limits you will hit
 
-- Server requires TLS 1.2 minimum (BearSSL profile restricts server versions to TLS 1.2; TLS 1.0 and 1.1 are rejected).
+- Server supports TLS 1.2 only (BearSSL has no TLS 1.3; TLS 1.0 and 1.1 are rejected).
 - IP-literal TLS hosts (`https://127.0.0.1:...` / `wss://127.0.0.1:...`) fail closed: `std.crypto.tls.Client` matches DNS SANs, not IP SANs. Always dial TLS servers using a DNS hostname (e.g. `localhost`).
 - Custom CA bundles loaded via `--ca` or `FF_CA_FILE` are retained across client root bundle rescans and safe to configure before or after server initialization.
 - One listener is TLS-or-plain per `tls` block. No client-certificate auth.

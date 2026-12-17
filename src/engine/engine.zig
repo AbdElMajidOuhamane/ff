@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const ffcfg = @import("ffcfg");
 const qjs = @import("quickjs_shim.zig");
 const mod = @import("../modules/mod.zig");
 const EventLoop = @import("../event/loop.zig").EventLoop;
@@ -22,12 +23,16 @@ const http_native = @import("../net/http_native.zig");
 const async_fetch = @import("../net/async_fetch.zig");
 const ws_client = @import("../net/ws_client.zig");
 const text_encoding = @import("../api/text_encoding.zig");
+const json_native = @import("../api/json_native.zig");
+const binary_native = @import("../api/binary_native.zig");
 const formdata = @import("../types/formdata.zig");
 const blob = @import("../types/blob.zig");
 const sqlite_api = @import("../api/sqlite.zig");
 const worker_mod = @import("../worker/worker.zig");
 const sql_api = @import("../api/sql.zig");
 const pg_client = @import("../net/pg_client.zig");
+const redis_api = @import("../api/redis.zig");
+const redis_client = @import("../net/redis_client.zig");
 const ffi_api = @import("../api/ffi.zig");
 const udp_api = @import("../api/udp.zig");
 const child_process_api = @import("../api/child_process.zig");
@@ -35,15 +40,65 @@ const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
+const ts_strip = @import("../util/ts_strip.zig");
 const interrupt = @import("interrupt.zig");
 const rstream = @import("../types/readable_stream.zig");
 const cron_api = @import("../api/cron.zig");
+const lazy_api = @import("lazy_api.zig");
 const tcp_api = @import("../net/tcp_api.zig");
 var boot_arena: std.heap.ArenaAllocator = undefined;
 var boot_inited: bool = false;
 
+const SabHeader = extern struct {
+    refs: std.atomic.Value(u32),
+    total_len: usize,
+};
+
+fn sabAlloc(_: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const total = std.math.add(usize, hdr_size, size) catch return null;
+    const mem = gpa.alignedAlloc(u8, .@"16", total) catch return null;
+    @memset(mem, 0);
+    const hdr: *SabHeader = @ptrCast(@alignCast(mem.ptr));
+    hdr.* = .{
+        .refs = std.atomic.Value(u32).init(1),
+        .total_len = total,
+    };
+    return mem.ptr + hdr_size;
+}
+
+fn sabDup(_: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const base: [*]u8 = @as([*]u8, @ptrCast(p)) - hdr_size;
+    const hdr: *SabHeader = @ptrCast(@alignCast(base));
+    _ = hdr.refs.fetchAdd(1, .acq_rel);
+}
+
+fn sabFree(_: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    const hdr_size = std.mem.alignForward(usize, @sizeOf(SabHeader), 16);
+    const base: [*]u8 = @as([*]u8, @ptrCast(p)) - hdr_size;
+    const hdr: *SabHeader = @ptrCast(@alignCast(base));
+    if (hdr.refs.fetchSub(1, .acq_rel) == 1) {
+        gpa.free(@as([*]align(16) u8, @alignCast(base))[0..hdr.total_len]);
+    }
+}
+
+const sab_functions = qjs.SharedArrayBufferFunctions{
+    .sab_alloc = sabAlloc,
+    .sab_free = sabFree,
+    .sab_dup = sabDup,
+    .sab_opaque = null,
+};
+
 pub fn getEventLoop() ?*EventLoop {
-    if (g_runtime) |rt| return rt.event_loop else return null;
+    const rt = g_runtime orelse return null;
+    return rt.ensureEventLoop() catch return null;
+}
+
+fn ensureLoopFromLazy() void {
+    _ = getEventLoop();
 }
 
 pub fn deinitNetwork() void {
@@ -51,12 +106,14 @@ pub fn deinitNetwork() void {
     ws_client.deinit();
     worker_mod.deinit();
     sql_api.deinit();
+    redis_api.deinit();
     interrupt.stopMonitor();
 }
 
 var g_runtime: ?*Runtime = null;
 
 var timeout_class_id: qjs.ClassID = 0;
+var timeout_class_registered: bool = false;
 
 // F2: no TimeoutData heap node. The timer slot (u8, max 128) is encoded
 // directly in the opaque pointer as (slot + 1); +1 keeps slot 0 distinct
@@ -82,9 +139,31 @@ fn timeoutSlotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?u8 {
 }
 
 fn makeTimeout(ctx: ?*qjs.Context, id: usize) ?qjs.Value {
+    ensureTimeoutClass(ctx);
     const obj = qjs.newObjectClass(ctx, @intCast(timeout_class_id));
     qjs.setOpaque(obj, @ptrFromInt(id + 1));
     return obj;
+}
+
+fn ensureTimeoutClass(ctx: ?*qjs.Context) void {
+    if (timeout_class_registered) return;
+    var timeout_def = qjs.ClassDef{
+        .class_name = "Timeout",
+        .finalizer = timeoutFinalizer,
+    };
+    _ = qjs.newClassID(qjs.getRuntime(ctx), &timeout_class_id);
+    _ = qjs.newClass(qjs.getRuntime(ctx), timeout_class_id, &timeout_def);
+    const timeout_proto = qjs.newObject(ctx);
+    const unref_fn = qjs.newCFunction(ctx, Runtime.timeoutUnref, "unref", 0);
+    _ = qjs.definePropertyValueStr(ctx, timeout_proto, "unref", unref_fn, qjs.PROP_C_W_E);
+    const ref_fn = qjs.newCFunction(ctx, Runtime.timeoutRef, "ref", 0);
+    _ = qjs.definePropertyValueStr(ctx, timeout_proto, "ref", ref_fn, qjs.PROP_C_W_E);
+    const refresh_fn = qjs.newCFunction(ctx, Runtime.timeoutRefresh, "refresh", 0);
+    _ = qjs.definePropertyValueStr(ctx, timeout_proto, "refresh", refresh_fn, qjs.PROP_C_W_E);
+    const has_ref_fn = qjs.newCFunction(ctx, Runtime.timeoutHasRef, "hasRef", 0);
+    _ = qjs.definePropertyValueStr(ctx, timeout_proto, "hasRef", has_ref_fn, qjs.PROP_C_W_E);
+    qjs.setClassProto(ctx, timeout_class_id, timeout_proto);
+    timeout_class_registered = true;
 }
 
 fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const u8, opaque_: ?*anyopaque) callconv(.c) [*c]u8 {
@@ -97,17 +176,31 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
     const has_ext = std.mem.lastIndexOfScalar(u8, std.fs.path.basename(resolved), '.') != null;
     var path_z: [:0]u8 = undefined;
     if (has_ext) {
-        path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
-        @memcpy(path_z[0..resolved.len], resolved);
+        if (std.mem.endsWith(u8, resolved, ".js") and !mod.pathExists(gpa, resolved)) {
+            const ts_alt = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved[0 .. resolved.len - 3]}) catch return null;
+            defer gpa.free(ts_alt);
+            const chosen = if (mod.pathExists(gpa, ts_alt)) ts_alt else resolved;
+            path_z = gpa.allocSentinel(u8, chosen.len, 0) catch return null;
+            @memcpy(path_z[0..chosen.len], chosen);
+        } else {
+            path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
+            @memcpy(path_z[0..resolved.len], resolved);
+        }
     } else {
-        // Extensionless import: try P.js, then P/index.js (directory import).
-        // Fall back to P.js so the loader error names a concrete file.
+        const ts_path = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved}) catch return null;
+        defer gpa.free(ts_path);
         const js_path = std.fmt.allocPrint(gpa, "{s}.js", .{resolved}) catch return null;
         defer gpa.free(js_path);
+        const idx_ts = std.fmt.allocPrint(gpa, "{s}/index.ts", .{resolved}) catch return null;
+        defer gpa.free(idx_ts);
         const idx_path = std.fmt.allocPrint(gpa, "{s}/index.js", .{resolved}) catch return null;
         defer gpa.free(idx_path);
-        const chosen: []const u8 = if (mod.pathExists(gpa, js_path))
+        const chosen: []const u8 = if (mod.pathExists(gpa, ts_path))
+            ts_path
+        else if (mod.pathExists(gpa, js_path))
             js_path
+        else if (mod.pathExists(gpa, idx_ts))
+            idx_ts
         else if (mod.pathExists(gpa, idx_path))
             idx_path
         else
@@ -130,14 +223,17 @@ fn moduleLoader(ctx: ?*qjs.Context, module_name: [*c]const u8, opaque_: ?*anyopa
     // QuickJS requires input[input_len] == '\0' (quickjs.h:1034).
     // readFile returns a non-sentinel buffer, so dupeZ it — same
     // pattern as start.zig uses for the entry file.
-    const src_z = gpa.dupeZ(u8, src) catch {
+    const src_z = gpa.dupeSentinel(u8, src, 0) catch {
         _ = qjs.throwReferenceError(ctx, "out of memory loading module '%s'", name.ptr);
         return null;
     };
     defer gpa.free(src_z);
+    if (ts_strip.isTypeScriptPath(name)) {
+        ts_strip.stripTypesInPlace(src_z[0..src.len]);
+    }
     // FIX: blocking stdout write on every module load is Debug-only.
     // In release it stalls the loader path for zero user benefit.
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         std.debug.print("load {s} ({d} bytes) head=[{s}] tail=[{s}]\n", .{
             name,
             src.len,
@@ -189,14 +285,15 @@ fn reportAndFail(self: *Runtime, exc: qjs.Value) void {
 
 pub const Runtime = struct {
     ctx: *qjs.Context,
-    event_loop: *EventLoop,
-    timer_manager: TimerManager,
+    event_loop: ?*EventLoop = null,
+    timer_manager: ?TimerManager = null,
 
     pub fn init(args: std.process.Args) !*Runtime {
         limits.initFromArgs(args) catch {};
         const lim = limits.get();
 
         const rt = qjs.newRuntime() orelse return error.InitFailed;
+        qjs.setSharedArrayBufferFunctions(rt, &sab_functions);
         // Invariant (quickjs-ng PR #1700): thread native stack reservation is at
         // least 2 * stack_bytes, ensuring QuickJS triggers RangeError before native
         // stack exhaustion (SIGSEGV/SIGBUS).
@@ -210,49 +307,20 @@ pub const Runtime = struct {
         const ctx = qjs.newContext(rt) orelse return error.InitFailed;
 
         console_api.setup(ctx);
-        fs_api.setup(ctx);
         process_api.setup(ctx, args);
-        permissions_api.setup(ctx);
-        crypto_api.setup(ctx);
-        url_api.setup(ctx);
-        fetch_api.setup(ctx);
         header.setup(ctx);
         blob.setup(ctx);
         rstream.setup(ctx);
-        cron_api.setup(ctx);
-        tcp_api.setup(ctx);
         formdata.setup(ctx);
         request.setup(ctx);
         response.setup(ctx);
-        http.setup(ctx);
-        udp_api.setup(ctx);
-        websocket_client.setup(ctx);
-        text_encoding.setup(ctx);
-        sqlite_api.setup(ctx);
-        sql_api.setup(ctx);
-        worker_mod.setup(ctx);
-        ffi_api.setup(ctx);
-        child_process_api.setup(ctx);
-        {
-            var timeout_def = qjs.ClassDef{
-                .class_name = "Timeout",
-                .finalizer = timeoutFinalizer,
-            };
-            _ = qjs.newClassID(qjs.getRuntime(ctx), &timeout_class_id);
-            _ = qjs.newClass(qjs.getRuntime(ctx), timeout_class_id, &timeout_def);
-            const timeout_proto = qjs.newObject(ctx);
-            const unref_fn = qjs.newCFunction(ctx, timeoutUnref, "unref", 0);
-            _ = qjs.definePropertyValueStr(ctx, timeout_proto, "unref", unref_fn, qjs.PROP_C_W_E);
-            const ref_fn = qjs.newCFunction(ctx, timeoutRef, "ref", 0);
-            _ = qjs.definePropertyValueStr(ctx, timeout_proto, "ref", ref_fn, qjs.PROP_C_W_E);
-            const refresh_fn = qjs.newCFunction(ctx, timeoutRefresh, "refresh", 0);
-            _ = qjs.definePropertyValueStr(ctx, timeout_proto, "refresh", refresh_fn, qjs.PROP_C_W_E);
-            const has_ref_fn = qjs.newCFunction(ctx, timeoutHasRef, "hasRef", 0);
-            _ = qjs.definePropertyValueStr(ctx, timeout_proto, "hasRef", has_ref_fn, qjs.PROP_C_W_E);
-            qjs.setClassProto(ctx, timeout_class_id, timeout_proto);
-        }
+        json_native.setup(ctx);
+        binary_native.setup(ctx);
+
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);
+
+        lazy_api.installAll(ctx, global, ensureLoopFromLazy);
 
         const setTimeout_func = qjs.newCFunction(ctx, setTimeoutCallback, "setTimeout", 2);
         const setInterval_func = qjs.newCFunction(ctx, setIntervalCallback, "setInterval", 2);
@@ -273,11 +341,29 @@ pub const Runtime = struct {
         }
         const boot = boot_arena.allocator();
 
+        const runtime = try boot.create(Runtime);
+        runtime.* = .{
+            .ctx = ctx,
+            .event_loop = null,
+            .timer_manager = null,
+        };
+        g_runtime = runtime;
+        return runtime;
+    }
+
+    pub fn ensureEventLoop(self: *Runtime) !*EventLoop {
+        if (self.event_loop) |el| return el;
+        if (!boot_inited) {
+            boot_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            boot_inited = true;
+        }
+        const boot = boot_arena.allocator();
         const loop_ptr = try boot.create(EventLoop);
         EventLoop.initInto(loop_ptr);
         async_fetch.setLoop(&loop_ptr.loop);
         ws_client.setLoop(&loop_ptr.loop);
         pg_client.setLoop(&loop_ptr.loop);
+        redis_client.setLoop(&loop_ptr.loop);
         ffi_api.setLoop(&loop_ptr.loop);
         fs_api.setLoop(&loop_ptr.loop);
         child_process_api.setLoop(&loop_ptr.loop);
@@ -285,15 +371,28 @@ pub const Runtime = struct {
         worker_mod.setLoop(&loop_ptr.loop);
         bcrypt_pool.setLoop(&loop_ptr.loop);
 
-        const runtime = try boot.create(Runtime);
-        runtime.* = .{
-            .ctx = ctx,
-            .event_loop = loop_ptr,
-            .timer_manager = TimerManager.init(&loop_ptr.loop),
-        };
-        loop_mod.timer_mgr = &runtime.timer_manager;
-        g_runtime = runtime;
-        return runtime;
+        self.timer_manager = TimerManager.init(&loop_ptr.loop);
+        loop_mod.timer_mgr = &self.timer_manager.?;
+        self.event_loop = loop_ptr;
+        return loop_ptr;
+    }
+
+    pub fn runEventLoop(self: *Runtime) void {
+        if (self.event_loop == null) {
+            microtasks.pumpMicrotasks(self.ctx);
+        }
+        if (self.event_loop) |el| {
+            el.runWithMicrotasks(self.ctx);
+        } else {
+            microtasks.flushUnhandledRejections(self.ctx);
+        }
+    }
+
+    pub fn deinitEventLoop(self: *Runtime) void {
+        if (self.event_loop) |el| {
+            el.deinit();
+            self.event_loop = null;
+        }
     }
 
     fn setTimeoutCallback(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
@@ -377,11 +476,13 @@ pub const Runtime = struct {
             }
         }
 
+        _ = rt.ensureEventLoop() catch return qjs.throwOutOfMemory(ctx);
+        const tm = &rt.timer_manager.?;
         const args_slice: []const qjs.Value = if (nargs > 0) argv[2..][0..nargs] else &.{};
         const id = if (interval)
-            rt.timer_manager.setInterval(ctx.?, argv[0], @intCast(ms), args_slice)
+            tm.setInterval(ctx.?, argv[0], @intCast(ms), args_slice)
         else
-            rt.timer_manager.setTimeout(ctx.?, argv[0], @intCast(ms), args_slice);
+            tm.setTimeout(ctx.?, argv[0], @intCast(ms), args_slice);
         const slot = id catch {
             // TypeError, not RangeError: only throwTypeError is verified in-tree.
             _ = qjs.throwTypeError(ctx, "too many timers (max 128)");
@@ -420,17 +521,19 @@ pub const Runtime = struct {
 
     fn clearCallback(ctx: ?*qjs.Context, argc: c_int, argv: [*c]qjs.Value) void {
         const rt = g_runtime orelse return;
+        const tm = &(rt.timer_manager orelse return);
         if (argc < 1) return;
         const id = extractTimeoutId(ctx, argv[0]) orelse return;
-        rt.timer_manager.clear(id);
+        tm.clear(id);
     }
 
     fn timeoutUnref(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
         _ = argc;
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
+        const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
         const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
-        rt.timer_manager.unrefSlot(id);
+        tm.unrefSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
 
@@ -438,8 +541,9 @@ pub const Runtime = struct {
         _ = argc;
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
+        const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
         const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
-        rt.timer_manager.refSlot(id);
+        tm.refSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
 
@@ -447,8 +551,9 @@ pub const Runtime = struct {
         _ = argc;
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
+        const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
         const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
-        rt.timer_manager.refreshSlot(id);
+        tm.refreshSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
 
@@ -456,9 +561,10 @@ pub const Runtime = struct {
         _ = argc;
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_FALSE;
+        const tm = &(rt.timer_manager orelse return qjs.JS_FALSE);
         const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_FALSE;
         if (id >= 128) return qjs.JS_FALSE;
-        return if (rt.timer_manager.isReferenced(id)) qjs.JS_TRUE else qjs.JS_FALSE;
+        return if (tm.isReferenced(id)) qjs.JS_TRUE else qjs.JS_FALSE;
     }
 
     var perf_origin_ns: i96 = 0;
@@ -476,13 +582,42 @@ pub const Runtime = struct {
         return qjs.newFloat64(ctx, ms);
     }
 
+    fn reportErrorCallback(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        if (argc >= 1) {
+            const msg_val = if (qjs.isObject(argv[0]) != 0) blk: {
+                const m = qjs.getPropertyStr(ctx, argv[0], "message");
+                if (qjs.isUndefined(m) == 0) break :blk m;
+                qjs.freeValue(ctx, m);
+                break :blk qjs.toString(ctx, argv[0]);
+            } else qjs.toString(ctx, argv[0]);
+            defer qjs.freeValue(ctx, msg_val);
+            if (qjs.toCString(ctx, msg_val)) |cstr| {
+                defer qjs.freeCString(ctx, cstr);
+                std.debug.print("reportError: {s}\n", .{std.mem.span(cstr)});
+            }
+        }
+        return qjs.JS_UNDEFINED;
+    }
+
     fn setupPerformance(ctx: ?*qjs.Context) void {
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);
         const perf = qjs.newObject(ctx);
         const now_fn = qjs.newCFunction(ctx, performanceNow, "now", 0);
         _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+        var ts_now: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
+        const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
+        _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
         _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
+
+        const nav = qjs.newObject(ctx);
+        const ua = "fairyfly/" ++ ffcfg.version;
+        _ = qjs.definePropertyValueStr(ctx, nav, "userAgent", qjs.newStringLen(ctx, ua.ptr, ua.len), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "navigator", nav, qjs.PROP_C_W_E);
+
+        const rep_fn = qjs.newCFunction(ctx, reportErrorCallback, "reportError", 1);
+        _ = qjs.definePropertyValueStr(ctx, global, "reportError", rep_fn, qjs.PROP_C_W_E);
     }
 
     fn microtaskJob(ctx: ?*qjs.Context, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
@@ -512,8 +647,12 @@ pub const Runtime = struct {
         bcrypt_pool.deinit();
         fetch_api.deinitClient();
         process_api.deinit(self.ctx);
-        self.timer_manager.cancelAll();
+        if (self.timer_manager) |*tm| tm.cancelAll();
         microtasks.clearUnhandledRejections(self.ctx);
+        lazy_api.reset();
+        timeout_class_registered = false;
+        timeout_class_id = 0;
+        g_runtime = null;
         const rt = qjs.getRuntime(self.ctx);
         qjs.freeContext(self.ctx);
         qjs.freeRuntime(rt);
@@ -546,14 +685,23 @@ pub const Runtime = struct {
     // script parsing fails — import/export cannot parse as a script. The cost
     // is one extra parse for modules, zero for scripts, and only at startup.
     pub fn evalModule(self: *Runtime, source: []const u8, filename: [:0]const u8) bool {
-        const forced_module = std.mem.endsWith(u8, filename, ".mjs");
+        var stripped_heap: ?[:0]u8 = null;
+        defer if (stripped_heap) |h| gpa.free(h);
+        const effective_src: []const u8 = if (ts_strip.isTypeScriptPath(filename)) blk: {
+            const copy = gpa.dupeSentinel(u8, source, 0) catch return false;
+            ts_strip.stripTypesInPlace(copy[0..source.len]);
+            stripped_heap = copy;
+            break :blk copy[0..source.len];
+        } else source;
+
+        const forced_module = std.mem.endsWith(u8, filename, ".mjs") or std.mem.endsWith(u8, filename, ".mts");
         var is_module = forced_module;
         var flags: c_int = if (forced_module) qjs.EVAL_TYPE_MODULE else qjs.EVAL_TYPE_GLOBAL;
 
         var fun = qjs.eval(
             self.ctx,
-            source.ptr,
-            source.len,
+            effective_src.ptr,
+            effective_src.len,
             filename.ptr,
             flags | qjs.EVAL_FLAG_COMPILE_ONLY,
         );
@@ -564,8 +712,8 @@ pub const Runtime = struct {
             flags = qjs.EVAL_TYPE_MODULE;
             fun = qjs.eval(
                 self.ctx,
-                source.ptr,
-                source.len,
+                effective_src.ptr,
+                effective_src.len,
                 filename.ptr,
                 flags | qjs.EVAL_FLAG_COMPILE_ONLY,
             );

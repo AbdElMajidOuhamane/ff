@@ -18,7 +18,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 2);
-    comptime assert(2 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(2 == @typeInfo(Op).@"enum".field_names.len);
 
     var inbuf: [2048]u8 = undefined;
     var pem_buf: [4096]u8 = undefined;
@@ -26,7 +26,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .base64 => try fuzzBase64(rand, &inbuf, &outbuf),
             .pem => try fuzzPem(rand, &pem_buf, &outbuf),

@@ -6,6 +6,7 @@ const tls_server = @import("../net/tls_server.zig");
 const http_native = @import("../net/http_native.zig");
 const tls = @import("../net/tls.zig");
 const sandbox = @import("../security/sandbox.zig");
+const limits = @import("../util/limits.zig");
 
 fn envSlice(name: [:0]const u8) ?[]const u8 {
     const v = std.c.getenv(name.ptr) orelse return null;
@@ -83,19 +84,20 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         cli.failWithHint("cannot open '{s}': {s}", .{ main_name, cli.fileErrText(err) }, "check the \"main\" field in ff.json", .{});
     };
     defer allocator.free(js_content);
-    const source: [:0]const u8 = allocator.dupeZ(u8, js_content) catch cli.fail("out of memory", .{});
+    const source: [:0]const u8 = allocator.dupeSentinel(u8, js_content, 0) catch cli.fail("out of memory", .{});
     defer allocator.free(source);
     const runtime = try engine.Runtime.init(init.minimal.args);
     // DOD-FIX 9: boot_arena is the sole owner of `runtime` and
     // runtime.event_loop. Runtime.deinit() frees the arena.
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
+    if (limits.get().sandbox) _ = try runtime.ensureEventLoop();
     sandbox.applyIfRequested();
     cli.step("starting {s}", .{main_name});
     if (!runtime.evalModule(source, main_name_z)) microtasks.had_error = true;
-    runtime.event_loop.runWithMicrotasks(runtime.ctx);
+    runtime.runEventLoop();
     if (microtasks.had_error) std.process.exit(1);
 }

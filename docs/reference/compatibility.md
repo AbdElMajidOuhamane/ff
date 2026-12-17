@@ -14,14 +14,9 @@ This page is the gap list.
 
 Every global in `Object.getOwnPropertyNames(globalThis)`:
 
-**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` ·
-`URLSearchParams` · `Blob` · `FormData` · `TextEncoder` · `TextDecoder` ·
-`WebSocket` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` ·
-`crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`)
-· `btoa` · `atob` · `performance` · `queueMicrotask` · `DOMException`
+**Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `ErrorEvent` · `MessageEvent` · `CloseEvent` · `PromiseRejectionEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
 
-**Fairyfly:** `http` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` ·
-`sql` · `SQL` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
+**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
 
 **Engine (QuickJS-ng):** `Promise` · `Map`/`Set`/`WeakMap`/`WeakSet` ·
 `Proxy` · `Reflect` · `Symbol` · `Iterator` · `Atomics` ·
@@ -63,23 +58,23 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `child_process` | partial | `spawn` / `exec` / `execSync` — no streams, stdin, or fork |
 | `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/guides/tls)), `tcp.connect`, `udp.socket` |
 | `worker_threads` | absent | global `Worker` |
-| `zlib` | absent | `crypto.subtle.digest` won't help — use `ffi` |
+| `zlib` | partial | `CompressionStream` / `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, plus `zstd` decompression); use `ffi` for raw zlib bindings |
 | `fs.promises` | absent | `fs.readFileAsync()` and friends |
 | `crypto.createHash` / `createHmac` | absent | `crypto.subtle.digest` / `crypto.subtle.sign` (HMAC) |
 | `AbortController` / `AbortSignal` | **present** | Supported by `fetch`, `Request`, `setTimeout`, `setInterval`, and `http.serve` |
 | `setTimeout().unref()` (Node Timer) | partial | returns a `Timeout` **object** on main thread (`t.unref()`, `t.ref()`, `t.refresh()`, `t.hasRef()`), numeric ID in Workers |
-| `DOMException` | **present** | (QuickJS builtin) |
+| `DOMException` | **present** | Registered by `src/api/web_events.zig` |
 
 ## Missing vs browsers
 
 | Browser API | Status | Use instead |
 |---|---|---|
 | `window`, `document`, DOM | absent | backend runtime |
-| `addEventListener` | partial | Present on `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
+| `addEventListener` | partial | Present on `EventTarget` and `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
 | `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). HTTP/1.1 chunked response streaming slices payloads larger than `16352` bytes (~16 KB); HTTP/2 returns `501` for stream bodies |
-| `WritableStream` | absent | `arrayBuffer()` / `text()` |
-| `TextEncoder#encodeInto` | absent | `encode()` |
+| `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
+| `TextEncoder#encodeInto` | **present** | `enc.encodeInto(source, destination)` |
 | `EventSource` (SSE) | absent | raw `http.serve` with `content-type: text/event-stream` |
 | `structuredClone` | **present** | |
 | `URL.canParse` / `URL.parse` | **present** | |
@@ -101,9 +96,9 @@ These are the ones that bite during a port:
 | `fetch` rejection | Ordinary failures reject with a **string** (`"Network error"`); initial permission denial is an `Error`; redirect-hop denial is a string |
 | `btoa` | Non-Latin-1 input does **not** throw — it UTF-8-encodes first (`btoa("😀")` → `"8J+YgA=="`) |
 | `atob` | Throws `TypeError: atob: invalid base64 input` |
-| `Headers.size` / `URLSearchParams.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` |
+| `Headers.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` (`URLSearchParams.size` is a getter property) |
 | `Headers.getAll(name)` | Non-standard; returns `string[]` |
-| `TextDecoder` | Always lossy (`fatal: true` ignored); labels ignored — always UTF-8 |
+| `TextDecoder` | Supports UTF-8, UTF-16LE/BE, single-byte encodings, GBK/GB18030, ISO-2022-JP, `x-user-defined`, `fatal`, and `ignoreBOM` |
 | `performance.now()` | Origin is the **first call**, not navigation/start |
 | `process.exit(300)` | Clamps to `255`; `-5` → `0`; non-numeric → `0` |
 | Uncaught error format | `Error: TypeError: msg` + stack, exit `1` |
@@ -113,6 +108,12 @@ These are the ones that bite during a port:
 | `child_process` | No streams/events — use `wait()` + captured `stdout`/`stderr`; children are not killed on exit |
 | Stream binary chunk borrow | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (> `16352` bytes) are sliced zero-copy across consecutive HTTP chunk writes by borrowing the backing memory rather than copying/transferring. In-place mutations made to the buffer mid-stream are reflected in subsequent slices. |
 | HTTP/2 stream body | Stream response bodies over HTTP/2 return `501 Not Implemented` (HTTP/1.1 chunked streaming is fully supported). |
+| `EventTarget` | Fully functional standalone class, but dispatch invokes listeners on the target only — no capture/bubble tree propagation. Listener exceptions are swallowed. |
+| `URLPattern` | Pathname matcher built on the radix `Router` (`:param`, `*`); it is **not** the full WHATWG URLPattern (no hostname/search/hash patterns or regex groups). |
+| `JSON` | Native `parse`/`stringify` when no `reviver`/`replacer`/`space` is passed: 512-level nesting, 1,000,000-element containers, 64 MiB `stringify` output. Other calls delegate to QuickJS. |
+| `Uint8Array` helpers | Non-standard `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` installed on `Uint8Array` only. |
+| `navigator` / `reportError` | Minimal: `navigator.userAgent` (`"fairyfly/<version>"`); `reportError(value)` prints `reportError: …` to stderr and returns without dispatching an event. |
+| Compression streams | Streaming decompression buffers input until a complete compressed stream is available; output is capped at 64 MiB. |
 
 ## Porting checklist
 

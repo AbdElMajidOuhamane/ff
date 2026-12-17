@@ -52,7 +52,7 @@ try {
 ```
 
 `connect` and `sendto` throw the same way, before any promise is created or
-any datagram is sent. `send` on a connected socket does not re-check the
+any datagram is sent (including when `--deny-private-net` blocks a private, loopback, link-local, or CGNAT IP). `send` on a connected socket does not re-check the
 destination; the `connect` grant is reused.
 
 > **Incoming traffic is not filtered.** UDP is connectionless: once a socket

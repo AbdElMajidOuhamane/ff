@@ -328,7 +328,7 @@ test "CronJob inline nameSlice and parseSchedule" {
     empty.name_len = label.len;
     try std.testing.expectEqualStrings("cleanup-job", empty.nameSlice());
 
-    const long = "a" ** (MAX_NAME_LEN + 16);
+    const long: [MAX_NAME_LEN + 16]u8 = @splat('a');
     const trunc_len = @min(long.len, MAX_NAME_LEN);
     @memcpy(empty.name_buf[0..trunc_len], long[0..trunc_len]);
     empty.name_len = @intCast(trunc_len);

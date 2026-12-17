@@ -27,7 +27,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 2);
-    comptime assert(2 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(2 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [512]u8 = undefined;
     var out: std.ArrayList(env_file.Entry) = .empty;
@@ -36,7 +36,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
 
         const input: []const u8 = switch (op) {
             .parse_random => fuzz.randomSlice(rand, &buf),

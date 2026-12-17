@@ -23,9 +23,9 @@ pub const MAX_CONN = 64;
 pub const IO_TIMEOUT_SEC: u32 = 30;
 
 const ConnState = enum(u8) { free, connecting, active, closing };
-var states: [MAX_CONN]ConnState = [_]ConnState{.free} ** MAX_CONN;
+var states: [MAX_CONN]ConnState = @splat(.free);
 var fds: [MAX_CONN]std.posix.fd_t = undefined;
-var tls_active: [MAX_CONN]bool = [_]bool{false} ** MAX_CONN;
+var tls_active: [MAX_CONN]bool = @splat(false);
 var free_list: [MAX_CONN]u16 = undefined;
 var free_count: usize = MAX_CONN;
 // Async-fetch buildout: workers call attach/detach from their own threads,
@@ -267,7 +267,7 @@ fn initProxies() void {
             direct_initialized = true;
         }
     }
-    if (builtin.mode == .Debug) logProxies();
+    if (builtin.mode == .debug) logProxies();
 }
 
 fn logProxies() void {
@@ -290,6 +290,7 @@ fn logProxies() void {
 /// request's protocol), otherwise the shared client.
 /// Thread-safe: both clients and the NO_PROXY table are fixed after init().
 pub fn clientForHost(host: []const u8, port: u16, protocol: http.Client.Protocol) *http.Client {
+    std.debug.assert(client_initialized);
     if (direct_initialized) {
         const proxied = switch (protocol) {
             .plain => http_client.http_proxy != null,
@@ -309,6 +310,7 @@ pub fn clientForHost(host: []const u8, port: u16, protocol: http.Client.Protocol
 /// Callers hand the result to net/tls_tunnel.connect, which upgrades the
 /// CONNECT tunnel to TLS that std.http.Client cannot (ziglang/zig#19878).
 pub fn httpsProxyFor(host: []const u8, port: u16) ?*http.Client.Proxy {
+    std.debug.assert(client_initialized);
     const proxy = http_client.https_proxy orelse return null;
     if (no_proxy) |np| {
         if (np.bypasses(host, port)) return null;
@@ -332,6 +334,7 @@ pub fn deinit() void {
     client_initialized = false;
 }
 pub fn client() *http.Client {
+    std.debug.assert(client_initialized);
     return &http_client;
 }
 // ============================================================

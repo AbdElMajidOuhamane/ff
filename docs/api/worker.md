@@ -74,7 +74,7 @@ Globals available inside the worker file:
 | `crypto`, `btoa`, `atob` | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), and Base64 helpers (`crypto.bcrypt` throws) |
 | `performance` | `performance.now()` — **own** origin |
 
-Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`, `URL`/`URLSearchParams`, `Headers`/`Request`/`Response`, `Blob`/`FormData`, `ReadableStream`, `AbortController`/`AbortSignal`, `WebSocket`, `tcp`, `udp`, `ff`, `child_process`, `ffi`, `permissions`, `Worker`.
+Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `Redis`/`redis`, `S3Client`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`/`TextEncoderStream`/`TextDecoderStream`, `URL`/`URLSearchParams`/`URLPattern`, `Headers`/`Request`/`Response`, `Blob`/`File`/`FormData`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream`, `AbortController`/`AbortSignal`, `Event`/`CustomEvent`/`ErrorEvent`/`MessageEvent`/`CloseEvent`/`PromiseRejectionEvent`/`EventTarget`/`DOMException`, `Uint8Array.fromBase64`/`fromHex`/`concat` and `.toBase64()`/`.toHex()`/`.indexOfBytes()`, `WebSocket`, `tcp`, `udp`, `ff`, `Router`, `jwt`, `Schema`/`validate`, `cookies`/`Cache`/`RateLimiter`, `Logger`/`log`, `escapeHtml`, `navigator`, `reportError`, `child_process`, `ffi`, `permissions`, `Worker`.
 
 ```js
 // hash-worker.js
@@ -95,7 +95,7 @@ Values are **structured-cloned** across the boundary:
 | Cloneable | Not cloneable (throws `TypeError: value could not be cloned`) |
 |---|---|
 | primitives, `null`, `undefined`, `BigInt`, boxed primitives | functions, `Promise` |
-| `Date`, `RegExp`, `Error` (subclasses + stack preserved) | `WeakMap` / `WeakSet`, non-registered `Symbol` |
+| `Date`, `RegExp`, `Error` (subclasses + stack preserved), `Symbol` (registered symbols keep identity; non-registered symbols get a new identity) | `WeakMap` / `WeakSet` |
 | `Array`, plain objects (incl. class instances as plain objects, methods lost) | objects with getter/setter accessors, `SharedArrayBuffer` |
 | cyclic object graphs, `Map`, `Set`, `ArrayBuffer`, `TypedArray`, `DataView` | native objects (`Blob`, `Headers`, `Request`, `Response`, `URL`, `FormData`, `ReadableStream`, `AbortSignal`, `CryptoKey`, `FfiPtr`, etc.) |
 

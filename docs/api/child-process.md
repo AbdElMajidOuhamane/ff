@@ -105,7 +105,7 @@ ff quick.js --allow-run=/bin/sh,ffmpeg
 | Member | Description |
 |---|---|
 | `child_process.spawn(command, args?, options?)` | Starts a child; returns a `Child` object. Throws `TypeError` on bad arguments, `Error` when the command cannot start, and when 8 children are already running |
-| `child_process.exec(command, options?)` | Runs `command` through `/bin/sh -c` (forces `stdio: "pipe"`, though invalid `stdio` strings throw); permission/arg errors throw **synchronously**; resolves `{ stdout, stderr, code, signal }` with `stdout`/`stderr` as strings, rejecting only on launch failure or `maxBuffer` overflow |
+| `child_process.exec(command, options?)` | Runs `command` through `/bin/sh -c` (forces `stdio: "pipe"`, though invalid `stdio` strings throw); permission/arg errors throw **synchronously**; resolves `{ stdout, stderr, code, signal }` with `stdout`/`stderr` as strings, rejecting on launch failure, `maxBuffer` overflow, or when all 8 concurrent slots are busy (`Error("too many child processes (max 8)")`) |
 | `child_process.execSync(command, options?)` | Blocking variant of `exec` (`std.process.run`, does **not** use the 8-slot pool); same result shape, returns directly instead of a Promise |
 | `child.kill(signal?)` | Sends a signal — default `"SIGTERM"`; accepts a name (`"SIGKILL"`, `"kill"`, case-insensitive, `SIG` prefix optional) or a number. Returns `false` when the child already exited |
 | `child.wait()` | `Promise<{ code, signal }>` that resolves once the child exited **and** its pipes closed (returns the same promise while running, or an already-resolved promise once exited) |

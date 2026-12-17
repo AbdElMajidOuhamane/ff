@@ -35,7 +35,7 @@ ff info.js hello --allow-env=HOME
 | `process.stdout` | `{ write, isTTY }` | Synchronous unbuffered writer to fd 1 (`write(str \| Uint8Array) -> boolean`, `isTTY: boolean`) |
 | `process.stdin` | `{ read, readSync, isTTY }` | 64 KiB reader on fd 0 (`read() -> Promise<Uint8Array \| null>`, `readSync() -> Uint8Array \| null`, `isTTY: boolean`) |
 | `process.cwd()` | `() => string` | Current working directory |
-| `process.chdir(path)` | `(path) => void` | Change directory — throws `PermissionDenied` when the target is outside `--allow-read`; a missing/unreachable path is a silent no-op |
+| `process.chdir(path)` | `(path) => void` | Change directory — throws `PermissionDenied` when the target is outside `--allow-read`; on OS failure or missing/non-string argument, returns `undefined` without throwing at the call site while leaving a pending native string exception |
 | `process.exit(code?)` | `(code?) => never` | Exit now; code clamped to 0–255, default 0. Also stops the event loop |
 | `process.pid` | `number` | OS process id |
 | `process.platform` | `string` | `"darwin"`, `"linux"`, `"win32"`, `"freebsd"`, or `"unknown"` |
@@ -138,9 +138,12 @@ ff move.js --allow-read=/tmp
 - **Permission denial** — the target is outside the `read` scopes. It throws an
   `Error` named `PermissionDenied` with `code: "PERMISSION_DENIED"` before the
   working directory changes.
-- **OS failure** — the path was allowed but is missing or unreachable. It
-  returns `undefined` and the cwd stays put. Verify with `process.cwd()` when
-  the path is user-supplied.
+- **OS failure / bad argument** — the path was allowed but is missing or
+  unreachable (or `path` is missing/non-string). It returns `undefined` without
+  throwing at the call site and the cwd stays put, though it leaves a pending
+  native string exception (`"chdir failed"` / `"chdir requires a path argument"`)
+  that may surface on a later operation. Verify with `process.cwd()` when the
+  path is user-supplied.
 
 Scope roots are fixed at launch. A later `chdir` does **not** move them, so
 `--allow-read=.` remains the launch directory. Relative `fs` paths resolve
@@ -286,11 +289,12 @@ not in `--env-file`), or `--allow-env` does not include it. Check both:
 
 **`chdir` threw `PermissionDenied`** — the target is outside every `read`
 scope. Add `--allow-read=<target>` (or a parent directory). This is different
-from a missing directory, which is still a silent no-op.
+from a missing directory, which returns `undefined` without throwing at the call site.
 
-**`chdir` silently does nothing** — the path is allowed but missing or
-unreachable. It returns `undefined` and leaves the cwd unchanged; call
-`process.cwd()` afterwards when the dir is user-supplied.
+**`chdir` didn't move me** — the path is allowed but missing or unreachable
+(or the argument was missing/non-string). It returns `undefined` and leaves
+the cwd unchanged (while setting a pending native string exception that may
+surface later); call `process.cwd()` afterwards when the dir is user-supplied.
 
 **Exit code surprises** — codes clamp to 0–255 and `exit()` skips all draining. For "finish work then quit", drain first, then exit. An uncaught top-level or module throw already exits `1` by itself; errors thrown *inside* an HTTP handler become a `500` response instead.
 

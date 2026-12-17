@@ -39,12 +39,11 @@ const sig_codes = [NUM_SIGNALS]std.posix.SIG{
     .USR2,
 };
 
-var sig_listeners: [NUM_SIGNALS][MAX_SIG_LISTENERS]c.Value =
-    [_][MAX_SIG_LISTENERS]c.Value{[_]c.Value{c.JS_UNDEFINED} ** MAX_SIG_LISTENERS} ** NUM_SIGNALS;
+var sig_listeners: [NUM_SIGNALS][MAX_SIG_LISTENERS]c.Value = undefined;
 var sig_once: [NUM_SIGNALS][MAX_SIG_LISTENERS]bool =
-    [_][MAX_SIG_LISTENERS]bool{[_]bool{false} ** MAX_SIG_LISTENERS} ** NUM_SIGNALS;
-var sig_count: [NUM_SIGNALS]u8 = [_]u8{0} ** NUM_SIGNALS;
-var sig_installed: [NUM_SIGNALS]bool = [_]bool{false} ** NUM_SIGNALS;
+    @splat(@splat(false));
+var sig_count: [NUM_SIGNALS]u8 = @splat(0);
+var sig_installed: [NUM_SIGNALS]bool = @splat(false);
 
 var pending_signals: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var sig_async: xev.Async = undefined;
@@ -88,6 +87,10 @@ fn sigAsyncCb(
 }
 
 fn ensureSignalWatcher() void {
+    if (g_loop == null) {
+        const engine = @import("../engine/engine.zig");
+        if (engine.getEventLoop()) |el| g_loop = &el.loop;
+    }
     const l = g_loop orelse return;
     if (!sig_async_inited) {
         sig_async = xev.Async.init() catch return;
@@ -288,7 +291,7 @@ fn processKillCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
         } else {
             var sig_num: i32 = 15;
             _ = c.toInt32(ctx, &sig_num, argv[1]);
-            sig = @enumFromInt(sig_num);
+            sig = @fromBackingInt(@intCast(sig_num));
         }
     }
     std.posix.kill(target_pid, sig) catch {
@@ -328,7 +331,7 @@ fn extractString(ctx: ?*c.Context, argc: c_int, argv: [*c]const c.Value, index: 
         return null;
     }
 
-    return gpa.dupeZ(u8, str_ptr[0..str_len]) catch null;
+    return gpa.dupeSentinel(u8, str_ptr[0..str_len], 0) catch null;
 }
 
 fn exitCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {

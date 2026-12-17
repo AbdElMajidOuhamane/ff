@@ -46,10 +46,10 @@ the [Mozilla Public License 2.0](LICENSE) — the same license as the project.
 
 | Requirement | Notes |
 |---|---|
-| **Zig 0.16.0** | `zig version` must print `0.16.0` — the codebase uses 0.16 std APIs |
+| **Zig 0.17.1** | `zig version` must print `0.17.1` — the codebase uses 0.17 std APIs |
 | **C compiler** | `clang` on macOS, `gcc` on Linux |
 | **POSIX system** | macOS or Linux (Linux 5.1+ recommended for io_uring) |
-| **curl, sh, tar** | used by the vendor fetch script and package tooling |
+| **curl, sh, tar, unzip** | used by the vendor fetch script and package tooling |
 | **Directory names** | The test suite lives in `test/` (tracked). `tests/` and `examples/` are gitignored local dirs — PRs adding files there are rejected |
 
 Vendor sources are **gitignored** and fetched separately — pinned versions
@@ -66,7 +66,7 @@ Straight from `.gitignore`:
 
 - Build artifacts: `zig-cache/`, `.zig-cache/`, `zig-out/`, `zig-pkg/`
 - Vendored sources: `vendor/` (fetch with `./scripts/fetch-vendors.sh`)
-- Built FFI fixture: `test/fixtures/libaddon_probe.so`
+- Built FFI fixture & coverage output: `test/fixtures/libaddon_probe.so`, `test/fixtures/libaddon_probe.dylib`, `kcov-output/`
 - Local playgrounds: `examples/`, `tests/` (the real suite is `test/`)
 - Bench scratch: everything under `bench/` (harness, temp outputs, results,
   logs, and `node_modules` under bench dirs never ship)
@@ -192,13 +192,14 @@ uncovered; if that noise dominates, use the Zig-aware fork
   `module.exports`, no `node:` imports.
 - No `Buffer`. Use `Uint8Array` / `ArrayBuffer` / `TextEncoder`.
 - `console.log` writes to **stderr** — that is intended, don't fight it.
-- Relative imports may omit the extension (`./x` probes `./x.js`, then
-  `./x/index.js`); explicit `.mjs` targets must be written out.
+- Relative imports may omit the extension (`./x` probes `./x.ts`, `./x.js`,
+  `./x/index.ts`, then `./x/index.js`; `.js` falls back to `.ts` if missing);
+  explicit `.mjs`/`.mts` targets must be written out.
 - Respect runtime limits in anything you ship:
 
   | Resource | Cap |
   |---|---|
-  | HTTP connections | 512 |
+  | HTTP connections | 512 default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at 512) |
   | Concurrent fetch slots | 16 (methods are exact-case: `POST`, not `post`) |
   | Timers | 128 live |
   | Workers | 8 (4 MB/message) |
@@ -211,14 +212,22 @@ uncovered; if that noise dominates, use the Zig-aware fork
 ### Where things live
 
     src/
-      engine/    QuickJS bridge + runtime init
-      api/       globals: console, fs, process, crypto, url, fetch, websocket,
-                 sqlite, sql, ffi
-      net/       http_native (server), http2_server, pg_client, async_fetch, tls
+      engine/    QuickJS bridge + lazy API registry + interrupt handling
+      api/       globals: console, fs, process, permissions, crypto, url,
+                 fetch, sqlite, sql, redis, jwt, s3, schema, web_store,
+                 logger, router, websocket, udp, child_process, cron, stdio, ffi
+      net/       http_native (server), http2_server, pg_client, redis_client,
+                 async_fetch, tls, ws_client, ws_native, tcp_api, udp_native
       event/     loop, timers, microtasks (libxev underneath)
-      types/     Headers, Request, Response, Blob, FormData
+      types/     Headers, Request, Response, Blob, FormData, ReadableStream,
+                 WritableStream, PoolSlice
       worker/    worker threads, message_port, serialize
       commands/  CLI subcommands: init, imprint, sever, start, test, repl, ...
+      security/  permissions, deny, sandbox
+      util/      cli, limits, env_file, ts_strip, counting_allocator
+      modules/   ESM module loader & resolver
+      crypto/    bcrypt worker pool
+      testing/   fuzz harness
 
 ### Performance-sensitive changes
 

@@ -282,7 +282,7 @@ fn makeStructDesc(names: []const []const u8, specs: []ArgSpec, is_union: bool) !
             d.offsets[i] = off;
             off += sz;
         }
-        d.names[i] = try gpa.dupeZ(u8, names[i]);
+        d.names[i] = try gpa.dupeSentinel(u8, names[i], 0);
     }
     d.size = alignForward(off, max_align);
     d.alignment = max_align;
@@ -766,19 +766,19 @@ const CallJob = struct {
     reject: c.Value = c.JS_UNDEFINED,
     store: [MAX_ARGS]u128 align(16) = undefined,
     avals: [MAX_ARGS]*anyopaque = undefined,
-    owned: [MAX_ARGS]?[]u8 = .{null} ** MAX_ARGS,
-    back: [MAX_ARGS]?c.Value = .{null} ** MAX_ARGS,
-    back_len: [MAX_ARGS]usize = .{0} ** MAX_ARGS,
+    owned: [MAX_ARGS]?[]u8 = @splat(null),
+    back: [MAX_ARGS]?c.Value = @splat(null),
+    back_len: [MAX_ARGS]usize = @splat(0),
     rstore: [MAX_STRUCT]u8 align(16) = undefined,
     err: ?c.Value = null,
     // A3 FIX: `done` removed — cross-thread completion now lives in the
     // job_state column below (ST_DONE), so drainJobs never touches the
     // 2.6KB record until the slot is actually done.
     used: bool = false,
-    cb: [MAX_ARGS]?*ClosureDesc = .{null} ** MAX_ARGS,
+    cb: [MAX_ARGS]?*ClosureDesc = @splat(null),
 };
 
-var jobs: [MAX_JOBS]CallJob = [_]CallJob{.{}} ** MAX_JOBS;
+var jobs: [MAX_JOBS]CallJob = @splat(.{});
 
 // A3 FIX: hot scan keys live outside the 2.6KB CallJob record. drainJobs
 // scans this 32-byte atomic column per tick instead of 32 × ~2.6KB of
@@ -787,7 +787,7 @@ const ST_FREE: u8 = 0;
 const ST_CLAIMED: u8 = 1;
 const ST_DONE: u8 = 2;
 var job_state: [MAX_JOBS]std.atomic.Value(u8) =
-    [_]std.atomic.Value(u8){.{ .raw = ST_FREE }} ** MAX_JOBS;
+    @splat(.{ .raw = ST_FREE });
 
 fn jobIndex(job: *CallJob) usize {
     return (@intFromPtr(job) - @intFromPtr(&jobs)) / @sizeOf(CallJob);
@@ -881,10 +881,10 @@ fn acquireJob() ?*CallJob {
         j.lib_obj = c.JS_UNDEFINED;
         j.resolve = c.JS_UNDEFINED;
         j.reject = c.JS_UNDEFINED;
-        j.owned = .{null} ** MAX_ARGS;
-        j.back = .{null} ** MAX_ARGS;
-        j.back_len = .{0} ** MAX_ARGS;
-        j.cb = .{null} ** MAX_ARGS;
+        j.owned = @splat(null);
+        j.back = @splat(null);
+        j.back_len = @splat(0);
+        j.cb = @splat(null);
         j.err = null;
         j.used = true;
         return j;
@@ -904,9 +904,9 @@ fn jobRun(task: *xev.ThreadPool.Task) void {
 
 fn freeJobArgs(ctx: ?*c.Context, job: *CallJob) void {
     for (job.owned) |o| if (o) |b| gpa.free(b);
-    job.owned = .{null} ** MAX_ARGS;
+    job.owned = @splat(null);
     for (job.back) |b| if (b) |v| c.freeValue(ctx, v);
-    job.back = .{null} ** MAX_ARGS;
+    job.back = @splat(null);
 }
 
 /// JS thread: JS args → job arena. Copy-in for buffer/cstring/struct.
@@ -977,7 +977,7 @@ fn marshalJobArgs(ctx: ?*c.Context, job: *CallJob, argv: [*c]c.Value) bool {
                     @as(*usize, @ptrCast(slot)).* = 0;
                 } else {
                     const s = cstrLenOf(ctx, arg) orelse return false;
-                    const copy = gpa.dupeZ(u8, std.mem.span(s)) catch {
+                    const copy = gpa.dupeSentinel(u8, std.mem.span(s), 0) catch {
                         c.freeCString(ctx, s);
                         _ = c.throwOutOfMemory(ctx);
                         return false;
@@ -1655,13 +1655,13 @@ fn parseStructArray(ctx: ?*c.Context, arr: c.Value, sym_name: []const u8, depth:
             const ns = strOf(ctx, nv) orelse return error.BadSpec;
             defer c.freeCString(ctx, ns);
             specs[count] = try parseSpec(ctx, sv, sym_name, depth + 1);
-            owned[count] = try gpa.dupeZ(u8, std.mem.span(ns));
+            owned[count] = try gpa.dupeSentinel(u8, std.mem.span(ns), 0);
             names[count] = owned[count];
         } else {
             specs[count] = try parseSpec(ctx, ev, sym_name, depth + 1);
             var buf: [8]u8 = undefined;
             const nm = std.fmt.bufPrint(&buf, "f{d}", .{count}) catch unreachable;
-            owned[count] = try gpa.dupeZ(u8, nm);
+            owned[count] = try gpa.dupeSentinel(u8, nm, 0);
             names[count] = owned[count];
         }
         if (specs[count].kind == .void_) {
@@ -1736,7 +1736,7 @@ fn parseSymbol(ctx: ?*c.Context, lib: *Lib, name: []const u8, desc: c.Value, han
     defer c.freeValue(ctx, nb_v);
     const nonblocking = c.toBool(ctx, nb_v) != 0;
 
-    const name_z = gpa.dupeZ(u8, name) catch return error.OutOfMemory;
+    const name_z = gpa.dupeSentinel(u8, name, 0) catch return error.OutOfMemory;
     errdefer gpa.free(name_z);
 
     const fn_ptr = dlsym(handle, name_z.ptr);

@@ -179,6 +179,7 @@ pub fn printUsage() void {
     helpItem("--cpu-budget[=]ms", "JS interrupt budget (0 = disabled)");
     helpItem("--wall-timeout[=]ms", "Process wall-clock timeout (0 = disabled)");
     helpItem("--max-log-bytes[=]sz", "Max console output bytes (0 = unlimited)");
+    helpItem("--max-connections[=]n", "Max concurrent HTTP/WS connections (512 default, 1-65534)");
     helpItem("--env-file <path>", "Load environment variables from a file");
     std.debug.print("\n", .{});
     heading("Environment:");

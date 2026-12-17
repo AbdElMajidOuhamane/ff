@@ -54,13 +54,13 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 4);
-    comptime assert(4 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(4 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [512]u8 = undefined;
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .parse_absolute => fuzzAbsolute(rand, &buf),
             .parse_relative => fuzzRelative(rand, &buf),
@@ -103,7 +103,7 @@ fn fuzzSearchParams(rand: std.Random, buf: *[512]u8) void {
     var sp = url_mod.URLSearchParamsData.init();
     defer sp.deinit();
     const raw = fuzz.randomSlice(rand, buf[0..128]);
-    sp.parseFromString(raw);
+    sp.parseFromString(raw, true);
     sp.appendPair("alpha", "1");
     sp.setEntry("beta", "2");
     assert(sp.hasEntry("beta", "2"));

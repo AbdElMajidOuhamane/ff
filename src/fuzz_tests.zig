@@ -21,6 +21,14 @@ const Fuzzers = .{
     .formdata = @import("types/formdata_fuzz.zig"),
     .url = @import("api/url_fuzz.zig"),
     .pg_dsn = @import("api/sql_fuzz.zig"),
+    .json_native = @import("api/json_native_fuzz.zig"),
+    .compression = @import("api/compression_fuzz.zig"),
+    .router = @import("api/router_fuzz.zig"),
+    .binary_native = @import("api/binary_native_fuzz.zig"),
+    .text_utils = @import("api/text_utils_fuzz.zig"),
+    .resp2 = @import("net/resp2_fuzz.zig"),
+    .ts_strip = @import("util/ts_strip_fuzz.zig"),
+    .jwt = @import("api/jwt_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.

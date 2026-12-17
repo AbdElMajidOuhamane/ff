@@ -24,6 +24,8 @@ pub const CFunctionMagic = qjs_c.JSCFunctionMagic;
 pub const CFunctionData = qjs_c.JSCFunctionData;
 pub const ClassFinalizer = qjs_c.JSClassFinalizer;
 pub const ClassGCMark = qjs_c.JSClassGCMark;
+pub const MarkFunc = qjs_c.JS_MarkFunc;
+pub const markValue = qjs_c.JS_MarkValue;
 pub const ClassCall = qjs_c.JSClassCall;
 pub const FunctionListEntry = qjs_c.JSCFunctionListEntry;
 
@@ -239,6 +241,7 @@ pub const setPrototype = qjs_c.JS_SetPrototype;
 pub const getPrototype = qjs_c.JS_GetPrototype;
 pub const getProperty = qjs_c.JS_GetProperty;
 pub const setProperty = qjs_c.JS_SetProperty;
+pub const deleteProperty = qjs_c.JS_DeleteProperty;
 // CHANGED: getPropertyInternal/setPropertyInternal removed in v0.16.2
 // (unused by any caller). JS_DeleteProperty (unused) gained a flags param.
 
@@ -255,6 +258,7 @@ pub const newAtom = qjs_c.JS_NewAtom;
 pub const newAtomUInt32 = qjs_c.JS_NewAtomUInt32;
 pub const dupAtom = qjs_c.JS_DupAtom;
 pub const freeAtom = qjs_c.JS_FreeAtom;
+pub const freeAtomRT = qjs_c.JS_FreeAtomRT;
 pub const atomToValue = qjs_c.JS_AtomToValue;
 pub const atomToString = qjs_c.JS_AtomToString;
 pub const atomToCStringLen = qjs_c.JS_AtomToCStringLen;
@@ -346,6 +350,7 @@ pub const newClassID = qjs_c.JS_NewClassID; // CHANGED: now (rt, &id) — call s
 pub const newClass = qjs_c.JS_NewClass;
 pub const getClassID = qjs_c.JS_GetClassID;
 pub const isRegisteredClass = qjs_c.JS_IsRegisteredClass;
+pub const getClassName = qjs_c.JS_GetClassName;
 
 // ─── Module support ────────────────────────────────────────────
 pub const setModuleLoaderFunc = qjs_c.JS_SetModuleLoaderFunc;
@@ -363,6 +368,7 @@ pub const setPropertyFunctionList = qjs_c.JS_SetPropertyFunctionList;
 pub const setInterruptHandler = qjs_c.JS_SetInterruptHandler;
 
 // ─── SharedArrayBuffer ──────────────────────────────────────────
+pub const SharedArrayBufferFunctions = qjs_c.JSSharedArrayBufferFunctions;
 pub const setSharedArrayBufferFunctions = qjs_c.JS_SetSharedArrayBufferFunctions;
 
 // ─── Bytecode write/read ────────────────────────────────────────

@@ -8,18 +8,34 @@ const gpa = std.heap.smp_allocator;
 
 var db_class_id: c.ClassID = 0;
 
-// SQLITE_TRANSIENT is ((destructor_fn)-1) in C. translateC's comptime
-// @ptrFromInt(-1) into ?*fn fails Zig 0.16's alignment check, so hold the
-// address in a module-level var (runtime → no comptime check; fn alignment
-// is 1 at runtime so 0xFFFF... passes).
-var g_transient_addr: usize = undefined;
-
-fn initTransient() void {
-    g_transient_addr = @bitCast(@as(isize, -1));
+fn sqliteFree(p: ?*anyopaque) callconv(.c) void {
+    std.c.free(p);
 }
 
-fn transientDestructor() sqlite_c.sqlite3_destructor_type {
-    return @ptrFromInt(g_transient_addr);
+fn bindOwnedText(stmt: *sqlite_c.sqlite3_stmt, index: c_int, ptr: [*]const u8, len: usize) !void {
+    if (len == 0) {
+        if (sqlite_c.sqlite3_bind_text(stmt, index, "", 0, null) != sqlite_c.SQLITE_OK) return error.BindFailed;
+        return;
+    }
+    const raw = std.c.malloc(len) orelse return error.BindFailed;
+    const dst: [*]u8 = @ptrCast(raw);
+    @memcpy(dst[0..len], ptr[0..len]);
+    if (sqlite_c.sqlite3_bind_text(stmt, index, dst, @intCast(len), sqliteFree) != sqlite_c.SQLITE_OK) {
+        return error.BindFailed;
+    }
+}
+
+fn bindOwnedBlob(stmt: *sqlite_c.sqlite3_stmt, index: c_int, ptr: [*]const u8, len: usize) !void {
+    if (len == 0) {
+        if (sqlite_c.sqlite3_bind_blob(stmt, index, "", 0, null) != sqlite_c.SQLITE_OK) return error.BindFailed;
+        return;
+    }
+    const raw = std.c.malloc(len) orelse return error.BindFailed;
+    const dst: [*]u8 = @ptrCast(raw);
+    @memcpy(dst[0..len], ptr[0..len]);
+    if (sqlite_c.sqlite3_bind_blob(stmt, index, raw, @intCast(len), sqliteFree) != sqlite_c.SQLITE_OK) {
+        return error.BindFailed;
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────
@@ -166,8 +182,7 @@ fn jsValueToBind(
         var len: usize = 0;
         const ptr = c.toCStringLen(ctx, &len, val) orelse return error.BindFailed;
         defer c.freeCString(ctx, ptr);
-        const rc = sqlite_c.sqlite3_bind_text(stmt, index, ptr, @intCast(len), transientDestructor());
-        if (rc != sqlite_c.SQLITE_OK) return error.BindFailed;
+        try bindOwnedText(stmt, index, ptr, len);
     } else if (c.isNull(val) != 0) {
         const rc = sqlite_c.sqlite3_bind_null(stmt, index);
         if (rc != sqlite_c.SQLITE_OK) return error.BindFailed;
@@ -179,8 +194,7 @@ fn jsValueToBind(
         // Check for ArrayBuffer / Uint8Array (blob binding).
         var ab_size: usize = 0;
         if (c.getArrayBuffer(ctx, &ab_size, val)) |ab_ptr| {
-            const rc = sqlite_c.sqlite3_bind_blob(stmt, index, @ptrCast(ab_ptr), @intCast(ab_size), transientDestructor());
-            if (rc != sqlite_c.SQLITE_OK) return error.BindFailed;
+            try bindOwnedBlob(stmt, index, @ptrCast(ab_ptr), ab_size);
             return;
         }
         if (c.hasException(ctx)) {
@@ -189,8 +203,7 @@ fn jsValueToBind(
         }
         var u8_size: usize = 0;
         if (c.getUint8Array(ctx, &u8_size, val)) |u8_ptr| {
-            const rc = sqlite_c.sqlite3_bind_blob(stmt, index, @ptrCast(u8_ptr), @intCast(u8_size), transientDestructor());
-            if (rc != sqlite_c.SQLITE_OK) return error.BindFailed;
+            try bindOwnedBlob(stmt, index, @ptrCast(u8_ptr), u8_size);
             return;
         }
         if (c.hasException(ctx)) {
@@ -676,7 +689,6 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
 // ── setup(ctx) ───────────────────────────────────────────────────
 
 pub fn setup(ctx: *c.Context) void {
-    initTransient();
     {
         var db_def = c.ClassDef{
             .class_name = "Database",

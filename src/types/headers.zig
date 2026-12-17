@@ -231,7 +231,7 @@ pub fn acquire() ?*HeadersData {
     hdrPoolLock();
     if (hdr_pool_n > 0) {
         hdr_pool_n -= 1;
-        if (builtin.is_test or builtin.mode == .Debug) {
+        if (builtin.is_test or builtin.mode == .debug) {
             _ = stat_pool_hit.fetchAdd(1, .monotonic);
         }
         const h = hdr_pool[hdr_pool_n];
@@ -240,7 +240,7 @@ pub fn acquire() ?*HeadersData {
         return h;
     }
     hdrPoolUnlock();
-    if (builtin.is_test or builtin.mode == .Debug) {
+    if (builtin.is_test or builtin.mode == .debug) {
         _ = stat_pool_miss.fetchAdd(1, .monotonic);
     }
     const h = gpa.create(HeadersData) catch return null;
@@ -291,7 +291,7 @@ pub const HeadersData = struct {
         // the old comment was stale since Zig 0.15 (5×24 + atomic = 128B).
         // Small GC object, not a hot array element — size guard documents
         // cold-bridge intent and catches future std layout drift.
-        std.debug.assert(@sizeOf(HeadersData) <= 128);
+        std.debug.assert(@sizeOf(HeadersData) <= 5 * @sizeOf(std.ArrayList(u8)) + @sizeOf(std.atomic.Value(usize)));
         std.debug.assert(@alignOf(HeadersData) >= @alignOf(usize));
     }
 
@@ -590,6 +590,17 @@ pub fn headersGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c
     return arr;
 }
 
+pub fn headersGetSetCookie(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const data = extractHeadersData(ctx, this_val) orelse return c.newArray(ctx);
+    const vals = data.getAllValues("set-cookie");
+    const arr = c.newArray(ctx);
+    for (vals, 0..) |v, i| {
+        const s = zigStringToJS(ctx, v);
+        _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), s, c.PROP_C_W_E);
+    }
+    return arr;
+}
+
 pub fn headersHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = argc;
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_FALSE;
@@ -821,6 +832,7 @@ pub fn setup(ctx: ?*c.Context) void {
     const methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
         .{ .name = "get", .func = &headersGet, .len = 1 },
         .{ .name = "getAll", .func = &headersGetAll, .len = 1 },
+        .{ .name = "getSetCookie", .func = &headersGetSetCookie, .len = 0 },
         .{ .name = "has", .func = &headersHas, .len = 1 },
         .{ .name = "set", .func = &headersSet, .len = 2 },
         .{ .name = "append", .func = &headersAppend, .len = 2 },

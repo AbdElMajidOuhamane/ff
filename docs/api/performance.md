@@ -1,12 +1,12 @@
 ---
 title: performance
-description: performance.now() — monotonic milliseconds, and nothing else.
+description: performance.now() and performance.timeOrigin — monotonic milliseconds and time origin.
 order: 9
 ---
 
 # `performance`
 
-One method:
+High-resolution monotonic timing:
 
 ```js
 const t0 = performance.now();
@@ -31,8 +31,10 @@ console.log(performance.now());   // 0.041…
 
 It reads the monotonic clock (`.awake` — `CLOCK_MONOTONIC` /
 `UPTIME_RAW`), latches the origin on first use, and divides nanoseconds by
-`1e6`. Only `performance.now` exists — there are no `mark`, `measure`,
-`timeOrigin`, or `navigation` members.
+`1e6`. On the main thread, `performance.timeOrigin` is also defined as the
+realtime millisecond timestamp (`CLOCK_REALTIME`) at runtime initialization.
+There are no `mark`, `measure`, or `navigation` members (and `timeOrigin` is
+absent inside `Worker`s).
 
 ## Timing patterns
 
@@ -87,7 +89,7 @@ human-visible timings in logs.
   `0.041000000000000002` noise.
 - Sub-millisecond values are real but coarse — single samples are noise;
   average over iterations.
-- In Workers `performance.now()` shares the process-wide `perf_origin_ns` origin latched on the first call.
+- In Workers, each `Worker` has its own thread-local `performance.now()` origin latched on its first call (and `performance.timeOrigin` is not defined).
 
 ## See also
 

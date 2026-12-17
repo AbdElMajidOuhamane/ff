@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fuzz = @import("../testing/fuzz.zig");
 const h2s = @import("http2_server.zig");
+const http_native = @import("http_native.zig");
 const h2 = @import("nghttp2_c.zig");
 
 // HTTP/2 session state machine without network: drive the nghttp2
@@ -37,8 +38,9 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 10);
-    comptime assert(10 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(10 == @typeInfo(Op).@"enum".field_names.len);
 
+    try http_native.ensureTables(512);
     _ = h2s.initSession(SLOT) orelse return error.NoSession;
     var buf: [8192]u8 = undefined;
     var big: [4096]u8 = undefined;
@@ -52,7 +54,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         }
         var sess = h2s.getSession(SLOT) orelse return error.LostSession;
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .begin => {
                 var fr = baseFrame(randSid(rand), h2.HEADERS, 0);
@@ -140,7 +142,7 @@ fn udata() ?*anyopaque {
 fn baseFrame(stream_id: i32, typ: u8, flags: u8) h2.Frame {
     return .{
         .hd = .{ .length = 0, .stream_id = stream_id, .type = typ, .flags = flags, .reserved = 0 },
-        .payload = [_]u8{0} ** 32,
+        .payload = @splat(0),
     };
 }
 

@@ -4,14 +4,14 @@
 
 <h1>Fairyfly Runtime</h1>
 
-<p><strong>A lightweight, serverless-first backend JavaScript runtime built with Zig and powered by <a href="https://github.com/quickjs-ng/quickjs">QuickJS-ng</a>.</strong></p>
+<p><strong>A lightweight, serverless-first backend JavaScript &amp; TypeScript runtime built with Zig and powered by <a href="https://github.com/quickjs-ng/quickjs">QuickJS-ng</a>.</strong></p>
 
 <p>
   <a href="https://github.com/AbdElMajidOuhamane/ff/actions/workflows/ci.yml"><img src="https://github.com/AbdElMajidOuhamane/ff/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/AbdElMajidOuhamane/ff/releases/latest"><img src="https://img.shields.io/github/v/release/AbdElMajidOuhamane/ff" alt="Release" /></a>
   <a href="https://www.fairyfly.dev/"><img src="https://img.shields.io/badge/docs-fairyfly.dev-blue" alt="Docs" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue.svg" alt="License: MPL-2.0" /></a>
-  <img src="https://img.shields.io/badge/zig-0.16-F7A41D" alt="Zig 0.16" />
+  <img src="https://img.shields.io/badge/zig-0.17.1-F7A41D" alt="Zig 0.17.1" />
 </p>
 
 <p>
@@ -40,8 +40,9 @@ Modern backend and serverless workloads don't need a 50+ MB runtime just to boot
 
 - **Instant cold starts** — serverless functions, microVMs, CLI tools, and short-lived jobs boot in milliseconds.
 - **Tight memory budgets** — run dense workloads in strictly capped containers without V8 heap overhead.
-- **Batteries included** — HTTP/1.1 & HTTP/2, TLS, WebSockets, SQLite, Postgres, `fetch`, workers, crypto, and cron all ship in one `ff` binary.
-- **A codebase that fits in your head** — ~42k lines of auditable Zig across ~90 files, running on a single OS thread with `libxev`.
+- **Batteries included** — HTTP/1.1 & HTTP/2, TLS, WebSockets, SQLite, Postgres, Redis, `fetch`, native TypeScript stripping, JWT, S3/R2, Schema validation, `Cache`/`RateLimiter`, structured `Logger`, workers, crypto, and cron all ship in one `ff` binary.
+- **Lazy by design** — 27 built-in subsystems are registered via self-replacing globals (`src/engine/lazy_api.zig`), so scripts only pay for the APIs they touch.
+- **A codebase that fits in your head** — ~62k lines of auditable Zig across 119 files, running on a single OS thread with `libxev`.
 
 **When NOT to use Fairyfly:** Fairyfly is *not* a browser engine or a Node.js drop-in clone. There is no DOM, no `window`, no `require()` / CommonJS, and no `node:` builtins — only pure-JS ESM packages (`ff imprint`). If you need full npm or browser parity, use Node.js, Bun, or Deno.
 
@@ -151,13 +152,16 @@ No `npm install` required for core backend primitives. Full signatures live in t
 
 | Capability | What's built in | Reference |
 |---|---|---|
-| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server, declarative routes, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
+| **TypeScript** | Zero-dependency `.ts`/`.mts`/`.cts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/guides/typescript) |
+| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server (configurable up to 65534 via `--max-connections`), declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
 | **TLS** | BearSSL TLS 1.2 for HTTPS, WSS, and Postgres `sslmode=verify-full` | [TLS guide](https://www.fairyfly.dev/docs/guides/tls) |
-| **SQLite & Postgres** | Embedded `Database` (WAL-ready) + native `sql` / `SQL` wire client with pooling & transactions | [SQLite](https://www.fairyfly.dev/docs/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/api/postgres) |
+| **SQLite, Postgres & Redis** | Embedded `Database` (WAL), native `sql`/`SQL` Postgres pool, and `Redis` RESP2 client | [SQLite](https://www.fairyfly.dev/docs/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/api/postgres) · [Redis](https://www.fairyfly.dev/docs/api/redis) |
+| **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/api/jwt) · [S3](https://www.fairyfly.dev/docs/api/s3) |
+| **Validation, Web Store & Logging** | `Schema`/`validate`, `cookies`, LRU+TTL `Cache`, `RateLimiter`, structured JSON `Logger`/`log` | [Schema](https://www.fairyfly.dev/docs/api/schema) · [Web Store](https://www.fairyfly.dev/docs/api/web-store) · [Logger](https://www.fairyfly.dev/docs/api/logger) |
 | **WebSocket, TCP & UDP** | Automatic server upgrades, `WebSocket` client, `tcp.connect` (128 slots), `udp` datagrams | [`WebSocket`](https://www.fairyfly.dev/docs/api/websocket) · [`tcp`](https://www.fairyfly.dev/docs/api/tcp) · [`udp`](https://www.fairyfly.dev/docs/api/udp) |
-| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream` | [`fetch`](https://www.fairyfly.dev/docs/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/api/streams) |
+| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream` | [`fetch`](https://www.fairyfly.dev/docs/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/api/streams) |
 | **Workers & Processes** | Up to 8 OS-thread `Worker`s, `child_process` (`spawn`/`exec`/`execSync`), `ffi` (source builds) | [`Worker`](https://www.fairyfly.dev/docs/api/worker) · [`child_process`](https://www.fairyfly.dev/docs/api/child-process) |
-| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder` | [`crypto`](https://www.fairyfly.dev/docs/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/api/url) |
+| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder`, `EventTarget`/`DOMException`, `navigator`, `escapeHtml`, `Uint8Array` helpers | [`crypto`](https://www.fairyfly.dev/docs/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/api/url) · [Web events](https://www.fairyfly.dev/docs/api/web-events) · [Global helpers](https://www.fairyfly.dev/docs/api/global-helpers) |
 | **FS, Timers & Cron** | Sync & `*Async` `fs`, `setTimeout`/`setInterval`, `queueMicrotask`, `ff.cron` (UTC cron & `@every`) | [`fs`](https://www.fairyfly.dev/docs/api/fs) · [`ff.cron`](https://www.fairyfly.dev/docs/api/cron) |
 | **Packaging & Binaries** | Pure-JS ESM package manager (`ff imprint`/`sever`) + bytecode & standalone executables (`ff compile`) | [Packages](https://www.fairyfly.dev/docs/guides/packages) · [Bytecode](https://www.fairyfly.dev/docs/guides/bytecode) |
 
@@ -178,14 +182,14 @@ ff test --allow-all
 | Flag | Purpose |
 |---|---|
 | `--allow-read`, `--allow-write` | Filesystem, `Response.file`, SQLite files & parent dir, `process.chdir`, TLS certs (`=<paths>`) |
-| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, `tcp.connect`, `udp`, Postgres (`host`, `host:port`, `*.domain`) |
+| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, `tcp.connect`, `udp`, Postgres, `Redis`, `S3Client` (`host`, `host:port`, `*.domain`) |
 | `--allow-env` | `process.env` and `PG*` / `DATABASE_URL` / `PGSSL*` (`=<names>`) |
 | `--allow-run`, `--allow-ffi`, `--allow-all` | Subprocesses & external `process.kill`; native `ffi`; or all categories |
 | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` | Explicitly block paths or hosts even when covered by an `--allow-*` grant |
 | `--deny-private-net` | Post-DNS SSRF blocking (loopback, RFC1918, CGNAT, link-local / `169.254.169.254`, private IPv6) |
 | `--simple-sandbox` | Linux kernel sandbox (Landlock LSM + seccomp-bpf keeping `io_uring_enter` allowed; fails closed on non-Linux) |
 | `--max-heap`, `--worker-heap`, `--max-stack` | Memory & stack caps (`64MB` default heap, `min(32MB, max-heap)` worker heap, `1MB` JS stack) |
-| `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, `.env` loader |
+| `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--max-connections`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, HTTP/WS connection cap, `.env` loader |
 
 Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/concepts/permissions).
 
@@ -193,8 +197,19 @@ Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/conc
 
 ## Benchmarks
 
-### Serverless MicroVM (2 vCPUs, 1 GB RAM)
+### Linux `io_uring` Serverless HTTP (`arm64`, 8 cores, `oha 1.17.0`, `c=64`)
 
+| Metric | **`ff` (`.ffbc` / JS)** | Bun 1.4.4 | Deno 2.9.8 | Node.js v26.13.0 |
+|---|---|---|---|---|
+| **Cold Start TTFR (p50)** | **2.44 ms** / **2.61 ms** | 5.51 ms | 10.60 ms | 34.16 ms |
+| **Peak RSS (under load)** | **7.93 MB** / **9.58 MB** | 55.16 MB | 81.91 MB | 131.49 MB |
+| **`GET /ping`** | **174,504 req/s** (`0.36 ms`) | 124,098 req/s | 143,951 req/s | 37,036 req/s |
+| **`GET /json`** | **167,442 req/s** (`0.38 ms`) | 131,771 req/s | 137,256 req/s | 35,328 req/s |
+| **`POST /verify` (WebCrypto HMAC)** | **56,536 req/s** (`1.12 ms`) | 44,036 req/s | 26,983 req/s | 11,973 req/s |
+
+Full results & methodology: [`bench/serverless/results/REPORT.md`](bench/serverless/results/REPORT.md).
+
+### Serverless MicroVM (2 vCPUs, 1 GB RAM)
 Measured in isolated microVMs comparing cold-start boot and sustained high-concurrency HTTP throughput (`oha`, 5,000,000 requests @ 500 concurrent connections).
 
 #### Phase 1: Isolated Cold Start (First Request Wake)
@@ -222,7 +237,7 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 
 ```
 ┌──────────────────────────────────────────────────┐
-│ JavaScript source (.js files)                    │
+│ JavaScript / TypeScript (.js / .ts via ts_strip) │
 └──────────────────┬───────────────────────────────┘
                    │ QuickJS-ng parser
 ┌──────────────────▼───────────────────────────────┐
@@ -230,12 +245,14 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 └──────────────────┬───────────────────────────────┘
                    │ C ABI (src/c.zig → quickjs_shim.zig)
 ┌──────────────────▼───────────────────────────────┐
-│ Zig API layer                                    │
+│ Zig API layer (Lazy Global API Registry)         │
+│   engine/   engine, lazy_api, quickjs_shim       │
 │   api/      console, fs, process, permissions,   │
 │             crypto, url, fetch, sqlite, sql,     │
-│             websocket, udp, child_process, cron, │
-│             stdio, ffi                           │
-│   net/      http_native (512-slot SoA server),   │
+│             redis, jwt, s3, schema, web_store,   │
+│             logger, router, websocket, udp,      │
+│             child_process, cron, stdio, ffi      │
+│   net/      http_native (SoA server, 512 slots default),│
 │             http2_server, pg_client, async_fetch,│
 │             tcp_api, ws_client, ws_native        │
 │   event/    loop, timers, microtasks             │
@@ -251,19 +268,19 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 └──────────────────────────────────────────────────┘
 ```
 
-**Hot-path design:** 512-slot Structure-of-Arrays (SoA) connection table with packed 2-byte `ConnFlags`, static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB), refcounted `HeadersData` shared across threads, zero-copy URL slices, and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
+**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; Structure-of-Arrays (SoA) connection table (512 slots by default, configurable up to 65534 via `--max-connections`; TLS/HTTP/2 capped at 512) with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
 
 ---
 
 ## Documentation
 
-The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 49 pages):
+The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 58 pages):
 
 | Section | What it covers |
 |---|---|
 | [Getting Started](https://www.fairyfly.dev/docs/getting-started/introduction) | Introduction, installation, 5-minute quickstart |
 | [Concepts](https://www.fairyfly.dev/docs/concepts/permissions) | Permissions, event loop, concurrency, errors, architecture |
-| [Guides](https://www.fairyfly.dev/docs/guides/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, deploy |
+| [Guides](https://www.fairyfly.dev/docs/guides/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, TypeScript, deploy |
 | [API Reference](https://www.fairyfly.dev/docs/api/overview) | Every global and built-in module on one page |
 | [Reference](https://www.fairyfly.dev/docs/reference/cli) | CLI commands, hard limitations, Node/browser compatibility, examples |
 
@@ -280,10 +297,10 @@ ff --watch <file|start> [args...]           Restart child on file changes (200 m
 ff test [filter] [--allow-*]                Run test/*.test.js
 ff repl                                     Interactive REPL
 ff upgrade [--check]                        Self-update from GitHub Releases
-ff compile <f.js> [--standalone] [-o <out>] Compile to bytecode (.ffbc) or standalone binary
+ff compile <f.js|ts> [--standalone] [-o o]  Compile to bytecode (.ffbc) or standalone binary
 ff fmt [--write|-w|--check] <files...>      Format via prettier (--check default)
 ff -e <code> [--allow-*]                    Run inline JavaScript
-ff <file.js> [--allow-*]                    Run a JavaScript file
+ff <file.js|ts> [--allow-*]                 Run a JavaScript or TypeScript file
 ```
 
 Full flags, environment variables (`FF_*`, `HTTP_PROXY`/`HTTPS_PROXY`), and exit codes: [CLI Reference](https://www.fairyfly.dev/docs/reference/cli).
@@ -292,7 +309,7 @@ Full flags, environment variables (`FF_*`, `HTTP_PROXY`/`HTTPS_PROXY`), and exit
 
 ## Building from Source
 
-Requires **Zig 0.16** (`0.16.0`) and a POSIX system (macOS or Linux). Vendored C dependencies (`quickjs-ng`, `BearSSL`, `SQLite`, `nghttp2`) are gitignored — fetch them first:
+Requires **Zig 0.17** (`0.17.1`) and a POSIX system (macOS or Linux). Vendored C dependencies (`quickjs-ng`, `BearSSL`, `SQLite`, `nghttp2`) are gitignored — fetch them first:
 
 ```sh
 ./scripts/fetch-vendors.sh   # pinned versions, BearSSL SHA-256 verified
@@ -342,7 +359,7 @@ Three rules to keep in mind when writing Fairyfly code:
 2. **No `Buffer` or browser DOM** — use standard `Uint8Array` / `ArrayBuffer`.
 3. **No `process.nextTick`** — use `queueMicrotask()`.
 
-For all hard resource caps (512 HTTP connections, 128 timers, 8 workers, 1 MB HTTP/1.1 request body cap, 10 MB response cap) and Node/browser differences, see [Limitations](https://www.fairyfly.dev/docs/reference/limitations) and [Compatibility](https://www.fairyfly.dev/docs/reference/compatibility).
+For all hard resource caps (512 default HTTP connections — configurable via `--max-connections`, 128 timers, 8 workers, 1 MB HTTP/1.1 request body cap, 10 MB response cap) and Node/browser differences, see [Limitations](https://www.fairyfly.dev/docs/reference/limitations) and [Compatibility](https://www.fairyfly.dev/docs/reference/compatibility).
 
 ---
 

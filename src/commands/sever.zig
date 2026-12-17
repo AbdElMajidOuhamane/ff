@@ -2,9 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
-const c = @cImport({
-    @cInclude("stdio.h");
-});
 
 // ff sever [pkg[@ver] ...] [--force]
 //   with names: remove named packages + pnpm-style prune of everything not
@@ -430,12 +427,18 @@ fn promptYesNo(gpa: Alloc, n_pkgs: usize, n_deps: usize) bool {
     _ = gpa;
     std.debug.print("Remove all {d} installed packages and clear {d} dependencies? [y/N] ", .{ n_pkgs, n_deps });
     var ans: [16]u8 = undefined;
-    // PORTABLE FIX: glibc/host translate-c exposes stdin as fn () -> FILE*,
-    // musl translate-c exposes it as a global FILE* variable.
-    // Branch on the translated type so both targets compile.
-    const stdin_stream = if (@typeInfo(@TypeOf(c.stdin)) == .@"fn") c.stdin() else c.stdin;
-    const line = c.fgets(@ptrCast(&ans), ans.len, stdin_stream) orelse return false;
-    const len = std.mem.len(line);
+    var len: usize = 0;
+    while (len < ans.len) {
+        var ch: [1]u8 = undefined;
+        const n = std.c.read(0, &ch, 1);
+        if (n <= 0) {
+            if (len == 0) return false;
+            break;
+        }
+        ans[len] = ch[0];
+        len += 1;
+        if (ch[0] == '\n') break;
+    }
     if (len == 0) return false;
     const ch = ans[0];
     return ch == 'y' or ch == 'Y';

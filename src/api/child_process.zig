@@ -79,8 +79,8 @@ const Slot = struct {
 var slots: [MAX_CHILDREN]Slot = undefined; // zero-init in setup() → __bss
 
 // Hot column: the only thing drainCompleted scans.
-var states: [MAX_CHILDREN]u8 = [_]u8{ST_FREE} ** MAX_CHILDREN;
-var gens: [MAX_CHILDREN]u32 = [_]u32{0} ** MAX_CHILDREN;
+var states: [MAX_CHILDREN]u8 = @splat(ST_FREE);
+var gens: [MAX_CHILDREN]u32 = @splat(0);
 var live: usize = 0;
 
 comptime {

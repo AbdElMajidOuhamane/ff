@@ -345,5 +345,15 @@ const cFsErr = child_process.spawn(process.argv[0], [
 const stFsErr = await cFsErr.wait();
 check("unhandled error after fs.readFileAsync exits 1 cleanly", stFsErr.code === 1);
 
+// 19. --max-connections CLI flag validation
+const cMcZero = child_process.spawn(process.argv[0], ["--max-connections=0", "-e", "1"]);
+check("--max-connections=0 fails non-zero", (await cMcZero.wait()).code !== 0);
+const cMcOver = child_process.spawn(process.argv[0], ["--max-connections=65535", "-e", "1"]);
+check("--max-connections=65535 fails non-zero", (await cMcOver.wait()).code !== 0);
+const cMcOk = child_process.spawn(process.argv[0], ["--max-connections=20000", "-e", "console.log('MC_OK')"]);
+const stMcOk = await cMcOk.wait();
+const outMcOk = decode(cMcOk.stdout) + decode(cMcOk.stderr);
+check("--max-connections=20000 succeeds", stMcOk.code === 0 && outMcOk.includes("MC_OK"));
+
 done("new_features");
 process.exit(0);

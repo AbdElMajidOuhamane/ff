@@ -8,7 +8,7 @@ order: 13
 
 The three objects shared by `fetch` and `http.serve`:
 
-- **`Request`** — an outbound request (or the inbound one, in a handler)
+- **`Request`** — an outbound request passed to `fetch()`
 - **`Response`** — what you return from a handler or get from `fetch`
 - **`Headers`** — a case-insensitive header collection
 
@@ -175,6 +175,7 @@ h.toString();            // "accept: application/json\r\naccept: text/plain"
 |---|---|---|
 | `get(name)` | `(string) → string \| null` | Multi-values joined with `, ` (except `cookie` → `; `, and `set-cookie` → first value only) |
 | `getAll(name)` | `(string) → string[]` | **Non-standard** (removed from the spec) |
+| `getSetCookie()` | `() → string[]` | All `set-cookie` header values as an array |
 | `has(name)` | `(string) → boolean` | |
 | `set(name, value)` | `(string, string)` | Replaces existing entries for `name` (uses swap-remove) |
 | `append(name, value)` | `(string, string)` | |
@@ -205,11 +206,12 @@ res.headers.forEach((v, k) => console.log(k, v));
 - **Stream body borrow** — In HTTP/1.1 chunked streaming, oversized binary chunks (>16 KB) are emitted one slice per write, copied into the write buffer, and the `Uint8Array` / `ArrayBuffer` backing buffer is retained until the last slice drains. If the producer mutates the buffer in-place while streaming, not-yet-written slices reflect the mutation.
 - **HTTP/2 stream responses** — Returning a `ReadableStream` body over HTTP/2 returns `501 Not Implemented`.
 - **`headers.size` is a method** — `h.size` evaluates to a function, not a
-  number; call `h.size()` for the count. Same for `URLSearchParams.size`.
+  number; call `h.size()` for the count (same for `FormData.size()`, whereas `URLSearchParams.size` is a getter property).
 - `clone()` snapshots headers and buffered body; the source stays readable. A `ReadableStream` body is not carried over — the clone's `body` is an empty, already-closed stream.
 - `new Response(body)` copies the bytes; mutating the original afterwards
   does not change the response.
 - `Response.redirect(url)` without a URL **throws** — and with one it still sends no `Location` header, so clients never follow it.
+- **Do not use `val instanceof Response`** — `Response` is a native factory without a standard JS prototype chain, so `val instanceof Response` throws `TypeError: operand 'prototype' property is not an object`. Duck-type instead (for example, `typeof val?.status === "number" && val.headers && typeof val.text === "function"`).
 - In a handler, the third argument (`body`) is already a **string** — you
   don't call `.text()` on it.
 
@@ -218,4 +220,4 @@ res.headers.forEach((v, k) => console.log(k, v));
 - [`fetch`](/docs/api/fetch) — using `Request` outbound
 - [HTTP Server](/docs/guides/http-server) — returning `Response`
 - [Blob and FormData](/docs/api/blobs-formdata) — `blob()` / `formData()`
-- [WebSocket](/docs/api/websocket) — the `101` response
+- [WebSocket](/docs/api/websocket) — automatic WebSocket upgrades on `http.serve`

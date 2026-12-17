@@ -48,19 +48,19 @@ const WORKER_STACK_SIZE: usize = 1024 * 1024;
 pub var pending: std.atomic.Value(u64) = .{ .raw = 0 };
 
 // Preallocated SoA slots
-var states: [MAX_JOBS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){.{ .raw = @intFromEnum(State.free) }} ** MAX_JOBS;
+var states: [MAX_JOBS]std.atomic.Value(u8) = @splat(.{ .raw = @backingInt(State.free) });
 var ops: [MAX_JOBS]Op = undefined;
 var costs: [MAX_JOBS]u6 = undefined;
 var passwords: [MAX_JOBS][MAX_PASSWORD]u8 = undefined;
-var password_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
+var password_lens: [MAX_JOBS]usize = @splat(0);
 var hashes: [MAX_JOBS][MAX_HASH_STR]u8 = undefined;
-var hash_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
+var hash_lens: [MAX_JOBS]usize = @splat(0);
 var salts: [MAX_JOBS][16]u8 = undefined;
 var outs: [MAX_JOBS][MAX_HASH_STR]u8 = undefined;
-var out_lens: [MAX_JOBS]usize = [_]usize{0} ** MAX_JOBS;
-var errs: [MAX_JOBS]u8 = [_]u8{ERR_OK} ** MAX_JOBS;
-var resolve_funcs: [MAX_JOBS]?c.Value = [_]?c.Value{null} ** MAX_JOBS;
-var reject_funcs: [MAX_JOBS]?c.Value = [_]?c.Value{null} ** MAX_JOBS;
+var out_lens: [MAX_JOBS]usize = @splat(0);
+var errs: [MAX_JOBS]u8 = @splat(ERR_OK);
+var resolve_funcs: [MAX_JOBS]?c.Value = @splat(null);
+var reject_funcs: [MAX_JOBS]?c.Value = @splat(null);
 
 var free_list: [MAX_JOBS]u16 = undefined;
 var free_count: usize = MAX_JOBS;
@@ -76,7 +76,7 @@ var shutdown_requested = false;
 var pool_started = false;
 var async_initialized = false;
 
-var worker_threads: [4]?std.Thread = [_]?std.Thread{null} ** 4;
+var worker_threads: [4]?std.Thread = @splat(null);
 var num_workers: usize = 0;
 var job_pipe: [2]std.posix.fd_t = .{ -1, -1 };
 
@@ -109,14 +109,14 @@ fn acquireSlot() ?usize {
     if (free_count == 0) return null;
     free_count -= 1;
     const s: usize = free_list[free_count];
-    states[s].store(@intFromEnum(State.busy), .release);
+    states[s].store(@backingInt(State.busy), .release);
     return s;
 }
 
 fn releaseSlot(s: usize) void {
     poolLock();
     defer poolUnlock();
-    states[s].store(@intFromEnum(State.free), .release);
+    states[s].store(@backingInt(State.free), .release);
     out_lens[s] = 0;
     password_lens[s] = 0;
     hash_lens[s] = 0;
@@ -242,7 +242,7 @@ fn ensureStarted(ctx: ?*c.Context) !void {
 
 fn wakeAllWorkers() void {
     if (job_pipe[1] < 0) return;
-    var b: [4]u8 = [_]u8{1} ** 4;
+    var b: [4]u8 = @splat(1);
     _ = std.c.write(job_pipe[1], &b, num_workers);
 }
 
@@ -269,13 +269,13 @@ pub fn deinit() void {
         async_armed = false;
     }
     for (0..MAX_JOBS) |s| {
-        if (states[s].load(.acquire) != @intFromEnum(State.free)) {
+        if (states[s].load(.acquire) != @backingInt(State.free)) {
             freeResolvers(null, s);
             std.crypto.secureZero(u8, passwords[s][0..]);
             std.crypto.secureZero(u8, hashes[s][0..]);
             std.crypto.secureZero(u8, salts[s][0..]);
             std.crypto.secureZero(u8, outs[s][0..]);
-            states[s].store(@intFromEnum(State.free), .release);
+            states[s].store(@backingInt(State.free), .release);
         }
     }
 }
@@ -303,7 +303,7 @@ fn runJob(slot: usize) void {
         std.crypto.secureZero(u8, passwords[slot][0..]);
         std.crypto.secureZero(u8, hashes[slot][0..]);
         std.crypto.secureZero(u8, salts[slot][0..]);
-        states[slot].store(@intFromEnum(State.done), .release);
+        states[slot].store(@backingInt(State.done), .release);
         _ = pending.fetchSub(1, .acq_rel);
         async_h.notify() catch {};
     }
@@ -465,7 +465,7 @@ pub fn submitVerify(
 fn doneMask() u64 {
     var mask: u64 = 0;
     inline for (0..MAX_JOBS) |i| {
-        if (states[i].load(.acquire) == @intFromEnum(State.done)) {
+        if (states[i].load(.acquire) == @backingInt(State.done)) {
             mask |= @as(u64, 1) << @intCast(i);
         }
     }
@@ -474,8 +474,8 @@ fn doneMask() u64 {
 
 fn claimSlot(s: usize) bool {
     return states[s].cmpxchgStrong(
-        @intFromEnum(State.done),
-        @intFromEnum(State.claimed),
+        @backingInt(State.done),
+        @backingInt(State.claimed),
         .acq_rel,
         .acquire,
     ) == null;

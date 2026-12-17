@@ -16,13 +16,13 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 4);
-    comptime assert(4 == @typeInfo(Op).@"enum".fields.len);
+    comptime assert(4 == @typeInfo(Op).@"enum".field_names.len);
 
     var buf: [256]u8 = undefined;
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
         const op = fuzz.randomEnum(rand, Op);
-        if (!enabled[@intFromEnum(op)]) continue;
+        if (!enabled[@backingInt(op)]) continue;
         switch (op) {
             .header => try fuzzHeader(rand, &buf),
             .roundtrip => try fuzzRoundtrip(rand),

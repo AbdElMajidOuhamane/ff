@@ -320,7 +320,7 @@ pub fn apply(cfg: *const perm.Config) SandboxError!void {
     if (comptime builtin.os.tag != .linux) {
         return error.SandboxUnsupportedOnOs;
     } else {
-        const nnp_rc = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+        const nnp_rc = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
         if (std.os.linux.errno(nnp_rc) != .SUCCESS) return error.NoNewPrivsFailed;
 
         try applyLandlock(cfg);
@@ -332,7 +332,7 @@ pub fn apply(cfg: *const perm.Config) SandboxError!void {
             .filter = &insns,
         };
         const sec_rc = std.os.linux.prctl(
-            @intFromEnum(std.os.linux.PR.SET_SECCOMP),
+            @backingInt(std.os.linux.PR.SET_SECCOMP),
             std.os.linux.SECCOMP.MODE.FILTER,
             @intFromPtr(&prog),
             0,

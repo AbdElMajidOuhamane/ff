@@ -8,6 +8,10 @@ order: 1
 
 `http.serve` starts an HTTP server (bound to `0.0.0.0` by default, or `options.hostname`). You can pass either a request handler function `(url, method, body, headers) => Response` or a declarative routes table `{ "GET /path/:id": handler }`.
 
+> **One listener per process.** Call `http.serve` once and mount all routes on
+> that server. A second call reuses the first listener, replaces the global
+> handler, and reports the first server's port.
+
 ## Permissions
 
 Servers are deny-by-default. Every `http.serve` needs `--allow-net` on the
@@ -329,7 +333,7 @@ needs the listener grant.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Concurrent connections | 512 | 513th connection is accepted and immediately closed (does not wait) |
+| Concurrent connections | 512 default (`--max-connections` `1`–`65534`; TLS/HTTP/2 capped at 512) | Excess connection is accepted and immediately closed (does not wait) |
 | Request head (HTTP/1.1) | 4 KB (request line + header block) | Beyond → `431 Request Header Fields Too Large` |
 | Request headers (HTTP/2) | 64 KiB | Beyond → `431 Request Header Fields Too Large` |
 | Request body (HTTP/1.1) | 1 MB hard cap (4 KB static buffer spills to heap; 64 MB global spill budget) | Beyond 1 MB → `413 Payload Too Large`; global budget exhausted → `503 Service Unavailable` (HTTP/2 allows 10 MB/stream, 16 MB/session) |
@@ -366,5 +370,6 @@ pass inline PEM, which needs no file grant.
 
 - [Permissions](/docs/concepts/permissions) — flags, scopes, denial contract
 - [http API](/docs/api/http) — full `http.serve` reference
+- [Global helpers](/docs/api/global-helpers) — built-in `escapeHtml` for HTML responses
 - [TLS guide](/docs/guides/tls) — HTTPS/WSS setup
 - [Limitations](/docs/reference/limitations) — every hard cap

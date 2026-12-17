@@ -110,7 +110,7 @@ Rules:
 
 - Workers stay open until `terminate()`. Even if a top-level startup throw exits the worker thread early, the parent still holds the worker slot open until `w.terminate()` is called.
 - The process exits once all workers are terminated (and the main loop drains).
-- Worker-side uncaught top-level throws, `onmessage` errors, timer errors, and microtask errors wake the parent immediately and surface via the parent's `onerror` (printing `[worker] unhandled error: …` or `[worker] timer error: …` diagnostics). Only top-level throws exit the worker thread; `onmessage`/timer/microtask errors leave the worker running.
+- Worker-side uncaught top-level throws, `onmessage` errors, timer errors, and microtask errors wake the parent immediately and surface via the parent's `onerror` (or print `[worker] unhandled error: …` on the parent side when `onerror` is not set; `[worker] error: …` / `[worker] timer error: …` diagnostics are also logged on the worker side). Only top-level throws exit the worker thread; `onmessage`/timer/microtask errors leave the worker running.
 - `postMessage` after `terminate()` throws — guard or null out the handle.
 
 ## Practical example: non-blocking hash endpoint
@@ -170,7 +170,7 @@ The handler returns a `Promise`, so the connection parks while the worker crunch
 | Max workers | 8 — the 9th throws `too many workers (max 8)` |
 | Worker heap | `min(32 MB, max-heap)` default, configurable via `--worker-heap` (`1 MB`–`max-heap`) |
 | Worker stack / CPU budget | JS stack inherits `--max-stack` (`1 MB` default, `128 KB`–`native/2`); OS thread stack auto-scales `>= max(8 MB, 2 * JS stack)`; inherits `--cpu-budget=<ms>` |
-| Worker scope | `console` + numeric timers (`setTimeout`/`setInterval`/`clear*`) + `queueMicrotask` + `structuredClone` + `crypto` (`randomUUID`, `getRandomValues`, `subtle`, `btoa`, `atob`; no `crypto.bcrypt`) + `performance` + `self` + `postMessage`/`onmessage`/`workerData` — no `http.serve`, `fetch`, `fs`, `TextEncoder`, `URL`, `Blob`, `process`, `ffi`, `tcp`, `udp`, `ff`, etc. |
+| Worker scope | `console` + numeric timers (`setTimeout`/`setInterval`/`clear*`) + `queueMicrotask` + `structuredClone` + `crypto` (`randomUUID`, `getRandomValues`, `subtle`, `btoa`, `atob`; no `crypto.bcrypt`) + `performance.now` + `self` + `postMessage`/`onmessage`/`workerData` — no `http.serve`, `fetch`, `fs`, `TextEncoder`, `URL`, `Blob`/`File`, `WritableStream`/`TransformStream`, `CompressionStream`, `Router`, `Redis`, `S3Client`, `jwt`, `Schema`, `Logger`, `process`, `ffi`, `tcp`, `udp`, `ff`, etc. |
 | Nested workers | Not supported — spawning from inside a worker fails |
 | Shutdown | Only via `terminate()`; process exits once all workers terminate |
 | Module size | Worker script capped at 10 MiB on load |

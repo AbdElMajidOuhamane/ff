@@ -1520,10 +1520,9 @@ fn copyClosure(
             specs.deinit(gpa);
         }
         try scanImports(gpa, found.bytes, &specs);
-        const base_dir = std.fs.path.dirname(found.logical);
         for (specs.items) |spec| {
             if (!isRelativeSpec(spec)) continue;
-            const joined = joinRelPaths(gpa, base_dir orelse ".", spec) catch |err| {
+            const joined = joinRelPaths(gpa, found.logical, spec) catch |err| {
                 cli.warn("cannot resolve '{s}' from '{s}' ({s})", .{ spec, found.logical, @errorName(err) });
                 continue;
             };
@@ -1669,4 +1668,8 @@ test "direct spec rejects unsafe input" {
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("github:../repo"));
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://github.com/owner/repo/tree/main"));
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("http://example.com/pkg.tar.gz"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("github:owner/repo bad"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("ftp://example.com/pkg"));
+    const cb = try parseDirectSpec("https://codeberg.org/owner/repo");
+    try std.testing.expectEqual(ForgeKind.codeberg, cb.kind.?);
 }

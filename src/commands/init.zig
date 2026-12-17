@@ -2,9 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
-const c = @cImport({
-    @cInclude("stdio.h");
-});
 
 // ff init [-y|--yes] [<dir>] — npm-style interactive scaffolding.
 // Prompts: name, version, description, entry point, author, license.
@@ -123,11 +120,18 @@ fn prompt(gpa: Alloc, label: []const u8, def: []const u8) ![]u8 {
         std.debug.print("{s} ({s}): ", .{ label, def });
     }
     var buf: [512]u8 = undefined;
-    const stdin_stream = if (@typeInfo(@TypeOf(c.stdin)) == .@"fn") c.stdin() else c.stdin;
-    const line = c.fgets(@ptrCast(&buf), buf.len, stdin_stream) orelse {
-        return try gpa.dupe(u8, def);
-    };
-    const len = std.mem.len(line);
+    var len: usize = 0;
+    while (len < buf.len) {
+        var ch: [1]u8 = undefined;
+        const n = std.c.read(0, &ch, 1);
+        if (n <= 0) {
+            if (len == 0) return try gpa.dupe(u8, def);
+            break;
+        }
+        buf[len] = ch[0];
+        len += 1;
+        if (ch[0] == '\n') break;
+    }
     var s: []const u8 = buf[0..len];
     s = std.mem.trimEnd(u8, s, "\r\n");
     s = std.mem.trim(u8, s, " \t");

@@ -60,7 +60,7 @@ fn parseCommand(arg: []const u8) Command {
 }
 fn shutdownRuntime(runtime: *engine.Runtime) void {
     engine.deinitNetwork();
-    runtime.event_loop.deinit();
+    runtime.deinitEventLoop();
     runtime.deinit();
 }
 fn parseCaFlag(init: std.process.Init) void {
@@ -93,6 +93,7 @@ fn parseLimits(init: std.process.Init) void {
             error.InvalidCpuBudget => cli.failWithHint("invalid --cpu-budget value", .{}, "cpu budget must be between 0 and 3600000 ms", .{}),
             error.InvalidWallTimeout => cli.failWithHint("invalid --wall-timeout value", .{}, "wall timeout must be between 0 and 3600000 ms", .{}),
             error.InvalidMaxLogBytes => cli.failWithHint("invalid --max-log-bytes value", .{}, "log cap must be 0..100MB (e.g. --max-log-bytes=64KB)", .{}),
+            error.InvalidMaxConnections => cli.failWithHint("invalid --max-connections value", .{}, "max connections must be between 1 and 65534 (e.g. --max-connections=4096)", .{}),
             error.MissingEnvFilePath => cli.failWithHint("--env-file requires a path", .{}, "usage: ff --env-file <path>", .{}),
             error.MissingStackSizeValue => cli.failWithHint("--max-stack requires a value", .{}, "usage: ff --max-stack <size> (e.g. --max-stack=1MB)", .{}),
             error.InvalidByteSize => cli.failWithHint("invalid byte size format", .{}, "use suffixes KB, MB, or GB (e.g. 64MB)", .{}),
@@ -136,6 +137,8 @@ fn isRuntimeFlag(arg: []const u8) bool {
         std.mem.startsWith(u8, arg, "--wall-timeout=") or
         std.mem.eql(u8, arg, "--max-log-bytes") or
         std.mem.startsWith(u8, arg, "--max-log-bytes=") or
+        std.mem.eql(u8, arg, "--max-connections") or
+        std.mem.startsWith(u8, arg, "--max-connections=") or
         std.mem.eql(u8, arg, "--simple-sandbox");
 }
 
@@ -146,7 +149,8 @@ fn skipRuntimeFlag(arg: []const u8, it: *std.process.Args.Iterator) void {
         std.mem.eql(u8, arg, "--worker-heap") or
         std.mem.eql(u8, arg, "--cpu-budget") or
         std.mem.eql(u8, arg, "--wall-timeout") or
-        std.mem.eql(u8, arg, "--max-log-bytes"))
+        std.mem.eql(u8, arg, "--max-log-bytes") or
+        std.mem.eql(u8, arg, "--max-connections"))
     {
         _ = it.next();
     }
@@ -189,11 +193,19 @@ fn parentWatchdog(parent: std.posix.pid_t) void {
     }
 }
 
+fn applySandboxIfRequested(runtime: *engine.Runtime) !void {
+    if (!limits.get().sandbox) return;
+    // Eagerly initialize libxev (io_uring_setup) before seccomp-bpf blocks
+    // io_uring_setup, so io_uring_enter stays allowed while new rings are blocked.
+    _ = try runtime.ensureEventLoop();
+    sandbox.applyIfRequested();
+}
+
 // Runs the event loop to quiescence, then exits 1 if anything threw —
 // a top-level throw, a rejected module promise, a failed job, or a
 // timer/microtask error. Previously every one of these exited 0.
 fn runAndExit(runtime: *engine.Runtime) void {
-    runtime.event_loop.runWithMicrotasks(runtime.ctx);
+    runtime.runEventLoop();
     if (microtasks.had_error) std.process.exit(1);
 }
 
@@ -248,7 +260,7 @@ fn run(init: std.process.Init) !void {
                                 if (bc_read == bc_size) {
                                     const runtime = try engine.Runtime.init(init.minimal.args);
                                     defer shutdownRuntime(runtime);
-                                    sandbox.applyIfRequested();
+                                    try applySandboxIfRequested(runtime);
                                     if (!runtime.evalBytecode(bc)) microtasks.had_error = true;
                                     runAndExit(runtime);
                                     return;
@@ -355,7 +367,7 @@ fn run(init: std.process.Init) !void {
             parseCaFlag(init);
             const runtime = try engine.Runtime.init(init.minimal.args);
             defer shutdownRuntime(runtime);
-            sandbox.applyIfRequested();
+            try applySandboxIfRequested(runtime);
             interrupt.enterJs(0, interrupt.monotonicNowMs());
             if (!runtime.eval(code, "<eval>")) microtasks.had_error = true;
             interrupt.leaveJs(0);
@@ -371,7 +383,7 @@ fn run(init: std.process.Init) !void {
             parseCaFlag(init);
             const runtime = try engine.Runtime.init(init.minimal.args);
             defer shutdownRuntime(runtime);
-            sandbox.applyIfRequested();
+            try applySandboxIfRequested(runtime);
             const allocator = std.heap.page_allocator;
             const buf = std.Io.Dir.cwd().readFileAllocOptions(
                 init.io,

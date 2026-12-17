@@ -64,14 +64,16 @@ const MAX_SESSION_OUTPUT: usize = 16 * 1024 * 1024;
 pub const FATAL: usize = std.math.maxInt(usize);
 
 comptime {
-    // MAX_CONN is owned by http_native; assert agreement, don't duplicate.
-    std.debug.assert(http_native.MAX_CONN == 512);
+    // MAX_CONN bounds are owned by http_native; assert agreement.
+    std.debug.assert(http_native.DEFAULT_MAX_CONN == 512);
+    std.debug.assert(http_native.MAX_CONN_CAP == 65534);
     // Layout guards (cf. http_native.zig ConnFlags asserts): hot scan keys
     // (StreamFlags + stream_ids) live in dedicated columns; Stream is the
     // cold payload only. Ratchet down.
+    const al_extra = @sizeOf(std.ArrayList(u8)) - 24;
     std.debug.assert(@sizeOf(StreamFlags) == 1);
-    std.debug.assert(@sizeOf(Stream) <= 672);
-    std.debug.assert(@sizeOf(Session) <= 704 * MAX_STREAMS + 128);
+    std.debug.assert(@sizeOf(Stream) <= 672 + 4 * al_extra);
+    std.debug.assert(@sizeOf(Session) <= (704 + 4 * al_extra) * MAX_STREAMS + 128);
 }
 
 // ── Stream ────────────────────────────────────────────────────────
@@ -193,10 +195,10 @@ pub const Slot = struct {
 pub const Session = struct {
     ng: ?*h2.Session = null,
     // Hot scan columns: only these are touched by per-frame lookups.
-    stream_ids: [MAX_STREAMS]i32 = [_]i32{0} ** MAX_STREAMS,
-    stream_flags: [MAX_STREAMS]StreamFlags = [_]StreamFlags{.{}} ** MAX_STREAMS,
+    stream_ids: [MAX_STREAMS]i32 = @splat(0),
+    stream_flags: [MAX_STREAMS]StreamFlags = @splat(.{}),
     // Cold payload column.
-    streams: [MAX_STREAMS]Stream = [_]Stream{.{}} ** MAX_STREAMS,
+    streams: [MAX_STREAMS]Stream = @splat(.{}),
     output: std.ArrayList(u8) = std.ArrayList(u8).empty,
     out_sent: usize = 0, // drained cursor into output
     out_chunk: usize = 0, // plaintext bytes currently in write_bufs
@@ -265,10 +267,36 @@ pub const Session = struct {
 // Pointers only: H1 slots (the common case) cost 8 bytes, not a Session.
 // Sessions are created on ALPN-h2 and destroyed on connection close.
 
-var sessions: [http_native.MAX_CONN]?*Session = [_]?*Session{null} ** http_native.MAX_CONN;
-var active_stream: [http_native.MAX_CONN]i32 = [_]i32{-1} ** http_native.MAX_CONN;
+var sessions: []?*Session = &.{};
+var active_stream: []i32 = &.{};
+var sessions_arena_state: std.heap.ArenaAllocator = undefined;
+var sessions_arena_ready: bool = false;
+var sessions_cap: usize = 0;
+
+pub fn initCapacity(cap: usize) !void {
+    if (sessions_arena_ready and sessions_cap == cap) return;
+    if (sessions_arena_ready) {
+        sessions_arena_state.deinit();
+        sessions_arena_ready = false;
+        sessions_cap = 0;
+    }
+    sessions_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    errdefer {
+        sessions_arena_state.deinit();
+        sessions_arena_ready = false;
+        sessions_cap = 0;
+    }
+    const a = sessions_arena_state.allocator();
+    sessions = try a.alloc(?*Session, cap);
+    @memset(sessions, null);
+    active_stream = try a.alloc(i32, cap);
+    @memset(active_stream, 0);
+    sessions_cap = cap;
+    sessions_arena_ready = true;
+}
 
 pub fn getSession(slot_id: usize) ?*Session {
+    if (slot_id >= sessions.len) return null;
     return sessions[slot_id];
 }
 
@@ -287,12 +315,13 @@ pub fn markWriteArmed(slot_id: usize) void {
 }
 
 pub fn removeSession(slot_id: usize) void {
+    if (slot_id >= sessions.len) return;
     if (sessions[slot_id]) |s| {
         s.deinit();
         gpa.destroy(s);
         sessions[slot_id] = null;
     }
-    active_stream[slot_id] = -1;
+    active_stream[slot_id] = 0;
 }
 
 pub fn hasActiveStreams(slot_id: usize) bool {
@@ -340,7 +369,7 @@ fn slotFromPtr(p: ?*anyopaque) ?usize {
     const v = @intFromPtr(p orelse return null);
     if (v == 0) return null;
     const id = v - 1;
-    if (id >= http_native.MAX_CONN) return null;
+    if (id >= sessions.len) return null;
     return id;
 }
 
@@ -690,8 +719,9 @@ fn pumpWrite(slot_id: usize, l: *xev.Loop) bool {
     }
     const remaining = sess.output.items.len - sess.out_sent;
     const n = @min(http_native.WRITE_BUF_SIZE, remaining);
+    const w = http_native.acquireWriteBuf(slot_id) orelse return false;
     @memcpy(
-        http_native.write_bufs[slot_id][0..n],
+        w[0..n],
         sess.output.items[sess.out_sent..][0..n],
     );
     http_native.write_lens[slot_id] = n;
@@ -734,7 +764,10 @@ pub fn onWriteComplete(
         }
         sess.out_sent += sess.out_chunk;
         sess.out_chunk = 0;
-        return if (pumpWrite(slot_id, l)) .more_pending else .drained;
+        return if (pumpWrite(slot_id, l)) .more_pending else blk: {
+            http_native.releaseWriteBuf(slot_id);
+            break :blk .drained;
+        };
     }
     http_native.write_offsets[slot_id] += written;
     if (http_native.write_offsets[slot_id] < http_native.write_lens[slot_id]) {
@@ -743,7 +776,7 @@ pub fn onWriteComplete(
         tcp.write(
             l,
             &http_native.write_comps[slot_id],
-            .{ .slice = http_native.write_bufs[slot_id][http_native.write_offsets[slot_id]..http_native.write_lens[slot_id]] },
+            .{ .slice = http_native.writeBufPtr(slot_id)[http_native.write_offsets[slot_id]..http_native.write_lens[slot_id]] },
             u16,
             &http_native.slot_ids[slot_id],
             http_native.writeCb,
@@ -752,7 +785,10 @@ pub fn onWriteComplete(
     }
     sess.out_sent += sess.out_chunk;
     sess.out_chunk = 0;
-    return if (pumpWrite(slot_id, l)) .more_pending else .drained;
+    return if (pumpWrite(slot_id, l)) .more_pending else blk: {
+        http_native.releaseWriteBuf(slot_id);
+        break :blk .drained;
+    };
 } // ── Request dispatch ─────────────────────────────────────────────
 
 /// Dispatch a completed stream to the JS handler. No-op if already
@@ -1015,7 +1051,7 @@ pub fn submitResponsePreloaded(
 /// plain {status, body} fallback). Queues only — the caller flushes.
 pub fn respondH2(slot_id: usize, result: c.Value) void {
     const stream_id = active_stream[slot_id];
-    if (stream_id < 0) return;
+    if (stream_id <= 0) return;
     const ctx = http_native.handler_ctx orelse {
         respondErrorH2(slot_id, 500);
         return;
@@ -1116,7 +1152,7 @@ pub fn respondH2(slot_id: usize, result: c.Value) void {
 /// Queue a minimal status-only error response for the active stream.
 pub fn respondErrorH2(slot_id: usize, status: u16) void {
     const stream_id = active_stream[slot_id];
-    if (stream_id < 0) return;
+    if (stream_id <= 0) return;
     submitResponse(slot_id, stream_id, status, null, "");
 }
 
@@ -1146,16 +1182,18 @@ pub fn completeParkedH2(slot_id: usize, l: *xev.Loop) void {
 // ── Tests ─────────────────────────────────────────────────────────
 
 test "h2 session lifecycle without network" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     // initSession only queues SETTINGS (no I/O), so this runs anywhere.
     const sess = initSession(0) orelse return error.NoSession;
     try std.testing.expect(sess.ng != null);
     try std.testing.expect(getSession(0) != null);
-    try std.testing.expect(active_stream[0] == -1);
+    try std.testing.expect(active_stream[0] == 0);
     removeSession(0);
     try std.testing.expect(getSession(0) == null);
 }
 
 test "h2 stream alloc and find" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(1) orelse return error.NoSession;
     defer removeSession(1);
     const a = sess.allocStream(1) orelse return error.NoStream;
@@ -1171,6 +1209,7 @@ test "h2 stream alloc and find" {
 }
 
 test "h2 submit copies bytes into stream storage" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(2) orelse return error.NoSession;
     defer removeSession(2);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1183,6 +1222,7 @@ test "h2 submit copies bytes into stream storage" {
 }
 
 test "h2 submitResponse keeps Nv pointers stable across many headers" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(3) orelse return error.NoSession;
     defer removeSession(3);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1213,6 +1253,7 @@ test "h2 submitResponse keeps Nv pointers stable across many headers" {
 }
 
 test "h2 reserveBody + submitResponsePreloaded copies exactly once" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(4) orelse return error.NoSession;
     defer removeSession(4);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1229,6 +1270,7 @@ test "h2 reserveBody + submitResponsePreloaded copies exactly once" {
 }
 
 test "h2 session body budget is released with the stream" {
+    try initCapacity(http_native.DEFAULT_MAX_CONN);
     const sess = initSession(5) orelse return error.NoSession;
     defer removeSession(5);
     const st = sess.allocStream(1) orelse return error.NoStream;
@@ -1285,4 +1327,78 @@ test "h2 appendReqHeader handles pseudo-headers, regular headers, and 64 KiB cap
     // 5. Subsequent append while tooLargeHeaders is a no-op
     appendReqHeader(st, "x-after-cap", "ignored");
     try std.testing.expect(st.p.req_hdrs == null);
+
+    // 6. Re-init capacity frees prior arena cleanly + error/stream paths
+    try http_native.ensureTables(32);
+    defer http_native.ensureTables(http_native.DEFAULT_MAX_CONN) catch {};
+    try initCapacity(32);
+    try std.testing.expectEqual(@as(usize, 32), sessions.len);
+
+    var s0: Session = .{};
+    try std.testing.expect(s0.allocStream(1) != null);
+    resetStream(&s0, 1);
+    try std.testing.expect(s0.findStream(1) == null);
+
+    // Exhaust stream slots
+    var sid: i32 = 3;
+    while (s0.allocStream(sid) != null) : (sid += 2) {}
+    try std.testing.expect(s0.allocStream(sid + 2) == null);
+
+    // Trigger dispatchRequest 413 / 431 / 503 branches
+    sessions[0] = &s0;
+    defer sessions[0] = null;
+    if (s0.findStream(3)) |st3| {
+        st3.f.complete = true;
+        st3.f.too_large = true;
+        dispatchRequest(0, 3);
+    }
+    if (s0.findStream(5)) |st5| {
+        st5.f.complete = true;
+        st5.f.too_large_headers = true;
+        dispatchRequest(0, 5);
+    }
+    if (s0.findStream(7)) |st7| {
+        st7.f.complete = true;
+        st7.f.internal_error = true;
+        dispatchRequest(0, 7);
+    }
+    // Normal dispatchRequest + dataChunkCb too_large + headerCb/beginHeadersCb/streamCloseCb
+    if (s0.findStream(9)) |st9| {
+        appendReqHeader(st9, ":method", "GET");
+        appendReqHeader(st9, ":path", "/ok");
+        st9.f.complete = true;
+        dispatchRequest(0, 9);
+        http_native.write_lens[0] = 0;
+        http_native.releaseWriteBuf(0);
+    }
+    if (s0.findStream(11)) |st11| {
+        var f11: h2.Frame = std.mem.zeroes(h2.Frame);
+        f11.hd.stream_id = 11;
+        f11.hd.type = h2.HEADERS;
+        _ = headerCb(null, &f11, "x-a", 3, "1", 1, 0, @ptrFromInt(1));
+        var big_chunk: [16]u8 = undefined;
+        st11.p.body.appendNTimes(gpa, 'a', MAX_BODY_SIZE) catch {};
+        _ = dataChunkCb(null, 0, 11, &big_chunk, 1, @ptrFromInt(1));
+        try std.testing.expect(st11.f.too_large);
+    }
+    var frame_full: h2.Frame = std.mem.zeroes(h2.Frame);
+    frame_full.hd.stream_id = 99999;
+    frame_full.hd.type = h2.HEADERS;
+    _ = beginHeadersCb(null, &frame_full, @ptrFromInt(1));
+    _ = headerCb(null, &frame_full, "x-a", 3, "1", 1, 0, @ptrFromInt(1));
+    _ = streamCloseCb(null, 11, 0, @ptrFromInt(1));
+    try std.testing.expect(s0.findStream(11) == null);
+    s0.output.deinit(gpa);
+
+    // Real nghttp2 session: resetStream + REFUSED_STREAM on table full + deinitSessions
+    const s6 = initSession(6) orelse return error.NoSession;
+    var sid6: i32 = 1;
+    while (s6.allocStream(sid6) != null) : (sid6 += 2) {}
+    var frame_ng: h2.Frame = std.mem.zeroes(h2.Frame);
+    frame_ng.hd.stream_id = sid6 + 2;
+    frame_ng.hd.type = h2.HEADERS;
+    _ = beginHeadersCb(null, &frame_ng, @ptrFromInt(7));
+    _ = headerCb(null, &frame_ng, "x-b", 3, "2", 1, 0, @ptrFromInt(7));
+    resetStream(s6, 1);
+    removeSession(6);
 }

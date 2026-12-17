@@ -92,6 +92,11 @@ const srv = http.serve({ port: 3000 }, routes);  // declarative routes object
 
 By default the server binds `0.0.0.0`. Pass `options.hostname` (an IPv4/IPv6 literal, e.g. `"127.0.0.1"` or `"::1"`, max 128 bytes) to bind a specific interface. When `port: 0` is passed, `srv.port` contains the actual bound port assigned by the OS.
 
+> **One listener per process.** A second `http.serve()` call does not bind a new
+> port: it reuses the already-initialized listener, overwrites the global
+> handler, and both handles report the first server's `port`. Serve every route
+> from a single `http.serve()` (use the declarative routes object or `Router`).
+
 > **Note:** the one-argument form `http.serve(handler)` is **not** supported by
 > the current runtime — it throws `TypeError: http.serve: http.serve requires (options, handler)`.
 > Use `http.serve(3000, handler)` or `http.serve({}, handler)` for the default port.
@@ -118,7 +123,7 @@ const server = http.serve(
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `port` | `number` | `3000` | Listen port (`0` lets the OS pick an available port). Must be an integer in `0..65535`; anything else throws `TypeError: http.serve: port must be an integer in 0..65535` |
+| `port` | `number` | `3000` | Listen port (`0` lets the OS pick an available port). Coerced with JS `ToInt32`: numeric strings, booleans, and fractions are accepted (`"4015"` → `4015`, `4014.9` → `4014`, `true` → `1`, `NaN` → `0`). Values whose coercion throws or that fall outside `0..65535` throw `TypeError: http.serve: port must be an integer in 0..65535` |
 | `hostname` | `string` | `"0.0.0.0"` | Bind IPv4 or IPv6 literal (`max 128` B; hostnames such as `"localhost"` throw `TypeError`) |
 | `reusePort` | `boolean` | `false` | Enables `SO_REUSEPORT` on the listening socket |
 | `signal` | `AbortSignal` | none | Aborting the signal triggers `server.close()` |
@@ -140,7 +145,7 @@ ones cleanly:
   streams complete.
 - Enforces a 5s hard drain deadline (`SHUTDOWN_DRAIN_MS = 5000`) that force-closes any still-active sockets so `server.close()` cannot hang indefinitely.
 - Resolves the returned `Promise<void>` (and invokes optional `callback`) once
-  all 512 connection slots are free, allowing the event loop to exit naturally.
+  all active connection slots are free (default 512, configurable up to 65534 via `--max-connections`), allowing the event loop to exit naturally.
 
 ```js
 const server = http.serve({ port: 3000 }, handler);
@@ -158,11 +163,13 @@ If you do **not** register your own `SIGINT` or `SIGTERM` listener via
 When the `websocket` block is present, a request is upgraded **before your
 handler runs** only if it is a `GET` on HTTP/1.1 with no body,
 `Connection: Upgrade`, `Upgrade: websocket`, `Sec-WebSocket-Version: 13`,
-and exactly one valid 24-character base64 `Sec-WebSocket-Key`. A request
-that carries upgrade headers but fails any check is answered `400 Bad
-Request` and never reaches the handler. An upgraded request never reaches
-the handler and no `{ status: 101 }` branch is needed (a handler that would
-return 404 still gets the `101`). The handler serves plain HTTP only:
+and exactly one valid 24-character base64 `Sec-WebSocket-Key`. If a
+`Sec-WebSocket-Key` is present but the handshake is invalid, the request is
+answered `400 Bad Request` and never reaches the handler; upgrade headers
+without a key are treated as ordinary HTTP and **do** reach the handler. An
+upgraded request never reaches the handler and no `{ status: 101 }` branch is
+needed (a handler that would return 404 still gets the `101`). The handler
+serves plain HTTP only:
 
 ```js
 // server.js
@@ -223,6 +230,34 @@ http.serve(
 - **Key forms**: `"METHOD /path"` (method matched case-insensitively, whitespace trimmed), `"/path"` (matches any method), or `"*"` (wildcard fallback, 0 params). Keys must be `< 512` bytes; evaluated in enumeration order (first match wins).
 - **Parameters**: `:param` segments capture any non-empty segment (`> 0` chars), up to 16 params per route, passed as `params` (5th handler arg `(url, method, body, headers, params)`). Query strings (`?...`) are stripped before matching.
 - **Built-in responses**: oversized URLs are rejected before routing by the request-head limits (`431` on HTTP/1.1, `400` on HTTP/2); path matches with a mismatched method return `405 Method Not Allowed`; unmatched routes (or non-function values) return `404 Not Found`. Works on both HTTP/1.1 and HTTP/2.
+
+### `Router` and `URLPattern`
+
+`Router` and `URLPattern` are standalone globals for radix-tree routing and URL pathname matching. (`http.serve()` only accepts a handler function or a plain declarative routes object; call `router.match()` inside your handler if you use `Router`.)
+
+```js
+const router = new Router();
+
+router
+  .get("/users/:id", (req, params) => Response.json({ id: params.id }))
+  .all("/files/*", (req, params) => new Response(params["*"]));
+
+http.serve({ port: 3000 }, (url, method, body, headers) => {
+  const m = router.match(method, url);
+  if (!m) return new Response("Not Found", { status: 404 });
+  return m.handler({ url, method, body, headers }, m.params);
+});
+```
+
+- **`new Router()`**:
+  - `router.add(method, pattern, handler)` — registers a route (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, case-insensitive; any other string matches all methods) and returns `this`.
+  - Shorthands: `get(pattern, handler)`, `post(...)`, `put(...)`, `delete(...)`, `patch(...)`, `all(...)` (chainable; use `add("HEAD", ...)` / `add("OPTIONS", ...)` for those methods).
+  - `router.match(method, pathname)` — strips `?query`, matches with priority static > `:param` > `*wildcard` (bare `*` captures under key `"*"`), and returns `{ handler, params }` or `null`.
+  - Limits: `4096` nodes per router and max `65535` bytes per segment (throws `RangeError` in `add()` when exceeded); `match()` silently caps at `64` path segments and `32` captured params (extra segments/params are omitted without throwing).
+- **`new URLPattern(patternOrInit)`**:
+  - Accepts a pathname string or `{ pathname: string }`.
+  - `pattern.test(input)` — accepts a pathname, full URL string, or `{ pathname }`; returns `boolean`.
+  - `pattern.exec(input)` — same input; returns `{ pathname: { input, groups } }` or `null`.
 
 ### Streaming responses (HTTP/1.1)
 
@@ -329,7 +364,7 @@ the permission check. See the [env guide](/docs/guides/env#ff_echo--smoke-mode).
 
 ## Limits (summary)
 
-Full table lives in the Limitations reference; the ones that bite here: 512 concurrent connections (513th accepted and immediately closed), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` chunked streaming on HTTP/1.1, `501` on HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200`, or `302` for `Response.redirect`), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
+Full table lives in the Limitations reference; the ones that bite here: 512 concurrent HTTP/WS connections by default (configurable via `--max-connections` up to `65534`; TLS/HTTP/2 connections remain capped at `512`), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` chunked streaming on HTTP/1.1, `501` on HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200`, or `302` for `Response.redirect`), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
 
 ## See also
 

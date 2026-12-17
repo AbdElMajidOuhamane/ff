@@ -324,7 +324,7 @@ console.log(form.get("name"), form.get("avatar").size);
 ff form.js --allow-net=api.example.com:443
 ```
 
-`fetch` currently coerces `FormData` / `Blob` bodies via `String()` (`"[object Object]"`), so send explicit strings (JSON, `URLSearchParams`, or hand-built multipart bodies) on outbound requests. `Blob` is in-memory and needs no `--allow-read`; add `--allow-read` if loading files from disk.
+`fetch` currently coerces `FormData` / `Blob` bodies via `String()` (`FormData` → `"[object Object]"`, `Blob` → `"[object Blob]"`), so send explicit strings (JSON, `URLSearchParams`, or hand-built multipart bodies) on outbound requests. `Blob` is in-memory and needs no `--allow-read`; add `--allow-read` if loading files from disk.
 
 `slice`, round-tripping, file-drop endpoint: [Blob and FormData](/docs/api/blobs-formdata).
 

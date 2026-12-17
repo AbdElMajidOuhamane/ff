@@ -189,7 +189,7 @@ pub const Config = struct {
 
         var res: ?*std.c.addrinfo = null;
         const eai = std.c.getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res);
-        if (@intFromEnum(eai) != 0) return .denied;
+        if (@backingInt(eai) != 0) return .denied;
         defer if (res) |r| std.c.freeaddrinfo(r);
 
         var cur: ?*std.c.addrinfo = res;
@@ -1007,7 +1007,7 @@ test "isPrivateIpv4 and isPrivateIpv6 classify private, metadata, mapped, and pu
     try std.testing.expect(!isPrivateIpv4(.{ 93, 184, 216, 34 }));
 
     // Private / mapped IPv6
-    try std.testing.expect(isPrivateIpv6(.{0} ** 16)); // ::
+    try std.testing.expect(isPrivateIpv6(@splat(0))); // ::
     try std.testing.expect(isPrivateIpv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // ::1
     try std.testing.expect(isPrivateIpv6(.{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // fe80::1
     try std.testing.expect(isPrivateIpv6(.{ 0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // fd12::1
@@ -1124,4 +1124,25 @@ test "Config.isAllowed and Config.revoke across all categories" {
         cfg.revoke(k);
         try std.testing.expect(!cfg.isAllowed(k));
     }
+
+    var bare = try Config.parse(arena.allocator(), &.{ "--allow-read", "--allow-write", "--allow-env", "--allow-run" });
+    try std.testing.expect(bare.isAllowed(.read) and bare.isAllowed(.write) and bare.isAllowed(.env) and bare.isAllowed(.run));
+
+    var run_abs = try Config.parse(arena.allocator(), &.{"--allow-run=/bin/sh"});
+    try std.testing.expectEqual(Decision.allowed, run_abs.checkRun("/bin/sh"));
+    var cbuf: [max_path]u8 = undefined;
+    const cl = try canonicalizeLenient("/nonexistent_ff_xyz/a", &cbuf);
+    try std.testing.expectEqualStrings("/nonexistent_ff_xyz/a", cl);
+
+    // >max_path -> error.PathTooLong, dangling symlink -> error.SymLinkLoop
+    var long_path: [max_path + 16]u8 = undefined;
+    @memset(&long_path, 'a');
+    long_path[0] = '/';
+    try std.testing.expectError(error.PathTooLong, canonicalizeLenient(&long_path, &cbuf));
+
+    const link_path = "/tmp/ff_perm_dangling_test_link";
+    std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
+    try std.Io.Dir.cwd().symLink(getIo(), "/tmp/ff_perm_nonexistent_target_xyz", link_path, .{});
+    defer std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
+    try std.testing.expectError(error.SymLinkLoop, canonicalizeLenient(link_path, &cbuf));
 }

@@ -1,12 +1,12 @@
 ---
-title: ReadableStream
-description: ReadableStream, ReadableStreamDefaultReader, and ReadableStreamDefaultController — pull on demand, HTTP/1.1 chunked streaming, and fixed bounds.
+title: Streams
+description: ReadableStream, WritableStream, TransformStream, and queuing strategies — pull on demand, HTTP/1.1 chunked streaming, and fixed bounds.
 order: 18
 ---
 
-# `ReadableStream`
+# Streams
 
-Lightweight WHATWG `ReadableStream` implementation for on-demand streaming and HTTP/1.1 chunked responses. Available globally with **no imports** and **no permission flags**.
+Lightweight WHATWG `ReadableStream`, `WritableStream`, `TransformStream`, `CountQueuingStrategy`, and `ByteLengthQueuingStrategy` implementations are available globally with **no imports** and **no permission flags**.
 
 ## Quick look
 
@@ -50,20 +50,24 @@ new ReadableStream(underlyingSource?)
 | `locked` | `boolean` (getter) | `true` while locked to a `ReadableStreamDefaultReader`. |
 | `getReader()` | `() → ReadableStreamDefaultReader` | Locks the stream and returns its reader. Throws `TypeError: ReadableStream is already locked by a reader` if already locked. |
 | `cancel(reason?)` | `(any?) → Promise<undefined>` | Closes the stream and discards buffered chunks (`reason` is ignored). Throws `TypeError: Cannot cancel a locked stream` if locked. |
+| `pipeTo(writable)` | `(WritableStream) → Promise<undefined>` | Pipes chunks from this readable stream to `writable`. |
+| `pipeThrough(transform)` | `({ readable, writable }) → ReadableStream` | Pipes this stream through `transform.writable` and returns `transform.readable`. |
+| `tee()` | `() → [ReadableStream, ReadableStream]` | Forks this stream into two independent readable branches. |
+| `values()` / `[Symbol.asyncIterator]()` | `() → AsyncIterator` | Enables `for await (const chunk of stream)`. |
 
-**Not implemented:** `tee()`, `pipeTo()`, `pipeThrough()`, `Symbol.asyncIterator` (`for await...of`), and BYOB (`{ mode: "byob" }`) readers.
+**Not implemented:** BYOB (`{ mode: "byob" }`) readers.
 
 ## `ReadableStreamDefaultReader`
 
 | Member | Signature / Type | Description |
 |---|---|---|
+| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes or cancels; rejects if the stream errors or the reader is invalid. |
 | `read()` | `() → Promise<{ value, done }>` | Calls `pull(controller)` if empty, rejects if errored, resolves `{ value, done: false }` if queued, resolves `{ value: undefined, done: true }` once closed & empty, or queues a pending reader (max 4). |
 | `releaseLock()` | `() → undefined` | Unlocks the stream and invalidates the reader. Throws `TypeError: Cannot release lock with pending reads` while reads are pending, or `TypeError: Reader is closed or already released` if already released. |
 | `cancel(reason?)` | `(any?) → Promise<undefined>` | Closes the stream, drops queued chunks, unlocks the stream, and invalidates the reader. |
 
 - Calling `read()` on a released/invalid reader throws `TypeError: Stream is closed, released, or invalid`.
 - Calling `read()` with 4 reads already pending throws `TypeError: Max concurrent reads exceeded`.
-- `reader.closed` is not implemented (`undefined`).
 
 ## `ReadableStreamDefaultController`
 
@@ -73,6 +77,74 @@ new ReadableStream(underlyingSource?)
 | `close()` | `() → undefined` | Marks the stream closed; resolves waiting readers with `{ value: undefined, done: true }` once drained and finishes HTTP/1.1 chunked encoding (`0\r\n\r\n`). |
 | `error(err?)` | `(any?) → undefined` | Marks the stream errored (defaults to `new Error()`) and rejects all pending and subsequent reads. |
 | `desiredSize` | `number \| null` (getter) | `8 - queueLen` when readable, `0` when closed or errored, `null` if controller is invalid. |
+
+## `WritableStream`
+
+```js
+const chunks = [];
+const writable = new WritableStream({
+  write(chunk) {
+    chunks.push(chunk);
+  },
+  close() {
+    console.log("done:", chunks.length);
+  },
+});
+
+const writer = writable.getWriter();
+await writer.write("hello");
+await writer.close();
+```
+
+| Member | Signature / Type | Description |
+|---|---|---|
+| `new WritableStream(underlyingSink?, strategy?)` | `(object?, object?) → WritableStream` | Accepts `{ write?, close?, abort? }` (`start` is not called). Max `512` live writable streams. |
+| `locked` | `boolean` (getter) | `true` while locked to a writer. |
+| `getWriter()` | `() → WritableStreamDefaultWriter` | Locks the stream and returns a writer. |
+| `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
+| `close()` | `() → Promise<undefined>` | Closes the stream. |
+
+### `WritableStreamDefaultWriter`
+
+| Member | Signature | Description |
+|---|---|---|
+| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes; rejects if the stream errors or the writer is invalid. |
+| `write(chunk)` | `(any) → Promise<undefined>` | Writes `chunk` to the underlying sink. |
+| `close()` | `() → Promise<undefined>` | Closes the stream. |
+| `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
+| `releaseLock()` | `() → undefined` | Releases the writer's lock on the stream. |
+
+## `TransformStream`
+
+```js
+const upper = new TransformStream({
+  transform(chunk, controller) {
+    controller.enqueue(String(chunk).toUpperCase());
+  },
+});
+
+const out = readable.pipeThrough(upper);
+```
+
+| Member | Signature / Type | Description |
+|---|---|---|
+| `new TransformStream(transformer?, writableStrategy?, readableStrategy?)` | `(object?, object?, object?) → TransformStream` | Accepts `{ transform?(chunk, controller), flush?(controller) }` (`start` is not called). |
+| `readable` | `ReadableStream` | Output readable side. |
+| `writable` | `WritableStream` | Input writable side. |
+
+`TransformStreamDefaultController` provides `enqueue(chunk)` and `terminate()`.
+
+## Queuing strategies
+
+- `new CountQueuingStrategy({ highWaterMark })` — counts each chunk as size `1`.
+- `new ByteLengthQueuingStrategy({ highWaterMark })` — measures chunk size via `chunk.byteLength`.
+
+## `CompressionStream` and `DecompressionStream`
+
+- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"` (`"zstd"` throws `TypeError`).
+- `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
+- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression also caps buffered input at `64 MiB`.
+- `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid or truncated compressed data rejects on `close()` with `TypeError: DecompressionStream: invalid compressed data`, while trailing bytes written after a complete compressed stream reject `write()` with `TypeError: DecompressionStream: trailing data after end of compressed stream`.
 
 ## HTTP & `Response` integration
 
@@ -104,7 +176,8 @@ http.serve({ port: 3000 }, () => {
 
 | Area | Cap | When hit |
 |---|---|---|
-| Live streams | `1024` | Throws `TypeError: Max ReadableStreams exceeded` |
+| Live `ReadableStream`s | `1024` | `ReadableStream` throws `TypeError: Max ReadableStreams exceeded`; `TransformStream` / `CompressionStream` / `DecompressionStream` throw `RangeError: ReadableStream limit exceeded` |
+| Live `WritableStream`s | `512` | Throws `RangeError: WritableStream limit exceeded` |
 | Queue capacity per stream | `8` chunks | `controller.enqueue()` throws `TypeError: Stream queue full or stream not readable` |
 | Concurrent pending reads per stream | `4` | `reader.read()` throws `TypeError: Max concurrent reads exceeded` |
 | HTTP/1.1 write slice | `16352` bytes | Larger chunks slice across sequential writes |

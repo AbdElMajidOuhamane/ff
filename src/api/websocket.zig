@@ -24,7 +24,7 @@ fn wsFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
 }
 
 pub fn makeSocket(ctx: ?*c.Context, id: u16, gen: u16) ?c.Value {
-    if (id >= http_native.MAX_CONN) return null;
+    if (id >= http_native.max_conn) return null;
     const obj = c.newObjectClass(ctx, @intCast(ws_class_id));
     const data = std.heap.smp_allocator.create(WsData) catch return null;
     data.* = .{ .slot_id = id, .gen = gen };
@@ -40,7 +40,7 @@ fn liveSlot(ctx: ?*c.Context, this_val: c.Value) ?usize {
     const data_ptr = c.getOpaque2(ctx, this_val, ws_class_id) orelse return null;
     const data: *WsData = @ptrCast(@alignCast(data_ptr));
     const id: usize = data.slot_id;
-    if (id >= http_native.MAX_CONN) return null;
+    if (id >= http_native.max_conn) return null;
     if (http_native.slotGen(id) != data.gen) return null;
     return id;
 }

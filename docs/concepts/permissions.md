@@ -29,7 +29,7 @@ Every command that starts a JS runtime accepts the flags: `ff <file>`,
 |---|---|---|
 | `--allow-read` | `fs` reads, `process.chdir`, `Response.file`, `Database.open`, TLS file paths in `http.serve`, Postgres `sslrootcert` | paths |
 | `--allow-write` | `fs` writes, SQLite database files and their parent directory | paths |
-| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, Postgres | `host`, `host:port`, `*.domain` |
+| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, Postgres, Redis, `S3Client` | `host`, `host:port`, `*.domain` |
 | `--allow-env` | `process.env`, Postgres DSN and TLS variables (`PG*`, `DATABASE_URL`, `PGSSL*`) for the global `sql` | exact names |
 | `--allow-run` | `child_process.spawn` / `exec` / `execSync`, `process.kill` (external PIDs) | basenames or absolute paths (`kill` for `process.kill`) |
 | `--allow-ffi` | every `ffi` entry point except `ffi.allowed` | none — bare only |
@@ -37,8 +37,8 @@ Every command that starts a JS runtime accepts the flags: `ff <file>`,
 | `--deny-read=<paths>` | explicitly deny file paths even when covered by `--allow-read` (`=<paths>` required) | paths |
 | `--deny-write=<paths>` | explicitly deny file paths even when covered by `--allow-write` (`=<paths>` required) | paths |
 | `--deny-net=<hosts>` | explicitly block hosts/ports even when `--allow-net` is active (`=<hosts>` required) | `host`, `host:port`, `*.domain` |
-| `--deny-private-net` | deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS resolution across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, and Postgres `sql` | none — bare only |
-| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes | none — bare only |
+| `--deny-private-net` | deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS resolution across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres `sql`, `Redis`, and `S3Client` | none — bare only |
+| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes (enforced in `ff <file>`, `ff -e`, `ff start`, `--standalone`, and `ff --watch`; not applied in `ff test` or `ff repl`) | none — bare only |
 
 Rules:
 
@@ -64,7 +64,7 @@ Rules:
 - Symlinks are resolved before matching. The resolved target must be inside a
   scope. A symlink inside an allowed directory that points outside is denied.
 - Writes through a dangling symlink are denied.
-- `..` traversal, NUL bytes, and paths at or beyond `PATH_MAX` (`4096` bytes on Linux, `1024` bytes on macOS) are denied.
+- `..` traversal that resolves outside a scope, NUL bytes, and paths at or beyond `PATH_MAX` (`4096` bytes on Linux, `1024` bytes on macOS) are denied. In-scope `..` is lexically normalized and allowed (`/etc/../etc/hosts` is accepted under `--allow-read=/etc`).
 - `process.chdir()` does **not** move the scope roots. After a `chdir`, a
   relative API path resolves against the new cwd and must still land inside a
   scope captured at startup.
@@ -108,8 +108,8 @@ Rules:
   it does not throw.
 - The runtime still reads its own CLI/runtime configuration (`FF_ECHO`,
   `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`,
-  `FF_WALL_TIMEOUT`, `FF_WATCH_PARENT`, `NO_COLOR`, and proxy env vars) outside `--allow-env`.
-  That does not expose those keys in JavaScript `process.env`.
+  `FF_WALL_TIMEOUT`, `FF_WATCH_PARENT`, `NO_COLOR`, `REDIS_URL`, and proxy env vars) outside `--allow-env`.
+  That does not expose those keys in JavaScript `process.env`. (`REDIS_URL` is used as the default URL when `new Redis()` or the global `redis` client is constructed with no argument, falling back to `redis://127.0.0.1:6379`.)
 
 ## Run scopes
 
@@ -136,7 +136,7 @@ Rules:
 
 - Bare only: `--allow-ffi=.` is invalid.
 - `--allow-all` includes FFI.
-- `ffi.allowed` reports the current state. Every other `ffi` entry point —
+- `ffi.allowed` is the startup snapshot; every other `ffi` entry point —
   `dlopen`, `callback`, `ptr`, `view`, `cstring`, `read`, `write`,
   `copyBytes`, `writeBytes`, `struct`, `union`, `isNull` — requires the flag.
 - Native code runs with the full privileges of the `ff` process. FFI bypasses
@@ -156,10 +156,12 @@ Rules:
 | `http.serve` | `net` on `<hostname>:<port>` (default `0.0.0.0:port`) | before the listener starts |
 | `http.serve({ tls })` | `read` for file paths | before the TLS files are loaded |
 | `tcp.connect(host, port)` | `net` on `host:port` | before connecting |
-| `udp.bind` / `connect` / `sendto` | `net` on the address | before the syscall |
+| `udp.socket(...).bind()` / `.connect()` / `.sendto()` | `net` on the address | before the syscall |
 | `Database.open` | `read` + `write` on the file, `write` on the parent | before `sqlite3_open` |
 | `new SQL(dsn \| options)` | `net` on host/port, plus `read` on `sslrootcert` if TLS is enabled | before the pool is created |
 | global `sql` | `net`, `read` on `sslrootcert` (if TLS enabled), plus `env` for `PG*` / `PG_TEST_DSN` / `DATABASE_URL` / `PGSSL*` | before the first query |
+| `new Redis` / `redis` | `net` on `host:port` | before connecting |
+| `S3Client` | `net` on endpoint `host:port` (delegates to `fetch`) | on each network request |
 | `child_process.spawn` / `exec` / `execSync` | `run` on `argv[0]` | before the child is created |
 | `process.kill(pid, sig?)` | `run` on `"kill"` (when `pid !== process.pid`) | before the signal is sent |
 | `ffi.dlopen` / `ffi.callback` / `ffi.*` memory helpers | `ffi` | before `dlopen`, closure creation, pointer creation, or memory access |

@@ -6,8 +6,7 @@ order: 9
 
 # Logging
 
-Fairyfly ships one logging primitive: [`console`](/docs/api/console). This
-page is about using it well.
+Fairyfly ships two logging primitives: [`console`](/docs/api/console) (writes to **stderr**) and the structured JSON [`Logger` / `log`](/docs/api/logger) global (writes to **stdout** with log-level filtering and child bindings). This page focuses on `console` in practice.
 
 ## Redirecting output
 
@@ -125,12 +124,12 @@ onmessage = (e) => {
   collector if your format requires it.
 - Each `console.*` call writes directly to stderr before returning (only lines `> 4096` bytes flush across chunks, so an abrupt kill mid-call would only truncate an oversized line).
 - Output is uncapped by default; pass `--max-log-bytes=<size>` (`0`–`100MB`) to cap total bytes written by `console.*` (emits `[console] log limit exceeded; further output suppressed` once reached).
-- There is no log-level filtering: every call prints. Gate noisy output
-  yourself (`if (debug) console.debug(...)`).
+- `console.*` has no built-in log-level filtering (every call prints; gate noisy output yourself with `if (debug) console.debug(...)`). For structured JSON logging with built-in level filtering (`"debug"`..`"silent"`), use [`Logger` / `log`](/docs/api/logger).
 
 ## See also
 
 - [`console` API](/docs/api/console)
+- [`Logger` API](/docs/api/logger) — structured JSON logging to stdout with level filtering
 - [HTTP Server](/docs/guides/http-server)
 - [Deploy](/docs/guides/deploy)
 - [Errors and exit codes](/docs/concepts/errors)

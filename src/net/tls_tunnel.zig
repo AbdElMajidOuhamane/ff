@@ -53,7 +53,7 @@ pub fn connect(
 
     // Reuse a pooled TLS connection to the same target if available (ours or
     // direct — identical semantics for the request).
-    if (client.connection_pool.findConnection(io, .{
+    if (try client.connection_pool.findConnection(io, .{
         .host = host,
         .port = port,
         .protocol = .tls,
@@ -182,7 +182,7 @@ pub fn connect(
     // 5. Publish: the stream is now owned by the connection (destroy() will
     // close it), and the pool decides reuse vs teardown at Request.deinit.
     stream_owned = false;
-    client.connection_pool.addUsed(io, &tc.connection);
+    try client.connection_pool.addUsed(io, &tc.connection);
     return &tc.connection;
 }
 
@@ -198,7 +198,7 @@ pub fn connectDirect(
 ) !*Client.Connection {
     const io = client.io;
 
-    if (client.connection_pool.findConnection(io, .{
+    if (try client.connection_pool.findConnection(io, .{
         .host = host,
         .port = port,
         .protocol = .tls,
@@ -279,7 +279,7 @@ pub fn connectDirect(
     };
 
     stream_owned = false;
-    client.connection_pool.addUsed(io, &tc.connection);
+    try client.connection_pool.addUsed(io, &tc.connection);
     return &tc.connection;
 }
 

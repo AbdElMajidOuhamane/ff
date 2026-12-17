@@ -4,6 +4,7 @@ const headers_mod = @import("headers.zig");
 const pool_slice_mod = @import("pool_slice.zig");
 const blob_mod = @import("blob.zig");
 const formdata_mod = @import("formdata.zig");
+const json_native = @import("../api/json_native.zig");
 const gpa = std.heap.smp_allocator;
 
 pub var request_class_id: c.ClassID = 0;
@@ -531,11 +532,7 @@ fn requestJson(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Val
         _ = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &msg);
         return promise;
     }
-    // JS_ParseJSON requires buf[len] == '\0' (quickjs.c:51193); setBody
-    // appended the sentinel (checked here in safe builds by the sentinel
-    // slice). Request bodies are always pool-backed — no copy needed.
-    const body_z: [:0]const u8 = body_text.ptr[0..body_text.len :0];
-    var parsed = c.parseJSON(ctx, body_z.ptr, body_z.len, "");
+    var parsed = json_native.parseSlice(ctx, body_text);
     defer c.freeValue(ctx, parsed);
     if (c.isException(parsed) != 0) {
         var exc = c.getException(ctx);

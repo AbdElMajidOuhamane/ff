@@ -30,7 +30,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     const runtime = try engine.Runtime.init(init.minimal.args);
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
 
@@ -52,7 +52,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             continue;
         };
         defer allocator.free(content);
-        const source: [:0]const u8 = allocator.dupeZ(u8, content) catch continue;
+        const source: [:0]const u8 = allocator.dupeSentinel(u8, content, 0) catch continue;
         defer allocator.free(source);
 
         var path_buf = allocator.alloc(u8, sub.len + 1) catch continue;
@@ -63,7 +63,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
 
         microtasks.had_error = false; // NEW: reset before each file
         const ok = runtime.evalModule(source, path_z);
-        runtime.event_loop.runWithMicrotasks(runtime.ctx);
+        runtime.runEventLoop();
         const clean = ok and !microtasks.had_error; // NEW: catch async failures
         if (clean) {
             printResult(true, sub);

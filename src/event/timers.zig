@@ -28,26 +28,26 @@ const MS_ONESHOT: u64 = 0;
 pub const TimerManager = struct {
     loop: *xev.Loop,
     // ── hot ──
-    active_bits: [2]u64 = [_]u64{0} ** 2,
-    ref_bits: [2]u64 = [_]u64{0} ** 2,
-    sched_bits: [2]u64 = [_]u64{0} ** 2,
-    zombie_bits: [2]u64 = [_]u64{0} ** 2,
-    repeat_ms: [MAX_TIMERS]u64 = [_]u64{MS_ONESHOT} ** MAX_TIMERS,
-    delay_ms: [MAX_TIMERS]u64 = [_]u64{0} ** MAX_TIMERS,
-    completion: [MAX_TIMERS]xev.Completion = [_]xev.Completion{.{}} ** MAX_TIMERS,
-    c_cancel: [MAX_TIMERS]xev.Completion = [_]xev.Completion{.{}} ** MAX_TIMERS,
+    active_bits: [2]u64 = @splat(0),
+    ref_bits: [2]u64 = @splat(0),
+    sched_bits: [2]u64 = @splat(0),
+    zombie_bits: [2]u64 = @splat(0),
+    repeat_ms: [MAX_TIMERS]u64 = @splat(MS_ONESHOT),
+    delay_ms: [MAX_TIMERS]u64 = @splat(0),
+    completion: [MAX_TIMERS]xev.Completion = @splat(.{}),
+    c_cancel: [MAX_TIMERS]xev.Completion = @splat(.{}),
     free_head: u8 = 0,
     next_free: [MAX_TIMERS]u8 = undefined,
     // ── cold ──
     // Slot generation: incremented on every allocSlot. AbortSignal uses it to
     // prove a timer slot still belongs to the timer it was attached to, so an
     // abort cannot clear a later timer that recycled the same slot.
-    gen: [MAX_TIMERS]u32 = [_]u32{0} ** MAX_TIMERS,
+    gen: [MAX_TIMERS]u32 = @splat(0),
     timers: [MAX_TIMERS]xev.Timer = undefined,
-    ctx: [MAX_TIMERS]?*c.Context = [_]?*c.Context{null} ** MAX_TIMERS,
-    callbacks: [MAX_TIMERS]?c.Value = [_]?c.Value{null} ** MAX_TIMERS,
-    nargs: [MAX_TIMERS]u8 = [_]u8{0} ** MAX_TIMERS,
-    args: [MAX_TIMERS][MAX_TIMER_ARGS]c.Value = [_][MAX_TIMER_ARGS]c.Value{[_]c.Value{c.JS_UNDEFINED} ** MAX_TIMER_ARGS} ** MAX_TIMERS,
+    ctx: [MAX_TIMERS]?*c.Context = @splat(null),
+    callbacks: [MAX_TIMERS]?c.Value = @splat(null),
+    nargs: [MAX_TIMERS]u8 = @splat(0),
+    args: [MAX_TIMERS][MAX_TIMER_ARGS]c.Value = @splat(@splat(c.JS_UNDEFINED)),
     on_error: ?*const fn (ctx: *c.Context) void = null,
 
     comptime {

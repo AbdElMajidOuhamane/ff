@@ -247,4 +247,10 @@ test "u32 max partials do not overflow" {
         error.UnsupportedRange,
         satisfies(.{ .major = 4294967295, .minor = 0, .patch = 0 }, "^4294967295.0.0"),
     );
+    const v150 = Version{ .major = 1, .minor = 5, .patch = 0 };
+    try std.testing.expect(try satisfies(v150, "<=2.0.0"));
+    try std.testing.expect(try satisfies(v150, ">1.0.0"));
+    try std.testing.expect(try satisfies(v150, "<2.0.0"));
+    try std.testing.expect(try satisfies(v150, "=1.5.0"));
+    try std.testing.expectError(error.BadVersion, satisfies(v150, "1.2.3.4"));
 }

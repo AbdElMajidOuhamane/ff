@@ -302,7 +302,7 @@ test "anchor extraction: DN, public key and direct-trust flag" {
     try std.testing.expect(a.dn.len > 0);
     // EC P-256 key extracted from the certificate.
     try std.testing.expectEqual(bssl.BR_KEYTYPE_EC, a.pkey.key_type);
-    try std.testing.expect(a.pkey.key.ec.point_len > 0);
+    try std.testing.expect(a.pkey.key.ec.qlen > 0);
 }
 
 test "anchor extraction: a CA certificate sets the CA flag" {

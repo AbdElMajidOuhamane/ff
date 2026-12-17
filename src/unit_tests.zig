@@ -124,3 +124,57 @@ test {
 test {
     _ = @import("worker/thread_marker.zig");
 }
+
+test {
+    _ = @import("api/json_native.zig");
+}
+
+test {
+    _ = @import("engine/lazy_api.zig");
+}
+
+test {
+    _ = @import("types/writable_stream.zig");
+}
+
+test {
+    _ = @import("api/compression.zig");
+}
+
+test {
+    _ = @import("api/router.zig");
+}
+
+test {
+    _ = @import("api/binary_native.zig");
+}
+
+test {
+    _ = @import("api/text_utils.zig");
+}
+
+test {
+    _ = @import("net/resp2.zig");
+}
+
+test {
+    _ = @import("api/web_events.zig");
+}
+
+test {
+    _ = @import("api/text_encoding.zig");
+}
+
+test {
+    _ = @import("api/encoding_tables.zig");
+}
+
+test {
+    _ = @import("api/whatwg_url.zig");
+    _ = @import("util/ts_strip.zig");
+    _ = @import("api/jwt.zig");
+    _ = @import("api/s3.zig");
+    _ = @import("api/schema.zig");
+    _ = @import("api/web_store.zig");
+    _ = @import("api/logger.zig");
+}

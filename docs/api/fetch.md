@@ -124,9 +124,10 @@ const res = await fetch("https://example.com/api", {
 | Member | Description |
 |--------|-------------|
 | `new AbortController()` | Creates `{ signal, abort(reason?) }` |
-| `AbortSignal.abort(reason?)` | Returns an already-aborted `AbortSignal` (`AbortSignal` is a namespace object, not a constructor) |
-| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with an `Error` named `TimeoutError` after `ms`. It consumes one of the 128 timer slots as soon as it is created (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
-| `signal.aborted` / `signal.reason` | Boolean state and rejection reason. With no argument the reason is an `Error` with `name: "AbortError"` and `message: "The operation was aborted"` (not a bare string) |
+| `AbortSignal.abort(reason?)` | Returns an already-aborted `AbortSignal` (`AbortSignal` is a constructor function, so `instanceof AbortSignal` works, though `new AbortSignal()` throws `TypeError: Illegal constructor`) |
+| `AbortSignal.any(iterable)` | Returns an `AbortSignal` that aborts when any signal in `iterable` aborts (up to 256 dependents) |
+| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with a `DOMException` named `TimeoutError` (falling back to `Error` if `DOMException` is unavailable) after `ms`. It consumes one of the 128 timer slots as soon as it is created (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
+| `signal.aborted` / `signal.reason` | Boolean state and rejection reason. With no argument the reason is a `DOMException` with `name: "AbortError"` and `message: "The operation was aborted"` |
 | `signal.throwIfAborted()` | Throws `signal.reason` if `signal.aborted` is `true` |
 | `signal.onabort` / `addEventListener("abort", fn)` / `removeEventListener("abort", fn)` | Abort listeners (takes 2 args; listeners fire at most once and clear on abort) |
 
@@ -217,6 +218,7 @@ h.size();              // header count
 |--------|-------------|
 | `get(name)` | Multi-values joined with `, ` (`; ` for `cookie`, first value only for `set-cookie`), or `null` |
 | `getAll(name)` | All values as an array |
+| `getSetCookie()` | All `set-cookie` header values as `string[]` |
 | `has(name)` | Presence check |
 | `set(name, value)` | Replace all values (uses swap-remove) |
 | `append(name, value)` | Add another value |
@@ -230,9 +232,9 @@ Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeE
 
 Followed automatically up to 5 hops. `res.redirected` and `res.url` tell you where the response actually came from. Past 5 hops, `fetch` rejects the promise with the plain string `"Too many redirects"`. There is no manual-redirect mode.
 
-Every hop is re-checked against `--allow-net`. A redirect from an allowed host
+Every hop is re-checked against `--allow-net` and `--deny-private-net`. A redirect from an allowed host
 to a host outside the scope rejects the promise with the string
-`"PermissionDenied: fetch requires --allow-net"`; the initial request is not
+`"PermissionDenied: fetch requires --allow-net"`; when `--deny-private-net` is active, any hop (initial or redirect) resolving to a private/loopback/link-local/CGNAT IP rejects with `"PermissionDenied: private network access denied (--deny-private-net)"`. The initial request is not
 retried and no `Response` is produced.
 
 Note: redirects your own `http.serve` handler returns via `Response.redirect()` carry no `Location` header, so nothing follows them — see Gotchas.
@@ -320,7 +322,7 @@ both, and log with `String(e)` so string rejections print something useful.
 
 **Method names, empty-body framing, and `GET` promotion.** `fetch` matches `init.method` against standard tokens verbatim — `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, `"HEAD"`, `"OPTIONS"`. Anything else, including lowercase (`"post"`), is sent as `GET`. Passing `body` when `method` is omitted or `"GET"` auto-promotes the request to `"POST"`, and body-carrying methods (`POST`, `PUT`, `PATCH`) with no `body` explicitly send `Content-Length: 0`. Your `http.serve` handler likewise sees the method exactly as the client sent it, so normalize before comparing (`method.toUpperCase() === "POST"`).
 
-**Only string bodies reach the wire intact.** Every other body value is coerced with JS `String()` semantics: a `FormData` or `Blob` arrives as `"[object Object]"`, an `ArrayBuffer` as `"[object ArrayBuffer]"`, and a `Uint8Array([104, 105])` as `"104,105"`. `URLSearchParams` survives only because its `toString()` is the query string. There is no multipart encoding and no binary-body path — serialize yourself (`JSON.stringify`, `params.toString()`, base64, or a hand-built multipart string with an explicit `content-type` header).
+**Only string bodies reach the wire intact.** Every other body value is coerced with JS `String()` semantics: a `FormData` arrives as `"[object Object]"`, a `Blob` as `"[object Blob]"`, an `ArrayBuffer` as `"[object ArrayBuffer]"`, and a `Uint8Array([104, 105])` as `"104,105"`. `URLSearchParams` survives only because its `toString()` is the query string. There is no multipart encoding and no binary-body path — serialize yourself (`JSON.stringify`, `params.toString()`, base64, or a hand-built multipart string with an explicit `content-type` header).
 
 **`Response.redirect()` sends no `Location` header.** It sets the status (default 302) and flags the object as redirected, but clients never follow it. Build the response yourself when clients must follow:
 

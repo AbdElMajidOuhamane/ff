@@ -12,6 +12,7 @@ pub const RuntimeLimits = struct {
     cpu_budget_ms: u32 = 0, // 0 = disabled
     wall_timeout_ms: u32 = 0, // 0 = disabled
     max_log_bytes: usize = 0, // 0 = unlimited
+    max_connections: u16 = MAX_CONNECTIONS_DEFAULT,
     sandbox: bool = false,
     env_file: ?[]const u8 = null,
     // derived once; never recomputed on a hot path
@@ -27,6 +28,7 @@ pub const LimitsError = error{
     InvalidCpuBudget,
     InvalidWallTimeout,
     InvalidMaxLogBytes,
+    InvalidMaxConnections,
     MissingEnvFilePath,
     MissingStackSizeValue,
     InvalidByteSize,
@@ -36,6 +38,14 @@ pub const LimitsError = error{
 
 pub const WALL_TIMEOUT_MAX_MS: u32 = 3_600_000;
 pub const MAX_LOG_BYTES_CAP: usize = 100 * 1024 * 1024;
+pub const MAX_CONNECTIONS_DEFAULT: u16 = 512;
+pub const MAX_CONNECTIONS_CAP: u16 = 65534;
+
+pub fn parseMaxConnections(s: []const u8) LimitsError!u16 {
+    const n = std.fmt.parseInt(u16, s, 10) catch return error.InvalidMaxConnections;
+    if (n == 0 or n > MAX_CONNECTIONS_CAP) return error.InvalidMaxConnections;
+    return n;
+}
 
 pub fn parseWallTimeout(s: []const u8) LimitsError!u32 {
     const ms = std.fmt.parseInt(u32, s, 10) catch return error.InvalidWallTimeout;
@@ -158,6 +168,12 @@ pub fn initFromArgs(args: std.process.Args) LimitsError!void {
         } else if (std.mem.eql(u8, a, "--max-log-bytes")) {
             const val = it.next() orelse return error.InvalidMaxLogBytes;
             global_limits.max_log_bytes = try parseMaxLogBytes(val);
+        } else if (std.mem.startsWith(u8, a, "--max-connections=")) {
+            const val = a["--max-connections=".len..];
+            global_limits.max_connections = try parseMaxConnections(val);
+        } else if (std.mem.eql(u8, a, "--max-connections")) {
+            const val = it.next() orelse return error.InvalidMaxConnections;
+            global_limits.max_connections = try parseMaxConnections(val);
         } else if (std.mem.eql(u8, a, "--simple-sandbox")) {
             global_limits.sandbox = true;
         } else if (std.mem.eql(u8, a, "--env-file")) {
@@ -276,6 +292,18 @@ test "parseMaxLogBytes validates size and cap" {
     try std.testing.expectEqual(MAX_LOG_BYTES_CAP, try parseMaxLogBytes("100MB"));
     try std.testing.expectError(error.InvalidMaxLogBytes, parseMaxLogBytes("101MB"));
     try std.testing.expectError(error.InvalidMaxLogBytes, parseMaxLogBytes(""));
+}
+
+test "parseMaxConnections validates bounds" {
+    try std.testing.expectEqual(@as(u16, 1), try parseMaxConnections("1"));
+    try std.testing.expectEqual(@as(u16, 512), try parseMaxConnections("512"));
+    try std.testing.expectEqual(@as(u16, 20000), try parseMaxConnections("20000"));
+    try std.testing.expectEqual(MAX_CONNECTIONS_CAP, try parseMaxConnections("65534"));
+    try std.testing.expectError(error.InvalidMaxConnections, parseMaxConnections(""));
+    try std.testing.expectError(error.InvalidMaxConnections, parseMaxConnections("0"));
+    try std.testing.expectError(error.InvalidMaxConnections, parseMaxConnections("65535"));
+    try std.testing.expectError(error.InvalidMaxConnections, parseMaxConnections("-1"));
+    try std.testing.expectError(error.InvalidMaxConnections, parseMaxConnections("abc"));
 }
 
 test "parseByteSize handles all unit suffixes and rejects invalid input" {

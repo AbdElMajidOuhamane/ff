@@ -6,11 +6,11 @@ const limits = @import("../util/limits.zig");
 pub const RT_COUNT = 9;
 
 // Structure of Arrays (SoA) aligned for cache-line safety
-var trip: [RT_COUNT]std.atomic.Value(u8) align(64) = [_]std.atomic.Value(u8){.{ .raw = 0 }} ** RT_COUNT;
-var entered_ms: [RT_COUNT]std.atomic.Value(u64) align(64) = [_]std.atomic.Value(u64){.{ .raw = 0 }} ** RT_COUNT;
-var budget_ms: [RT_COUNT]std.atomic.Value(u32) align(64) = [_]std.atomic.Value(u32){.{ .raw = 0 }} ** RT_COUNT;
-var depth: [RT_COUNT]std.atomic.Value(u32) align(64) = [_]std.atomic.Value(u32){.{ .raw = 0 }} ** RT_COUNT;
-var rt_ptrs: [RT_COUNT]?*anyopaque = [_]?*anyopaque{null} ** RT_COUNT;
+var trip: [RT_COUNT]std.atomic.Value(u8) align(64) = @splat(.{ .raw = 0 });
+var entered_ms: [RT_COUNT]std.atomic.Value(u64) align(64) = @splat(.{ .raw = 0 });
+var budget_ms: [RT_COUNT]std.atomic.Value(u32) align(64) = @splat(.{ .raw = 0 });
+var depth: [RT_COUNT]std.atomic.Value(u32) align(64) = @splat(.{ .raw = 0 });
+var rt_ptrs: [RT_COUNT]?*anyopaque = @splat(null);
 var wall_deadline_ms: std.atomic.Value(u64) align(64) = .{ .raw = 0 };
 
 pub const Mutex = struct {

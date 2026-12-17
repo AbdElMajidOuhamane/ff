@@ -2,6 +2,8 @@ const std = @import("std");
 const cli = @import("../util/cli.zig");
 const engine = @import("../engine/engine.zig");
 const qjs = @import("../engine/quickjs_shim.zig");
+const ts_strip = @import("../util/ts_strip.zig");
+const permissions = @import("../security/permissions.zig");
 
 // ff compile <file.js> [-o out.ffbc] — JS -> bytecode (source stripped).
 // Run back with: ff <file.ffbc> (loader detects .ffbc magic).
@@ -22,6 +24,8 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             };
         } else if (std.mem.eql(u8, a, "--standalone")) {
             standalone = true;
+        } else if (permissions.isPermissionFlag(a)) {
+            // Permission flags apply at runtime; ignore during compile arg parsing.
         } else if (input == null) {
             input = a;
         }
@@ -43,17 +47,20 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         cli.failWithHint("cannot open '{s}': {s}", .{ in_path, cli.fileErrText(err) }, "check the path and try again", .{});
     };
     defer allocator.free(js);
-    const src: [:0]const u8 = try allocator.dupeZ(u8, js);
+    const src: [:0]u8 = try allocator.dupeSentinel(u8, js, 0);
     defer allocator.free(src);
+    if (ts_strip.isTypeScriptPath(in_path)) {
+        ts_strip.stripTypesInPlace(src[0..js.len]);
+    }
 
     const runtime = try engine.Runtime.init(init.minimal.args);
     defer {
         engine.deinitNetwork();
-        runtime.event_loop.deinit();
+        runtime.deinitEventLoop();
         runtime.deinit();
     }
 
-    const in_z = try allocator.dupeZ(u8, in_path);
+    const in_z = try allocator.dupeSentinel(u8, in_path, 0);
     defer allocator.free(in_z);
     const fn_obj = qjs.eval(runtime.ctx, src.ptr, src.len, in_z.ptr, qjs.EVAL_TYPE_MODULE | qjs.EVAL_FLAG_COMPILE_ONLY);
     defer qjs.freeValue(runtime.ctx, fn_obj);
@@ -74,7 +81,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     defer qjs.js_free(runtime.ctx, buf);
 
     if (standalone) {
-        if (std.mem.indexOf(u8, js, "import ") != null or std.mem.indexOf(u8, js, "import(") != null) {
+        if (std.mem.indexOf(u8, src, "import ") != null or std.mem.indexOf(u8, src, "import(") != null) {
             cli.failWithHint("standalone compilation does not support imports yet", .{}, "bundle your application into a single self-contained file first", .{});
         }
         var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -103,7 +110,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         dir.writeFile(io, .{ .sub_path = out_path, .data = out_bin }) catch |err| {
             cli.failWithHint("cannot write '{s}': {s}", .{ out_path, cli.fileErrText(err) }, "check the output path", .{});
         };
-        const out_z = try allocator.dupeZ(u8, out_path);
+        const out_z = try allocator.dupeSentinel(u8, out_path, 0);
         defer allocator.free(out_z);
         _ = std.c.chmod(out_z.ptr, 0o755);
         cli.ok("Compiled standalone binary {s} → {s} ({d} bytes)", .{ in_path, out_path, total_len });

@@ -174,4 +174,13 @@ test "no_proxy: bare ipv6 entry has no port" {
     const np = try parse(allocator, "::1");
     defer np.deinit(allocator);
     try std.testing.expect(np.bypasses("::1", 443));
+
+    const np_dot = try parse(allocator, ".example.com");
+    defer np_dot.deinit(allocator);
+    try std.testing.expect(np_dot.bypasses("sub.example.com", 443));
+
+    for (0..4) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_idx });
+        if (parse(fa.allocator(), "a.com,b.com")) |p| p.deinit(fa.allocator()) else |_| {}
+    }
 }

@@ -34,7 +34,7 @@ pub fn randomIntExponential(rand: std.Random, comptime T: type, avg: T) T {
 
 /// Uniform random enum variant.
 pub fn randomEnum(rand: std.Random, comptime E: type) E {
-    const n = @typeInfo(E).@"enum".fields.len;
+    const n = @typeInfo(E).@"enum".field_names.len;
     return std.enums.fromInt(E, rand.intRangeLessThan(usize, 0, n)) orelse unreachable;
 }
 
@@ -42,7 +42,7 @@ pub fn randomEnum(rand: std.Random, comptime E: type) E {
 /// operations, so rare interactions surface across seeds.
 pub fn swarmTake(rand: std.Random, comptime n: usize) [n]bool {
     const k = rand.intRangeAtMost(usize, 1, n);
-    var enabled = [_]bool{false} ** n;
+    var enabled: [n]bool = @splat(false);
     var taken: usize = 0;
     while (taken < k) {
         const i = rand.intRangeLessThan(usize, 0, n);
