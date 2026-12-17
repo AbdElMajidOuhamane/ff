@@ -210,7 +210,6 @@ Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/conc
 Full results & methodology: [`bench/serverless/results/REPORT.md`](bench/serverless/results/REPORT.md).
 
 ### Serverless MicroVM (2 vCPUs, 1 GB RAM)
-
 Measured in isolated microVMs comparing cold-start boot and sustained high-concurrency HTTP throughput (`oha`, 5,000,000 requests @ 500 concurrent connections).
 
 #### Phase 1: Isolated Cold Start (First Request Wake)
