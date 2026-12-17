@@ -1402,6 +1402,36 @@ fn noopCancelCb(
     return .disarm;
 }
 
+fn acceptCancelCb(
+    _: ?*anyopaque,
+    l: *xev.Loop,
+    comp: *xev.Completion,
+    _: xev.Result,
+) xev.CallbackAction {
+    // Work around libxev epoll backend: stop_completion() removes dup_fd
+    // from epoll (CTL_DEL) without closing it, leaking the dup'd socket fd.
+    if (xev.backend == .epoll) {
+        const target = comp.op.cancel.c;
+        if (target.flags.dup and target.flags.dup_fd > 0) {
+            _ = std.c.close(target.flags.dup_fd);
+            target.flags.dup_fd = 0;
+        }
+    }
+    if (!listener_closed) {
+        // On Linux epoll, shutdown(SHUT_RDWR) immediately transitions a listening
+        // socket out of TCP_LISTEN and unhashes it from SO_REUSEPORT groups
+        // even if a child process inherited a dup'd fd from libxev's epoll
+        // backend (which calls dup() without FD_CLOEXEC). Running it here,
+        // after accept_comp has been removed from epoll, avoids EINVAL in
+        // accept() and double CTL_DEL panics in epoll Debug builds.
+        if (xev.backend == .epoll) {
+            _ = std.c.shutdown(listener_tcp.fd, std.posix.SHUT.RDWR);
+        }
+        listener_tcp.close(l, &listener_close_comp, void, null, listenerCloseCb);
+    }
+    return .disarm;
+}
+
 fn cleanupConnChunk(id: usize) void {
     if (conn_chunk_cstr[id]) |cs| {
         if (handler_ctx) |ctx| c.freeCString(ctx, cs);
@@ -3041,6 +3071,10 @@ fn watchdogCb(
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
     _ = r catch return .disarm;
+    if (!initialized or !watchdog_started) {
+        watchdog_started = false;
+        return .disarm;
+    }
     if (closing_server and free_count == max_conn and listener_closed) {
         watchdog_started = false;
         _ = checkDrainComplete();
@@ -3098,6 +3132,10 @@ fn watchdogCb(
     if (closing_server and free_count == max_conn and listener_closed) {
         watchdog_started = false;
         _ = checkDrainComplete();
+        return .disarm;
+    }
+    if (!initialized or !watchdog_started) {
+        watchdog_started = false;
         return .disarm;
     }
     watchdog_timer.run(l, &watchdog_comp, WATCHDOG_INTERVAL_MS, void, null, watchdogCb);
@@ -3875,16 +3913,13 @@ pub fn closeServer() void {
             accept_cancel_comp = .{
                 .op = .{ .cancel = .{ .c = &accept_comp } },
                 .userdata = null,
-                .callback = noopCancelCb,
+                .callback = acceptCancelCb,
             };
             l.add(&accept_cancel_comp);
-        }
-        if (!listener_closed) {
-            // On Linux, shutdown(SHUT_RDWR) immediately transitions a listening
-            // socket out of TCP_LISTEN and unhashes it from SO_REUSEPORT groups
-            // even if a child process inherited a dup'd fd from libxev's epoll
-            // backend (which calls dup() without FD_CLOEXEC).
-            _ = std.c.shutdown(listener_tcp.fd, std.posix.SHUT.RDWR);
+        } else if (!listener_closed) {
+            if (xev.backend == .epoll) {
+                _ = std.c.shutdown(listener_tcp.fd, std.posix.SHUT.RDWR);
+            }
             listener_tcp.close(l, &listener_close_comp, void, null, listenerCloseCb);
         }
     } else {
