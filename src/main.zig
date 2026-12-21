@@ -25,6 +25,8 @@ const upgrade_cmd = @import("commands/upgrade.zig");
 const compile_cmd = @import("commands/compile.zig");
 const fmt_cmd = @import("commands/fmt.zig");
 const watch_cmd = @import("commands/watch.zig");
+const embed_bundle = @import("api/embed_bundle.zig");
+const embed_api = @import("api/embed.zig");
 const Command = enum {
     init,
     imprint,
@@ -225,13 +227,65 @@ fn run(init: std.process.Init) !void {
         return;
     };
 
-    // Check if running as a standalone binary with embedded bytecode
+    // Check if running as a standalone binary with embedded bytecode (+ optional asset bundle)
     var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (std.process.executablePath(init.io, &self_exe_buf)) |n| {
         const self_path = self_exe_buf[0..n];
         if (std.Io.Dir.cwd().openFile(init.io, self_path, .{ .mode = .read_only })) |file| {
             defer file.close(init.io);
             if (file.stat(init.io)) |st| {
+                // V2 trailer (32 bytes): [FFSTNDA2][bc_size:u64][bundle_size:u64][build_hash:u64]
+                if (st.size >= embed_bundle.TRAILER_V2_SIZE) {
+                    var t2: [embed_bundle.TRAILER_V2_SIZE]u8 = undefined;
+                    const r2 = file.readPositionalAll(init.io, &t2, st.size - embed_bundle.TRAILER_V2_SIZE) catch 0;
+                    if (r2 == embed_bundle.TRAILER_V2_SIZE and std.mem.eql(u8, t2[0..8], &embed_bundle.TRAILER_V2_MAGIC)) {
+                        const bc_size = std.mem.readInt(u64, t2[8..16], .little);
+                        const bundle_size = std.mem.readInt(u64, t2[16..24], .little);
+                        const expected_hash = std.mem.readInt(u64, t2[24..32], .little);
+                        if (bc_size > 0 and bundle_size <= embed_bundle.MAX_EMBED_TOTAL_BYTES and
+                            bc_size + bundle_size <= st.size - embed_bundle.TRAILER_V2_SIZE)
+                        {
+                            const self_bin_len = st.size - embed_bundle.TRAILER_V2_SIZE - bc_size - bundle_size;
+                            if (std.heap.page_allocator.alloc(u8, self_bin_len)) |hb| {
+                                defer std.heap.page_allocator.free(hb);
+                                const h_read = file.readPositionalAll(init.io, hb, 0) catch 0;
+                                if (h_read == self_bin_len and std.hash.Wyhash.hash(0, hb) != expected_hash) {
+                                    cli.fail("standalone bytecode was compiled with a different build of fairyfly", .{});
+                                }
+                            } else |_| {}
+
+                            if (bundle_size > 0) {
+                                const bundle_raw = try std.heap.smp_allocator.alloc(u8, bundle_size);
+                                const b_read = file.readPositionalAll(init.io, bundle_raw, self_bin_len + bc_size) catch 0;
+                                if (b_read != bundle_size) {
+                                    std.heap.smp_allocator.free(bundle_raw);
+                                    cli.fail("standalone embedded asset bundle is truncated", .{});
+                                }
+                                const bundle = embed_bundle.EmbedBundle.parseOwned(std.heap.smp_allocator, bundle_raw) catch {
+                                    std.heap.smp_allocator.free(bundle_raw);
+                                    cli.fail("standalone embedded asset bundle is corrupt", .{});
+                                };
+                                embed_api.setGlobalBundle(bundle);
+                            }
+                            defer embed_api.clearGlobalBundle();
+
+                            if (std.heap.page_allocator.alloc(u8, bc_size)) |bc| {
+                                defer std.heap.page_allocator.free(bc);
+                                const bc_read = file.readPositionalAll(init.io, bc, self_bin_len) catch 0;
+                                if (bc_read == bc_size) {
+                                    const runtime = try engine.Runtime.init(init.minimal.args);
+                                    defer shutdownRuntime(runtime);
+                                    try applySandboxIfRequested(runtime);
+                                    if (!runtime.evalBytecode(bc)) microtasks.had_error = true;
+                                    runAndExit(runtime);
+                                    return;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
+
+                // V1 trailer (24 bytes): [FFSTANDA][bc_size:u64][build_hash:u64]
                 const trailer_magic = "FFSTANDA";
                 const trailer_len = trailer_magic.len + 8 + 8; // 24 bytes
                 if (st.size >= trailer_len) {
