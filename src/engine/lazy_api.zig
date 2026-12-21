@@ -30,6 +30,7 @@ const schema = @import("../api/schema.zig");
 const web_store = @import("../api/web_store.zig");
 const logger = @import("../api/logger.zig");
 const kv_api = @import("../api/kv.zig");
+const queue_api = @import("../api/queue.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -67,6 +68,7 @@ pub const ApiId = enum(u5) {
     web_store,
     logger,
     kv,
+    queue,
 };
 
 const Entry = struct {
@@ -136,6 +138,7 @@ const ENTRIES = [_]Entry{
     .{ .name = "log", .api = .logger, .needs_loop = false },
     .{ .name = "Logger", .api = .logger, .needs_loop = false },
     .{ .name = "KV", .api = .kv, .needs_loop = false },
+    .{ .name = "Queue", .api = .queue, .needs_loop = true },
 };
 
 comptime {
@@ -196,6 +199,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .web_store => web_store.setup(ctx),
         .logger => logger.setup(ctx),
         .kv => kv_api.setup(ctx.?),
+        .queue => queue_api.setup(ctx.?),
     }
 }
 
@@ -312,6 +316,11 @@ fn testSetupStub(ctx: ?*qjs.Context, api: ApiId) void {
             _ = qjs.definePropertyValueStr(ctx, global, "KV", obj, qjs.PROP_C_W_E);
             qjs.freeValue(ctx, fn_stub);
         },
+        .queue => {
+            const obj = qjs.newObject(ctx);
+            _ = qjs.definePropertyValueStr(ctx, global, "Queue", obj, qjs.PROP_C_W_E);
+            qjs.freeValue(ctx, fn_stub);
+        },
         .http => {
             const obj = qjs.newObject(ctx);
             _ = qjs.definePropertyValueStr(ctx, global, "http", obj, qjs.PROP_C_W_E);
@@ -382,10 +391,11 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
 
     // 5. Accessing loop-dependent API triggers ensure_loop_fn once.
-    const js_http = "typeof http === 'object' && typeof http === 'object'";
+    const js_http = "typeof http === 'object' && typeof http === 'object' && typeof Queue === 'object'";
     const r5 = qjs.eval(ctx, js_http.ptr, js_http.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
     defer qjs.freeValue(ctx, r5);
     try std.testing.expect(qjs.toBool(ctx, r5) == 1);
     try std.testing.expect(isInitialized(.http));
-    try std.testing.expectEqual(@as(u32, 1), test_loop_calls);
+    try std.testing.expect(isInitialized(.queue));
+    try std.testing.expectEqual(@as(u32, 2), test_loop_calls);
 }
