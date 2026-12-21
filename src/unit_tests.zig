@@ -177,4 +177,6 @@ test {
     _ = @import("api/schema.zig");
     _ = @import("api/web_store.zig");
     _ = @import("api/logger.zig");
+    _ = @import("api/kv_store.zig");
+    _ = @import("api/kv.zig");
 }
