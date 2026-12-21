@@ -284,12 +284,13 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             },
             .crash_reopen => {
                 // Clean reopen must match the model 100%.
-                store.deinit();
-                store = try KvStore.openSim(gpa, &disk, .{
+                const reopened = try KvStore.openSimAt(gpa, &disk, .{
                     .max_entries = 256,
                     .sync_mode = .full,
                     .auto_compact = true,
-                });
+                }, now_ms);
+                store.deinit();
+                store = reopened;
                 assert(store.version == model.version);
 
                 // Also test torn-tail truncation on a cloned SimDisk.
@@ -299,7 +300,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                 if (clone.len() > kv_store.FILE_HEADER_SIZE) {
                     const cut = rand.intRangeAtMost(usize, 1, @min(32, clone.len() - kv_store.FILE_HEADER_SIZE));
                     clone.truncateTail(cut);
-                    var torn = try KvStore.openSim(gpa, &clone, .{ .max_entries = 256 });
+                    var torn = try KvStore.openSimAt(gpa, &clone, .{ .max_entries = 256 }, now_ms);
                     torn.deinit();
                 }
             },
