@@ -852,3 +852,67 @@ test "queue_store: on-disk SQLite persistence across reopen" {
         try std.testing.expectEqualStrings("{\"x\":99}", job.payload);
     }
 }
+
+test "queue_store: validation, lease-to-dead, global stats/listDead, and closed errors" {
+    try std.testing.expectError(error.InvalidPath, QueueStore.open(std.testing.allocator, "", .{}));
+    try std.testing.expectError(error.InvalidOptions, QueueStore.open(std.testing.allocator, ":memory:", .{ .default_max_retries = 101 }));
+    try std.testing.expectError(error.InvalidOptions, QueueStore.open(std.testing.allocator, ":memory:", .{ .poll_interval_ms = 1 }));
+    try std.testing.expectError(error.OpenFailed, QueueStore.open(std.testing.allocator, "/nonexistent_dir_xyz/q.db", .{}));
+
+    var store = try QueueStore.open(std.testing.allocator, ":memory:", .{
+        .default_max_retries = 0,
+        .visibility_timeout_ms = 100,
+    });
+    defer store.deinit();
+
+    try std.testing.expectError(error.InvalidName, store.enqueueAt("", "{}", .{}, 100));
+    try std.testing.expectError(error.InvalidDelay, store.enqueueAt("q", "{}", .{ .delay_ms = -1 }, 100));
+    try std.testing.expectError(error.InvalidRetries, store.enqueueAt("q", "{}", .{ .max_retries = 101 }, 100));
+    try std.testing.expectError(error.InvalidIdempotencyKey, store.enqueueAt("q", "{}", .{ .idempotency_key = "" }, 100));
+
+    const id1 = try store.enqueueAt("q1", "{\"a\":1}", .{}, 100);
+    const id2 = try store.enqueueAt("q2", "{\"a\":2}", .{}, 100);
+    try std.testing.expect((try store.getJob(std.testing.allocator, 99999)) == null);
+
+    var g1 = (try store.getJob(std.testing.allocator, id1)).?;
+    defer g1.deinit(std.testing.allocator);
+    try std.testing.expect(g1.last_error == null);
+
+    // Claim id1 (attempts=1 > max_retries=0), then let lease expire -> dead.
+    var c1 = (try store.claimNextAt(std.testing.allocator, "q1", 100)).?;
+    c1.deinit(std.testing.allocator);
+    try std.testing.expect((try store.claimNextAt(std.testing.allocator, "q1", 250)) == null);
+
+    var g1_dead = (try store.getJob(std.testing.allocator, id1)).?;
+    defer g1_dead.deinit(std.testing.allocator);
+    try std.testing.expectEqual(JobStatus.dead, g1_dead.status);
+    try std.testing.expectEqualStrings("lease expired", g1_dead.last_error.?);
+
+    // Global stats, listDead(null), listDead(limit=0), purge(.dead, null).
+    const st_all = try store.stats(null);
+    try std.testing.expectEqual(@as(u64, 1), st_all.dead);
+    try std.testing.expectEqual(@as(u64, 1), st_all.pending);
+
+    const d_zero = try store.listDead(std.testing.allocator, "q1", 0);
+    QueueStore.freeJobs(std.testing.allocator, d_zero);
+    const d_all = try store.listDead(std.testing.allocator, null, 10);
+    defer QueueStore.freeJobs(std.testing.allocator, d_all);
+    try std.testing.expectEqual(@as(usize, 1), d_all.len);
+
+    try std.testing.expect(!(try store.completeAt(id2, 300)));
+    try std.testing.expect((try store.failAt(id2, "x", 300)) == .not_running);
+    try std.testing.expect(!(try store.retryDeadAt(id2, 300)));
+    try std.testing.expectEqual(@as(u64, 1), try store.purge(.dead, null));
+
+    store.close();
+    store.close();
+    try std.testing.expectError(error.StoreClosed, store.enqueueAt("q1", "{}", .{}, 300));
+    try std.testing.expectError(error.StoreClosed, store.claimNextAt(std.testing.allocator, "q1", 300));
+    try std.testing.expectError(error.StoreClosed, store.completeAt(id1, 300));
+    try std.testing.expectError(error.StoreClosed, store.failAt(id1, "x", 300));
+    try std.testing.expectError(error.StoreClosed, store.getJob(std.testing.allocator, id1));
+    try std.testing.expectError(error.StoreClosed, store.stats(null));
+    try std.testing.expectError(error.StoreClosed, store.listDead(std.testing.allocator, null, 10));
+    try std.testing.expectError(error.StoreClosed, store.retryDeadAt(id1, 300));
+    try std.testing.expectError(error.StoreClosed, store.purge(.completed, null));
+}

@@ -737,7 +737,7 @@ pub fn setup(ctx: *c.Context) void {
 
 // ── Unit Tests ───────────────────────────────────────────────────────────
 
-test "queue: QuickJS binding enqueue, get, stats, and close" {
+test "queue: QuickJS binding comprehensive round-trip and errors" {
     const rt = c.newRuntime() orelse return error.OutOfMemory;
     defer c.freeRuntime(rt);
     const ctx = c.newContext(rt) orelse return error.OutOfMemory;
@@ -746,16 +746,68 @@ test "queue: QuickJS binding enqueue, get, stats, and close" {
     setup(ctx);
 
     const script =
-        \\const q = Queue.open(":memory:");
-        \\const id = q.enqueue("email", { to: "a@b.com" }, { priority: 5 });
-        \\const j = q.get(id);
-        \\const st = q.stats("email");
-        \\const ok = j.id === id && j.payload.to === "a@b.com" && j.priority === 5 && st.pending === 1;
-        \\q.close();
-        \\ok;
+        \\(() => {
+        \\  const q = Queue.open(":memory:", {
+        \\    pollIntervalMs: 20,
+        \\    defaultMaxRetries: 2,
+        \\    baseBackoffMs: 10,
+        \\    maxBackoffMs: 100,
+        \\    visibilityTimeoutMs: 500,
+        \\  });
+        \\  const id1 = q.enqueue("email", { to: "a@b.com" }, { delayMs: 0, maxRetries: 1, priority: 5, idempotencyKey: "k1" });
+        \\  const id2 = q.enqueue("email", { to: "a@b.com" }, { idempotencyKey: "k1" });
+        \\  if (id1 !== id2) return false;
+        \\  const j = q.get(id1);
+        \\  if (!j || j.payload.to !== "a@b.com" || j.priority !== 5 || j.lastError !== null) return false;
+        \\  if (q.get(999999) !== null) return false;
+        \\  const stAll = q.stats();
+        \\  const stOne = q.stats("email");
+        \\  if (stAll.pending !== 1 || stOne.pending !== 1) return false;
+        \\  if (q.deadLetters().length !== 0 || q.deadLetters("email", 5).length !== 0) return false;
+        \\  if (q.retryDead(id1) !== false) return false;
+        \\  if (q.purge() !== 0 || q.purge("pending", "email") !== 1) return false;
+        \\  q.close();
+        \\  const errs = [
+        \\    () => Queue.open(""),
+        \\    () => Queue.open("file:x"),
+        \\    () => Queue.open("a\0b"),
+        \\    () => Queue.open(123),
+        \\    () => Queue.open(":memory:", 123),
+        \\    () => Queue.open(":memory:", { pollIntervalMs: 1 }),
+        \\    () => Queue.open(":memory:", { defaultMaxRetries: 101 }),
+        \\    () => Queue.open(":memory:", { baseBackoffMs: 0 }),
+        \\    () => Queue.open(":memory:", { baseBackoffMs: 100, maxBackoffMs: 10 }),
+        \\    () => Queue.open(":memory:", { visibilityTimeoutMs: 10 }),
+        \\    () => q.enqueue("x", {}),
+        \\    () => q.enqueue(123, {}),
+        \\    () => q.enqueue("x", undefined),
+        \\    () => q.enqueue("x", {}, 123),
+        \\    () => q.enqueue("x", {}, { delayMs: -1 }),
+        \\    () => q.enqueue("x", {}, { maxRetries: 101 }),
+        \\    () => q.enqueue("x", {}, { priority: "bad" }),
+        \\    () => q.enqueue("x", {}, { idempotencyKey: 123 }),
+        \\    () => q.consume("x", () => {}),
+        \\    () => q.get(),
+        \\    () => q.get("bad"),
+        \\    () => q.stats(123),
+        \\    () => q.deadLetters(123),
+        \\    () => q.deadLetters("x", -1),
+        \\    () => q.retryDead(),
+        \\    () => q.purge(123),
+        \\    () => q.purge("bogus"),
+        \\    () => q.purge("completed", 123),
+        \\  ];
+        \\  for (const fn of errs) {
+        \\    let threw = false;
+        \\    try { fn(); } catch (_) { threw = true; }
+        \\    if (!threw) return false;
+        \\  }
+        \\  return true;
+        \\})()
     ;
     const res = c.eval(ctx, script.ptr, script.len, "<queue-test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, res);
     try std.testing.expect(c.isException(res) == 0);
     try std.testing.expect(c.toBool(ctx, res) == 1);
+    c.runGC(rt);
 }
