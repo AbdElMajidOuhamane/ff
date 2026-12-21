@@ -637,7 +637,9 @@ pub const KvStore = struct {
         self.dead_file_bytes += FRAME_HEADER_SIZE + PUT_META_SIZE + @as(u64, s.key_len) + @as(u64, s.val_len);
         s.alive = false;
         self.live_count -= 1;
-        self.free_slots.append(self.allocator, slot_idx) catch {};
+        self.free_slots.append(self.allocator, slot_idx) catch |err| {
+            std.debug.print("kv_store: free_slots append failed: {s}\n", .{@errorName(err)});
+        };
     }
 
     fn applyPutInMemory(
@@ -699,7 +701,9 @@ pub const KvStore = struct {
         if (self.auto_compact and self.dead_data_bytes >= COMPACT_MIN_DEAD_BYTES and
             self.dead_data_bytes * 2 > self.data_buf.items.len)
         {
-            self.compactDataBuf() catch {};
+            self.compactDataBuf() catch |err| {
+                std.debug.print("kv_store: auto compactDataBuf failed: {s}\n", .{@errorName(err)});
+            };
         }
         self.assertInvariants();
     }
