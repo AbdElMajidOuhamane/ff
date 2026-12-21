@@ -255,7 +255,7 @@ fn jsKvOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callco
     store.* = (if (is_memory)
         KvStore.openMemory(gpa, opts)
     else
-        KvStore.openFile(gpa, path, opts)) catch |err| {
+        KvStore.openFileAt(gpa, path, opts, nowMs())) catch |err| {
         gpa.destroy(store);
         return throwKvErr(ctx, err);
     };
@@ -627,7 +627,7 @@ pub fn setup(ctx: *c.Context) void {
 
 // ── Unit Tests ───────────────────────────────────────────────────────────
 
-test "kv: QuickJS binding round-trip" {
+test "kv: QuickJS binding comprehensive round-trip and errors" {
     const rt = c.newRuntime() orelse return error.OutOfMemory;
     defer c.freeRuntime(rt);
     const ctx = c.newContext(rt) orelse return error.OutOfMemory;
@@ -636,13 +636,76 @@ test "kv: QuickJS binding round-trip" {
     setup(ctx);
 
     const script =
-        \\const db = KV.open(":memory:");
-        \\db.set("k", { ok: true, n: 42 });
-        \\const v = db.get("k");
-        \\const c = db.incr("cnt", 3);
-        \\const ok = v.ok === true && v.n === 42 && c === 3 && db.has("k") === true;
-        \\db.close();
-        \\ok;
+        \\(() => {
+        \\  const db = KV.open(":memory:", { maxEntries: 32, sync: "none", autoCompact: false });
+        \\  db.set("s", "hello", { ttlMs: 5000 });
+        \\  db.set("u", new Uint8Array([1, 2, 3]).subarray(1));
+        \\  db.set("e", new Uint8Array(0));
+        \\  const ab = new ArrayBuffer(2); new Uint8Array(ab).set([7, 8]);
+        \\  db.set("ab", ab);
+        \\  db.set("j", { ok: true, n: 42 });
+        \\  const ent = db.getEntry("s");
+        \\  if (!ent || ent.value !== "hello" || ent.expiresAt === null) return false;
+        \\  if (db.get("u").length !== 2 || db.get("e").length !== 0 || db.get("ab")[1] !== 8) return false;
+        \\  if (db.get("j").n !== 42 || !db.has("j") || db.has("missing")) return false;
+        \\  if (db.incr("cnt") !== 1 || db.incr("cnt", 4, { ttlMs: 5000 }) !== 5) return false;
+        \\  const l1 = db.list({ prefix: "s", start: "s", end: "z", limit: 5, reverse: true, keysOnly: true });
+        \\  if (l1.length !== 1 || l1[0].value !== undefined) return false;
+        \\  const bFail = db.batch([{ type: "check", key: "s", version: 999 }, { type: "delete", key: "s" }]);
+        \\  if (bFail.ok !== false || !db.has("s")) return false;
+        \\  const bOk = db.batch([
+        \\    { type: "check", key: "s", version: ent.version },
+        \\    { type: "set", key: "b1", value: "v1", ttlMs: 1000 },
+        \\    { type: "incr", key: "cnt", delta: 2, ttlMs: 1000 },
+        \\    { type: "delete", key: "u" },
+        \\  ]);
+        \\  if (!bOk.ok || db.get("cnt") !== 7 || db.has("u")) return false;
+        \\  if (db.delete("b1") !== true || db.delete("b1") !== false) return false;
+        \\  const cp = db.compact();
+        \\  const st = db.stats();
+        \\  if (cp.liveEntries !== st.entries || st.closed !== false) return false;
+        \\  db.clear();
+        \\  if (db.stats().entries !== 0) return false;
+        \\  db.close();
+        \\  const errs = [
+        \\    () => KV.open(""),
+        \\    () => KV.open("file:x"),
+        \\    () => KV.open("a\0b"),
+        \\    () => KV.open(123),
+        \\    () => KV.open(":memory:", 123),
+        \\    () => KV.open(":memory:", { maxEntries: 0 }),
+        \\    () => KV.open(":memory:", { sync: "bad" }),
+        \\    () => db.get("x"),
+        \\    () => db.get(),
+        \\    () => db.getEntry(),
+        \\    () => db.has(),
+        \\    () => db.delete(),
+        \\    () => db.set("x", undefined),
+        \\    () => db.set("x", "y", { ttlMs: -1 }),
+        \\    () => db.set("x", "y", 123),
+        \\    () => db.incr(),
+        \\    () => db.incr("x", "bad"),
+        \\    () => db.incr("x", 1, { ttlMs: -1 }),
+        \\    () => db.list(123),
+        \\    () => db.list({ limit: -1 }),
+        \\    () => db.batch(123),
+        \\    () => db.batch([123]),
+        \\    () => db.batch([{ type: 123, key: "k" }]),
+        \\    () => db.batch([{ type: "set", key: 123, value: "v" }]),
+        \\    () => db.batch([{ type: "bogus", key: "k" }]),
+        \\    () => db.batch([{ type: "check", key: "k", version: -1 }]),
+        \\    () => db.batch([{ type: "set", key: "k", value: undefined }]),
+        \\    () => db.batch([{ type: "incr", key: "k", delta: "x" }]),
+        \\    () => db.compact(),
+        \\    () => db.clear(),
+        \\  ];
+        \\  for (const fn of errs) {
+        \\    let threw = false;
+        \\    try { fn(); } catch (_) { threw = true; }
+        \\    if (!threw) return false;
+        \\  }
+        \\  return true;
+        \\})()
     ;
     const res = c.eval(ctx, script.ptr, script.len, "<kv-test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, res);

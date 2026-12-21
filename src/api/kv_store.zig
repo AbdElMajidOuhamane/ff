@@ -520,6 +520,10 @@ pub const KvStore = struct {
     }
 
     pub fn openSim(allocator: std.mem.Allocator, disk: *SimDisk, opts: OpenOptions) !KvStore {
+        return openSimAt(allocator, disk, opts, 0);
+    }
+
+    pub fn openSimAt(allocator: std.mem.Allocator, disk: *SimDisk, opts: OpenOptions, now_ms: i64) !KvStore {
         if (opts.max_entries == 0 or opts.max_entries > MAX_ENTRIES_HARD) return error.InvalidOptions;
         var store = KvStore{
             .allocator = allocator,
@@ -529,11 +533,15 @@ pub const KvStore = struct {
             .auto_compact = opts.auto_compact,
         };
         errdefer store.deinit();
-        try store.recoverFromDisk();
+        try store.recoverFromDisk(now_ms);
         return store;
     }
 
     pub fn openFile(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions) !KvStore {
+        return openFileAt(allocator, path, opts, 0);
+    }
+
+    pub fn openFileAt(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions, now_ms: i64) !KvStore {
         if (opts.max_entries == 0 or opts.max_entries > MAX_ENTRIES_HARD) return error.InvalidOptions;
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
         const fb = try FileBackend.open(allocator, path);
@@ -545,7 +553,7 @@ pub const KvStore = struct {
             .auto_compact = opts.auto_compact,
         };
         errdefer store.deinit();
-        try store.recoverFromDisk();
+        try store.recoverFromDisk(now_ms);
         return store;
     }
 
@@ -569,11 +577,17 @@ pub const KvStore = struct {
             .memory, .sim => {},
             .file => |*fb| fb.closeAndFree(self.allocator),
         }
+        self.backend = .memory;
         self.entries.deinit(self.allocator);
+        self.entries = .empty;
         self.free_slots.deinit(self.allocator);
+        self.free_slots = .empty;
         self.data_buf.deinit(self.allocator);
+        self.data_buf = .empty;
         self.index.deinit(self.allocator);
+        self.index = .{};
         self.io_buf.deinit(self.allocator);
+        self.io_buf = .empty;
     }
 
     fn slotCtx(self: *const KvStore) SlotContext {
@@ -812,7 +826,7 @@ pub const KvStore = struct {
         }
     }
 
-    fn recoverFromDisk(self: *KvStore) !void {
+    fn recoverFromDisk(self: *KvStore, now_ms: i64) !void {
         const raw: []u8 = switch (self.backend) {
             .memory => return,
             .sim => |disk| try self.allocator.dupe(u8, disk.bytes()),
@@ -864,7 +878,7 @@ pub const KvStore = struct {
             }
 
             const kind = FrameKind.fromU8(hdr.kind) orelse return error.CorruptRecord;
-            try self.replayFrame(kind, hdr.op_count, hdr.version, payload);
+            try self.replayFrame(kind, hdr.op_count, hdr.version, payload, now_ms);
             self.version = @max(self.version, hdr.version);
             pos = frame_end;
         }
@@ -883,11 +897,11 @@ pub const KvStore = struct {
         self.assertInvariants();
     }
 
-    fn replayFrame(self: *KvStore, kind: FrameKind, op_count: u16, version: u64, payload: []const u8) !void {
+    fn replayFrame(self: *KvStore, kind: FrameKind, op_count: u16, version: u64, payload: []const u8, now_ms: i64) !void {
         switch (kind) {
             .put => {
                 var off: usize = 0;
-                try self.replayPutAt(payload, &off, version);
+                try self.replayPutAt(payload, &off, version, now_ms);
                 if (off != payload.len) return error.CorruptRecord;
             },
             .delete => {
@@ -904,7 +918,7 @@ pub const KvStore = struct {
                     const sub = FrameKind.fromU8(payload[off]) orelse return error.CorruptRecord;
                     off += 1;
                     switch (sub) {
-                        .put => try self.replayPutAt(payload, &off, version),
+                        .put => try self.replayPutAt(payload, &off, version, now_ms),
                         .delete => try self.replayDeleteAt(payload, &off),
                         else => return error.CorruptRecord,
                     }
@@ -918,7 +932,7 @@ pub const KvStore = struct {
         }
     }
 
-    fn replayPutAt(self: *KvStore, payload: []const u8, off: *usize, version: u64) !void {
+    fn replayPutAt(self: *KvStore, payload: []const u8, off: *usize, version: u64, now_ms: i64) !void {
         if (off.* + PUT_META_SIZE > payload.len) return error.CorruptRecord;
         const meta = payload[off.*..][0..PUT_META_SIZE];
         off.* += PUT_META_SIZE;
@@ -934,6 +948,10 @@ pub const KvStore = struct {
         off.* += key_len;
         const val = payload[off.*..][0..val_len];
         off.* += val_len;
+        if (now_ms > 0 and expires_at_ms > 0 and now_ms >= expires_at_ms) {
+            _ = self.applyDeleteInMemory(key);
+            return;
+        }
         try self.applyPutInMemory(key, val, tag, version, expires_at_ms);
     }
 
@@ -1535,5 +1553,120 @@ test "kv_store: FileBackend persistence, compaction, and max_entries" {
         try std.testing.expect((try store.getAt("b", 200)) == null);
         try std.testing.expectEqualStrings("3333", (try store.getAt("c", 200)).?.value);
         try std.testing.expectEqualStrings("4444", (try store.getAt("d", 200)).?.value);
+        try store.clearAt();
     }
+
+    // Torn-tail truncation on real file + reopen.
+    {
+        var store = try KvStore.openFile(std.testing.allocator, path, .{ .sync_mode = .none });
+        defer store.deinit();
+        _ = try store.setAt("keep", "ok", .string, 0, 300);
+        _ = try store.setAt("torn", "will_be_cut", .string, 0, 300);
+    }
+    {
+        const fd = std.c.open(@ptrCast(&path_z), .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(fd >= 0);
+        const sz = std.c.lseek(fd, 0, std.c.SEEK.END);
+        _ = std.c.ftruncate(fd, sz - 6);
+        _ = std.c.close(fd);
+    }
+    {
+        var store = try KvStore.openFile(std.testing.allocator, path, .{});
+        defer store.deinit();
+        try std.testing.expectEqualStrings("ok", (try store.getAt("keep", 300)).?.value);
+        try std.testing.expect((try store.getAt("torn", 300)) == null);
+    }
+}
+
+test "kv_store: autoCompact, batch edge cases, validation, and closed errors" {
+    try std.testing.expectError(error.InvalidOptions, KvStore.openMemory(std.testing.allocator, .{ .max_entries = 0 }));
+    try std.testing.expectError(error.InvalidPath, KvStore.openFile(std.testing.allocator, "", .{}));
+
+    var store = try KvStore.openMemory(std.testing.allocator, .{ .max_entries = 4, .auto_compact = true });
+    defer store.deinit();
+
+    // Trigger autoCompact by overwriting a 4 KiB value 20 times (> 64 KiB dead bytes).
+    var big_val: [4096]u8 = @splat('x');
+    for (0..20) |_| {
+        _ = try store.setAt("hot", &big_val, .bytes, 0, 10);
+    }
+    try std.testing.expect(store.stats().dead_bytes < COMPACT_MIN_DEAD_BYTES);
+
+    // hasAt lazy eviction on expired key.
+    _ = try store.setAt("ttl", "v", .string, 5, 10);
+    try std.testing.expect(!(try store.hasAt("ttl", 15)));
+
+    // Batch edge cases: empty, check-only, same-key set+incr, delete+incr, incr+incr.
+    try std.testing.expect((try store.batchAt(&.{}, 20)).ok);
+    const r_chk = try store.batchAt(&.{.{ .check = .{ .key = "missing", .expected_version = 0 } }}, 20);
+    try std.testing.expect(r_chk.ok);
+
+    var i8_buf: [8]u8 = undefined;
+    std.mem.writeInt(i64, &i8_buf, 10, .little);
+    const r_mix = try store.batchAt(&.{
+        .{ .set = .{ .key = "c1", .value = &i8_buf, .tag = .int64 } },
+        .{ .incr = .{ .key = "c1", .delta = 5 } },
+        .{ .incr = .{ .key = "c1", .delta = 2 } },
+        .{ .set = .{ .key = "c2", .value = "abc", .tag = .string } },
+        .{ .delete = .{ .key = "c2" } },
+        .{ .incr = .{ .key = "c2", .delta = 3 } },
+    }, 20);
+    try std.testing.expect(r_mix.ok);
+    try std.testing.expectEqual(@as(i64, 17), std.mem.readInt(i64, (try store.getAt("c1", 20)).?.value[0..8], .little));
+    try std.testing.expectEqual(@as(i64, 3), std.mem.readInt(i64, (try store.getAt("c2", 20)).?.value[0..8], .little));
+
+    // TypeMismatch inside batch.
+    _ = try store.setAt("str", "abc", .string, 0, 20);
+    try std.testing.expectError(error.TypeMismatch, store.batchAt(&.{.{ .incr = .{ .key = "str", .delta = 1 } }}, 20));
+    try std.testing.expectError(error.TypeMismatch, store.batchAt(&.{
+        .{ .set = .{ .key = "c1", .value = "abc", .tag = .string } },
+        .{ .incr = .{ .key = "c1", .delta = 1 } },
+    }, 20));
+
+    // Validation & StoreFull.
+    try std.testing.expectError(error.InvalidKey, store.setAt("", "v", .string, 0, 20));
+    try std.testing.expectError(error.InvalidTtl, store.setAt("k", "v", .string, -1, 20));
+    try std.testing.expectError(error.StoreFull, store.incrAt("extra", 1, 0, 20));
+
+    var too_many: [MAX_BATCH_OPS + 1]BatchOp = undefined;
+    for (&too_many) |*op| op.* = .{ .delete = .{ .key = "x" } };
+    try std.testing.expectError(error.BatchTooLarge, store.batchAt(&too_many, 20));
+
+    // Closed store errors.
+    store.close();
+    store.close();
+    try std.testing.expectError(error.StoreClosed, store.getAt("hot", 20));
+    try std.testing.expectError(error.StoreClosed, store.hasAt("hot", 20));
+    try std.testing.expectError(error.StoreClosed, store.setAt("hot", "1", .string, 0, 20));
+    try std.testing.expectError(error.StoreClosed, store.deleteAt("hot", 20));
+    try std.testing.expectError(error.StoreClosed, store.incrAt("c1", 1, 0, 20));
+    try std.testing.expectError(error.StoreClosed, store.batchAt(&.{}, 20));
+    try std.testing.expectError(error.StoreClosed, store.listAt(std.testing.allocator, .{}, 20));
+    try std.testing.expectError(error.StoreClosed, store.clearAt());
+    try std.testing.expectError(error.StoreClosed, store.compactAt(20));
+}
+
+test "kv_store: clock-aware WAL recovery prunes expired keys before max_entries" {
+    var disk = SimDisk.init(std.testing.allocator);
+    defer disk.deinit();
+
+    {
+        var store = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 2 }, 100);
+        defer store.deinit();
+        _ = try store.setAt("t1", "v1", .string, 10, 100);
+        _ = try store.setAt("t2", "v2", .string, 10, 100);
+        // Lazily evict expired t1 and t2 at t=200, then fill both slots with live keys.
+        try std.testing.expect((try store.getAt("t1", 200)) == null);
+        try std.testing.expect((try store.getAt("t2", 200)) == null);
+        _ = try store.setAt("live1", "a", .string, 0, 200);
+        _ = try store.setAt("live2", "b", .string, 0, 200);
+    }
+
+    var reopened = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 2 }, 200);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings("a", (try reopened.getAt("live1", 200)).?.value);
+    try std.testing.expectEqualStrings("b", (try reopened.getAt("live2", 200)).?.value);
+    try std.testing.expect((try reopened.getAt("t1", 200)) == null);
+    // Double deinit must be safe.
+    reopened.deinit();
 }
