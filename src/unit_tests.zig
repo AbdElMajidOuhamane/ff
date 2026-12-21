@@ -179,4 +179,6 @@ test {
     _ = @import("api/logger.zig");
     _ = @import("api/kv_store.zig");
     _ = @import("api/kv.zig");
+    _ = @import("api/queue_store.zig");
+    _ = @import("api/queue.zig");
 }
