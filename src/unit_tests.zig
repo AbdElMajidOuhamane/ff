@@ -181,4 +181,6 @@ test {
     _ = @import("api/kv.zig");
     _ = @import("api/queue_store.zig");
     _ = @import("api/queue.zig");
+    _ = @import("api/embed_bundle.zig");
+    _ = @import("api/embed.zig");
 }
