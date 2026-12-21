@@ -29,6 +29,7 @@ const Fuzzers = .{
     .resp2 = @import("net/resp2_fuzz.zig"),
     .ts_strip = @import("util/ts_strip_fuzz.zig"),
     .jwt = @import("api/jwt_fuzz.zig"),
+    .kv = @import("api/kv_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.
