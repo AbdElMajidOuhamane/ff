@@ -38,7 +38,7 @@ flag a global needs; `—` means it is always available. Full model:
 | `Worker` | OS-thread worker (max 8) | — (restricted scope) | [Worker](/docs/api/worker) |
 | `http` | `http.serve(options, handler)` with `hostname` + routes support | `net` (+ `read` for TLS files) | [http](/docs/api/http) |
 | `tcp` | Direct TCP socket client (`tcp.connect`, max 128 sockets) | `net` | [tcp](/docs/api/tcp) |
-| `ff` | Runtime utilities + cron scheduler (`ff.cron`, max 32 jobs) | — | [Cron](/docs/api/cron) |
+| `ff` | Runtime utilities, cron scheduler (`ff.cron`, max 32 jobs), and embedded standalone assets (`ff.embed`) | — | [Cron](/docs/api/cron) |
 | `udp` | Datagram sockets (`udp.socket`, max 64) | `net` | [udp](/docs/api/udp) |
 | `fs` | Sync + Promise filesystem calls | `read` / `write` | [fs](/docs/api/fs) |
 | `process` | `argv`, `env`, `stdout`, `stdin`, `exit`, `pid`, `on`, `kill`, `memoryUsage`… | `env`; `read` for `chdir`; `run` for external `kill` | [process](/docs/api/process) |
