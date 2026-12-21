@@ -270,6 +270,23 @@ try {
     ["--allow-read=" + base, "--allow-write=" + base],
   );
   check("KV.open allowed in scope", r.code === 0 && r.out.includes("kv-opened"));
+
+  // ── queue ────────────────────────────────────────────────────────
+  const qPath = base + "/queue.db";
+  r = await run(`Queue.open(${JSON.stringify(qPath)})`);
+  check("Queue.open denied by default", denied(r, "requires --allow-read"));
+
+  r = await run(
+    `const q = Queue.open(":memory:"); const id = q.enqueue("j", { a: 1 }); console.log(q.get(id).payload.a); q.close()`,
+  );
+  check("Queue.open(':memory:') allowed without flags", r.code === 0 && r.out.includes("1"));
+
+  r = await run(
+    `const q = Queue.open(${JSON.stringify(qPath)});` +
+    `q.enqueue("j", { ok: true }); q.close(); console.log("queue-opened")`,
+    ["--allow-read=" + base, "--allow-write=" + base],
+  );
+  check("Queue.open allowed in scope", r.code === 0 && r.out.includes("queue-opened"));
 } finally {
   fs.rm(base, true);
   fs.rm(secret);
