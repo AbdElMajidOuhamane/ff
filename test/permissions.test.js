@@ -253,6 +253,23 @@ try {
     ["--allow-read=" + base, "--allow-write=" + base],
   );
   check("Database.open allowed in scope", r.code === 0 && r.out.includes("opened"));
+
+  // ── kv ───────────────────────────────────────────────────────────
+  const kvPath = base + "/store.kv";
+  r = await run(`KV.open(${JSON.stringify(kvPath)})`);
+  check("KV.open denied by default", denied(r, "requires --allow-read"));
+
+  r = await run(
+    `const kv = KV.open(":memory:"); kv.set("k", "v"); console.log(kv.get("k")); kv.close()`,
+  );
+  check("KV.open(':memory:') allowed without flags", r.code === 0 && r.out.includes("v"));
+
+  r = await run(
+    `const kv = KV.open(${JSON.stringify(kvPath)});` +
+    `kv.set("k", "ok"); kv.close(); console.log("kv-opened")`,
+    ["--allow-read=" + base, "--allow-write=" + base],
+  );
+  check("KV.open allowed in scope", r.code === 0 && r.out.includes("kv-opened"));
 } finally {
   fs.rm(base, true);
   fs.rm(secret);
