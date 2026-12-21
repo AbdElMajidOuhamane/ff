@@ -31,6 +31,7 @@ const web_store = @import("../api/web_store.zig");
 const logger = @import("../api/logger.zig");
 const kv_api = @import("../api/kv.zig");
 const queue_api = @import("../api/queue.zig");
+const embed_api = @import("../api/embed.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -180,7 +181,10 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .udp => udp_api.setup(ctx),
         .tcp => tcp_api.setup(ctx.?),
         .http => http.setup(ctx),
-        .cron => cron_api.setup(ctx.?),
+        .cron => {
+            cron_api.setup(ctx.?);
+            embed_api.setup(ctx.?);
+        },
         .crypto => crypto_api.setup(ctx.?),
         .url => url_api.setup(ctx.?),
         .text_encoding => text_encoding.setup(ctx.?),
