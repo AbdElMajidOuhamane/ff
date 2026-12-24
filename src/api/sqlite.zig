@@ -100,9 +100,30 @@ const Db = struct {
         self.cache.put(gpa, key, stmt) catch gpa.free(key);
     }
 
+    fn containsVacuumInto(sql: []const u8) bool {
+        // Case-insensitive token scan for `VACUUM ... INTO` (blocks `VACUUM INTO 'path'`).
+        var i: usize = 0;
+        var saw_vacuum = false;
+        while (i < sql.len) {
+            while (i < sql.len and !std.ascii.isAlphabetic(sql[i]) and sql[i] != '_') : (i += 1) {}
+            const start = i;
+            while (i < sql.len and (std.ascii.isAlphabetic(sql[i]) or sql[i] == '_')) : (i += 1) {}
+            if (i > start) {
+                const tok = sql[start..i];
+                if (std.ascii.eqlIgnoreCase(tok, "vacuum")) {
+                    saw_vacuum = true;
+                } else if (saw_vacuum and std.ascii.eqlIgnoreCase(tok, "into")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// Cached prepare: reset+cleared stmt, or freshly prepared + cached.
     /// Caller ends with finish() (reuse) — never finalize directly.
     fn prepare(self: *Db, sql: []const u8) !*sqlite_c.sqlite3_stmt {
+        if (containsVacuumInto(sql)) return error.PrepareFailed;
         if (self.lookup(sql)) |stmt| return stmt;
         var n_stmt: ?*sqlite_c.sqlite3_stmt = null;
         const rc = sqlite_c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len), &n_stmt, null);
@@ -614,6 +635,26 @@ fn dbFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
     }
 }
 
+fn sqliteAuthorizer(
+    _: ?*anyopaque,
+    action: c_int,
+    arg1: [*c]const u8,
+    _: [*c]const u8,
+    _: [*c]const u8,
+    _: [*c]const u8,
+) callconv(.c) c_int {
+    if (action == sqlite_c.SQLITE_ATTACH or action == sqlite_c.SQLITE_DETACH) {
+        return sqlite_c.SQLITE_DENY;
+    }
+    if (action == sqlite_c.SQLITE_FUNCTION and arg1 != null) {
+        const fn_name = std.mem.span(arg1);
+        if (std.ascii.eqlIgnoreCase(fn_name, "load_extension")) {
+            return sqlite_c.SQLITE_DENY;
+        }
+    }
+    return sqlite_c.SQLITE_OK;
+}
+
 // ── Constructor: Database.open(path) ─────────────────────────────
 
 fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -680,6 +721,10 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const obj = c.newObjectClass(ctx, db_class_id);
     c.setOpaque(obj, @ptrCast(wrap));
 
+    _ = sqlite_c.sqlite3_limit(db, sqlite_c.SQLITE_LIMIT_ATTACHED, 0);
+    _ = sqlite_c.sqlite3_db_config(db, sqlite_c.SQLITE_DBCONFIG_DEFENSIVE, @as(c_int, 1), @as(?*c_int, null));
+    _ = sqlite_c.sqlite3_set_authorizer(db, sqliteAuthorizer, null);
+
     _ = execSimple(db, "PRAGMA journal_mode=WAL");
     _ = sqlite_c.sqlite3_busy_timeout(db, 5000);
 
@@ -736,4 +781,25 @@ pub fn setup(ctx: *c.Context) void {
     _ = c.definePropertyValueStr(ctx, db_static, "open", open_fn, c.PROP_C_W_E);
 
     _ = c.definePropertyValueStr(ctx, global, "Database", db_static, c.PROP_C_W_E);
+}
+
+test "sqlite blocks ATTACH DATABASE and VACUUM INTO on :memory:" {
+    var db: ?*sqlite_c.sqlite3 = null;
+    try std.testing.expectEqual(sqlite_c.SQLITE_OK, sqlite_c.sqlite3_open_v2(":memory:", &db, sqlite_c.SQLITE_OPEN_READWRITE | sqlite_c.SQLITE_OPEN_CREATE, null));
+    defer _ = sqlite_c.sqlite3_close_v2(db);
+
+    _ = sqlite_c.sqlite3_limit(db, sqlite_c.SQLITE_LIMIT_ATTACHED, 0);
+    _ = sqlite_c.sqlite3_set_authorizer(db, sqliteAuthorizer, null);
+
+    var wrap = Db.init(db.?);
+    defer {
+        for (wrap.cache.keys(), wrap.cache.values()) |k, st| {
+            gpa.free(k);
+            _ = sqlite_c.sqlite3_finalize(st);
+        }
+        wrap.cache.deinit(gpa);
+    }
+
+    try std.testing.expectError(error.PrepareFailed, wrap.prepare("ATTACH DATABASE '/tmp/ff-should-not-exist.db' AS x"));
+    try std.testing.expectError(error.PrepareFailed, wrap.prepare("VACUUM INTO '/tmp/ff-should-not-exist.db'"));
 }
