@@ -15,6 +15,7 @@ const fs_mod = @import("../api/fs.zig");
 const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 const child_process = @import("../api/child_process.zig");
 const process_api = @import("../api/process.zig");
+const pubsub_api = @import("../api/pubsub.zig");
 
 var g_thread_pool: xev.ThreadPool = undefined;
 
@@ -40,7 +41,8 @@ inline fn unrefArmed() usize {
         ffi_api.unrefAsyncCount() +
         bcrypt_pool.unrefAsyncCount() +
         ws_client.unrefAsyncCount() +
-        async_fetch.unrefAsyncCount();
+        async_fetch.unrefAsyncCount() +
+        pubsub_api.unrefAsyncCount();
 }
 
 pub const EventLoop = struct {
@@ -115,6 +117,7 @@ pub const EventLoop = struct {
         if (bcrypt_pool.pending.load(.acquire) > 0) return true;
         if (worker_mod.liveCount() > 0) return true;
         if (child_process.liveCount() > 0) return true;
+        if (pubsub_api.hasPendingMain()) return true;
         if (@import("../api/stdio.zig").isStdinPending()) return true;
         // Queue entries only count as blocking when nothing is unref'd:
         // with an unref'd timer pending, an entry in submissions may be that
@@ -199,6 +202,8 @@ pub const EventLoop = struct {
                 worker_mod.arm(&self.loop);
             }
             worker_mod.drainCompleted(ctx);
+            pubsub_api.arm(&self.loop);
+            pubsub_api.drainMain(ctx);
             child_process.drainCompleted(ctx);
             process_api.drainSignals(ctx);
             microtasks.pumpMicrotasks(ctx);

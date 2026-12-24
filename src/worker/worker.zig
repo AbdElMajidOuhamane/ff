@@ -8,6 +8,7 @@ const port_mod = @import("message_port.zig");
 const serialize = @import("serialize.zig");
 const crypto_api = @import("../api/crypto.zig");
 const thread_marker = @import("thread_marker.zig");
+const pubsub_api = @import("../api/pubsub.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
@@ -433,6 +434,7 @@ fn workerMain(data: *WorkerData) void {
 
     const ctx = qjs.newContext(rt) orelse return;
     defer qjs.freeContext(ctx);
+    defer pubsub_api.deinitThread(ctx);
 
     var loop = xev.Loop.init(.{}) catch return;
     defer loop.deinit();
@@ -531,6 +533,7 @@ fn setupWorkerGlobals(ctx: *qjs.Context, initial_payload: ?[]u8) void {
     _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
     serialize.setup(ctx);
     crypto_api.setup(ctx);
+    pubsub_api.setupWorker(ctx);
 }
 
 fn jsWorkerPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
@@ -685,6 +688,7 @@ fn runWorkerLoop(ctx: *qjs.Context, loop: *xev.Loop, port: *const port_mod.Messa
             }
         }
         loop.run(.no_wait) catch {};
+        pubsub_api.drainWorker(ctx);
         microtasks.pumpMicrotasks(ctx);
     }
 }
