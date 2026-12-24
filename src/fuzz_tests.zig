@@ -32,6 +32,7 @@ const Fuzzers = .{
     .kv = @import("api/kv_fuzz.zig"),
     .queue = @import("api/queue_fuzz.zig"),
     .embed = @import("api/embed_fuzz.zig"),
+    .pubsub = @import("api/pubsub_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.
