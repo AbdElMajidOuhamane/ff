@@ -48,6 +48,7 @@ flag a global needs; `—` means it is always available. Full model:
 | `Database` | SQLite (`Database.open(path)`) | `read` + `write` | [SQLite](/docs/api/sqlite) |
 | `KV` | Persistent native key-value store (`KV.open(path?, options?)`) | `read` + `write` (`:memory:` needs none) | — |
 | `Queue` | SQLite-backed durable background queue (`Queue.open(path?, options?)`) | `read` + `write` (`:memory:` needs none) | — |
+| `pubsub`, `BroadcastChannel` | Native in-process & cross-Worker topic fan-out (`publish`/`subscribe`) | — | — |
 | `sql`, `SQL` | Postgres tagged templates + pool | `net` (+ `read` for `sslrootcert`); global `sql` also `env` | [Postgres](/docs/api/postgres) |
 | `Redis`, `redis` | Async RESP2 Redis client with pipelines | `net` | [Redis](/docs/api/redis) |
 | `jwt` | `sign`, `verify`, `decode` (HS256/384/512) | — | [JWT](/docs/api/jwt) |

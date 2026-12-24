@@ -183,4 +183,6 @@ test {
     _ = @import("api/queue.zig");
     _ = @import("api/embed_bundle.zig");
     _ = @import("api/embed.zig");
+    _ = @import("api/pubsub_broker.zig");
+    _ = @import("api/pubsub.zig");
 }
