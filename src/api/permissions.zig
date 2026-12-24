@@ -49,6 +49,34 @@ fn getFfi(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     return boolVal(perm.global().isAllowed(.ffi));
 }
 
+fn purgeProcessEnv(ctx: ?*c.Context, variable: ?[]const u8) void {
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const proc_val = c.getPropertyStr(ctx, global, "process");
+    defer c.freeValue(ctx, proc_val);
+    if (c.isObject(proc_val) == 0) return;
+    const env_val = c.getPropertyStr(ctx, proc_val, "env");
+    defer c.freeValue(ctx, env_val);
+    if (c.isObject(env_val) == 0) return;
+
+    if (variable) |var_name| {
+        if (perm.global().isAllowed(.env)) {
+            const atom = c.newAtomLen(ctx, var_name.ptr, var_name.len);
+            defer c.freeAtom(ctx, atom);
+            _ = c.deleteProperty(ctx, env_val, atom, 0);
+            return;
+        }
+    }
+
+    var ptab: [*c]c.PropertyEnum = null;
+    var plen: u32 = 0;
+    if (c.getOwnPropertyNames(ctx, &ptab, &plen, env_val, c.GPN_STRING_MASK | c.GPN_ENUM_ONLY) != 0) return;
+    defer c.freePropertyEnum(ctx, ptab, plen);
+    for (0..plen) |i| {
+        _ = c.deleteProperty(ctx, env_val, ptab[i].atom, 0);
+    }
+}
+
 fn revokeCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
     if (argc < 1 or c.isObject(argv[0]) == 0) return c.JS_UNDEFINED;
@@ -103,10 +131,12 @@ fn revokeCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
             if (c.toCStringLen(ctx, &vlen, var_val)) |vstr| {
                 defer c.freeCString(ctx, vstr);
                 perm.revokeEnv(vstr[0..vlen]);
+                purgeProcessEnv(ctx, vstr[0..vlen]);
                 return c.JS_UNDEFINED;
             }
         }
         perm.revoke(.env);
+        purgeProcessEnv(ctx, null);
     } else if (std.mem.eql(u8, kind_str, "run")) {
         perm.revoke(.run);
     } else if (std.mem.eql(u8, kind_str, "ffi")) {

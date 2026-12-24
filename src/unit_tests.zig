@@ -8,6 +8,10 @@ test {
 }
 
 test {
+    _ = @import("commands/upgrade.zig");
+}
+
+test {
     _ = @import("commands/imprint.zig");
 }
 
@@ -56,6 +60,9 @@ test {
 
 test {
     _ = @import("security/permissions.zig");
+}
+test {
+    _ = @import("security/safe_open.zig");
 }
 test {
     _ = @import("modules/resolver.zig");

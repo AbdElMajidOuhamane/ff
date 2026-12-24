@@ -6,6 +6,7 @@ const blob_mod = @import("blob.zig");
 const formdata_mod = @import("formdata.zig");
 const gpa = std.heap.smp_allocator;
 const perm = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
 const deny = @import("../security/deny.zig");
 const readable_stream = @import("readable_stream.zig");
 const json_native = @import("../api/json_native.zig");
@@ -847,13 +848,10 @@ fn responseStaticFile(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Val
     data.setStatusText("OK") catch |err|
         return failResponse(ctx, data, err);
 
-    const file_bytes = std.Io.Dir.cwd().readFileAllocOptions(
-        std.Io.Threaded.global_single_threaded.io(),
-        path,
+    const file_bytes = safe_open.readFilePinned(
         gpa,
-        .limited(50 * 1024 * 1024),
-        .of(u8),
-        0,
+        path,
+        50 * 1024 * 1024,
     ) catch |err| {
         releaseData(data);
         if (err == error.FileTooBig) {

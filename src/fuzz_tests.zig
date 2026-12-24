@@ -12,6 +12,7 @@ const Fuzzers = .{
     .http_request = @import("net/http_native_fuzz.zig"),
     .http2_stream = @import("net/http2_server_fuzz.zig"),
     .semver = @import("commands/semver_fuzz.zig"),
+    .upgrade_sig = @import("commands/upgrade_fuzz.zig"),
     .tls_pem = @import("net/tls_server_fuzz.zig"),
     .utf8 = @import("api/text_encoding_fuzz.zig"),
     .permissions = @import("security/permissions_fuzz.zig"),

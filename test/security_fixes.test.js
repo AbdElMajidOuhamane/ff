@@ -73,4 +73,13 @@ import { check, done } from "./lib.mjs";
   check("RateLimiter preserves blocked key a during flood", rl.check("a").allowed === false);
 }
 
+// Caveat #2: process.env live revocation deletes keys from process.env
+{
+  const hadPath = typeof process.env.PATH === "string";
+  permissions.revoke({ name: "env", variable: "HOME" });
+  check("process.env scoped revoke clears HOME", process.env.HOME === undefined);
+  permissions.revoke({ name: "env" });
+  check("process.env full revoke clears all keys", (!hadPath || process.env.PATH === undefined) && Object.keys(process.env).length === 0);
+}
+
 done();

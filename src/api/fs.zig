@@ -3,6 +3,7 @@ const c = @import("../c.zig").c;
 const xev = @import("xev");
 const microtasks = @import("../event/microtasks.zig");
 const perm = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
 const deny = @import("../security/deny.zig");
 
 const Io = std.Io;
@@ -62,13 +63,7 @@ fn readFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
     if (perm.global().checkPath(.read, path) == .denied)
         return deny.throw(ctx, "fs.readFile", .read, path);
 
-    const io = getIo();
-    const content = Dir.cwd().readFileAlloc(
-        io,
-        path,
-        gpa,
-        .limited(MAX_READ),
-    ) catch |err| {
+    const content = safe_open.readFilePinned(gpa, path, MAX_READ) catch |err| {
         throwErr(ctx, @errorName(err));
         return c.JS_UNDEFINED;
     };
@@ -112,12 +107,9 @@ fn writeFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c
         return c.JS_UNDEFINED;
     }
 
-    const io = getIo();
-    Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = str_ptr[0..str_len],
-    }) catch |err| {
+    safe_open.writeFilePinned(path, str_ptr[0..str_len]) catch |err| {
         throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
     };
     return c.JS_UNDEFINED;
 }
@@ -379,33 +371,15 @@ fn runOp(job: *FsJob) void {
     const path = job.path[0..job.path_len];
     switch (job.op) {
         .read_file => {
-            const f = Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| {
+            const bytes = safe_open.readFilePinned(gpa, path, MAX_READ) catch |err| {
+                jobFail(job, if (err == error.FileTooBig) error.FileTooLarge else err);
+                return;
+            };
+            defer gpa.free(bytes);
+            job.result.appendSlice(gpa, bytes) catch |err| {
                 jobFail(job, err);
                 return;
             };
-            defer f.close(io);
-            var staging: [8192]u8 = undefined;
-            var r = f.reader(io, &staging);
-            var total: usize = 0;
-            while (true) {
-                job.result.ensureUnusedCapacity(gpa, 8192) catch |err| {
-                    jobFail(job, err);
-                    return;
-                };
-                const spare_all = job.result.allocatedSlice();
-                const spare = spare_all[job.result.items.len..][0..8192];
-                const n = r.interface.readSliceShort(spare) catch |err| {
-                    jobFail(job, err);
-                    return;
-                };
-                if (n == 0) break;
-                job.result.items.len += n;
-                total += n;
-                if (total > MAX_READ) {
-                    jobFail(job, error.FileTooLarge);
-                    return;
-                }
-            }
             job.ok = true;
         },
         .write_file => {
@@ -416,10 +390,7 @@ fn runOp(job: *FsJob) void {
                 jobFail(job, error.FileTooLarge);
                 return;
             }
-            Dir.cwd().writeFile(io, .{
-                .sub_path = path,
-                .data = job.data,
-            }) catch |err| {
+            safe_open.writeFilePinned(path, job.data) catch |err| {
                 jobFail(job, err);
                 return;
             };
