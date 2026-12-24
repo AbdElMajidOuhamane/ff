@@ -43,14 +43,14 @@ run_suite() {
     rm -f "$TMP_TO"
     if [ -n "$TIMEOUT_BIN" ]; then
         if [ -n "$TIMEOUT_KILL_FLAG" ]; then
-            "$TIMEOUT_BIN" $TIMEOUT_KILL_FLAG "$TIMEOUT_SEC" "$FF" "$suite" --allow-all > "$TMP_OUT" 2>&1
+            "$TIMEOUT_BIN" $TIMEOUT_KILL_FLAG "$TIMEOUT_SEC" "$FF" --allow-all "$suite" > "$TMP_OUT" 2>&1
         else
-            "$TIMEOUT_BIN" "$TIMEOUT_SEC" "$FF" "$suite" --allow-all > "$TMP_OUT" 2>&1
+            "$TIMEOUT_BIN" "$TIMEOUT_SEC" "$FF" --allow-all "$suite" > "$TMP_OUT" 2>&1
         fi
         return $?
     fi
 
-    "$FF" "$suite" --allow-all > "$TMP_OUT" 2>&1 &
+    "$FF" --allow-all "$suite" > "$TMP_OUT" 2>&1 &
     pid=$!
     (
         trap - EXIT HUP INT
