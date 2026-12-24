@@ -45,6 +45,7 @@ const interrupt = @import("interrupt.zig");
 const rstream = @import("../types/readable_stream.zig");
 const cron_api = @import("../api/cron.zig");
 const lazy_api = @import("lazy_api.zig");
+const pubsub_api = @import("../api/pubsub.zig");
 const tcp_api = @import("../net/tcp_api.zig");
 var boot_arena: std.heap.ArenaAllocator = undefined;
 var boot_inited: bool = false;
@@ -649,6 +650,7 @@ pub const Runtime = struct {
         process_api.deinit(self.ctx);
         if (self.timer_manager) |*tm| tm.cancelAll();
         microtasks.clearUnhandledRejections(self.ctx);
+        pubsub_api.deinitThread(self.ctx);
         lazy_api.reset();
         timeout_class_registered = false;
         timeout_class_id = 0;
