@@ -265,9 +265,22 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
     const stage: []const u8 = staged orelse blk: {
         const safe = try safeName(gpa, name, version);
         defer gpa.free(safe);
-        const tmp = try std.fmt.allocPrint(gpa, "/tmp/ff-{s}.tgz", .{safe});
+        var rand_bytes: [8]u8 = undefined;
+        io.random(&rand_bytes);
+        var rand_hex: [16]u8 = undefined;
+        const hex_chars = "0123456789abcdef";
+        for (rand_bytes, 0..) |b, idx| {
+            rand_hex[idx * 2] = hex_chars[b >> 4];
+            rand_hex[idx * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        const work_root = try std.fmt.allocPrint(gpa, "/tmp/ff-imp-{s}-{s}", .{ safe, rand_hex });
+        defer gpa.free(work_root);
+        dir.createDirPath(io, work_root) catch |err| {
+            cli.failWithHint("cannot create '{s}': {s}", .{ work_root, cli.fileErrText(err) }, "check disk space and permissions", .{});
+        };
+        const tmp = try std.fmt.allocPrint(gpa, "{s}/pkg.tgz", .{work_root});
         defer gpa.free(tmp);
-        const stage_path = try std.fmt.allocPrint(gpa, "/tmp/ff-stage-{s}", .{safe});
+        const stage_path = try std.fmt.allocPrint(gpa, "{s}/stage", .{work_root});
         own_stage = stage_path;
 
         try runCmd(io, &.{ "curl", "-fsSL", "-o", tmp, tarball });
@@ -279,8 +292,6 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
         defer gpa.free(data);
         verifyIntegrity(data, integrity);
 
-        dir.deleteTree(io, stage_path) catch {};
-        dir.deleteFile(io, stage_path) catch {};
         dir.createDirPath(io, stage_path) catch |err| {
             cli.failWithHint("cannot create '{s}': {s}", .{ stage_path, cli.fileErrText(err) }, "check disk space and permissions", .{});
         };
@@ -1172,6 +1183,18 @@ fn isLoadableTarget(target: []const u8) bool {
     return std.mem.indexOfScalar(u8, base, '.') == null;
 }
 
+fn isSafeRelTarget(target: []const u8) bool {
+    if (target.len == 0) return false;
+    if (target[0] == '/' or target[0] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, target, 0) != null) return false;
+    if (std.mem.indexOfScalar(u8, target, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(Entry) {
     var out = std.ArrayList(Entry).empty;
     errdefer {
@@ -1190,13 +1213,13 @@ fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(En
     defer pj.deinit();
     if (pj.value != .object) return out;
     if (pj.value.object.get("module")) |m| {
-        if (m == .string and isLoadableTarget(m.string)) {
+        if (m == .string and isSafeRelTarget(m.string) and isLoadableTarget(m.string)) {
             try out.append(gpa, .{ .path = try gpa.dupe(u8, m.string), .sub = null });
         }
     }
     const ex = pj.value.object.get("exports") orelse return out;
     if (ex == .string) {
-        if (isLoadableTarget(ex.string)) try out.append(gpa, .{ .path = try gpa.dupe(u8, ex.string), .sub = null });
+        if (isSafeRelTarget(ex.string) and isLoadableTarget(ex.string)) try out.append(gpa, .{ .path = try gpa.dupe(u8, ex.string), .sub = null });
         return out;
     }
     if (ex != .object) return out;
@@ -1210,14 +1233,14 @@ fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(En
         const v = kv.value_ptr.*;
         const is_root = std.mem.eql(u8, kv.key_ptr.*, ".");
         if (v == .string) {
-            if (!isLoadableTarget(v.string)) continue;
+            if (!isSafeRelTarget(v.string) or !isLoadableTarget(v.string)) continue;
             try out.append(gpa, .{
                 .path = try gpa.dupe(u8, v.string),
                 .sub = if (is_root) null else try gpa.dupe(u8, kv.key_ptr.*),
             });
         } else if (v == .object) {
             if (v.object.get("import")) |imp| {
-                if (imp == .string and isLoadableTarget(imp.string)) {
+                if (imp == .string and isSafeRelTarget(imp.string) and isLoadableTarget(imp.string)) {
                     try out.append(gpa, .{
                         .path = try gpa.dupe(u8, imp.string),
                         .sub = if (is_root) null else try gpa.dupe(u8, kv.key_ptr.*),
@@ -1469,6 +1492,7 @@ fn copyClosure(
         if (containsStr(seen.items, rel)) continue;
         try seen.append(gpa, try gpa.dupe(u8, rel));
         const clean = if (std.mem.startsWith(u8, rel, "./")) rel[2..] else rel;
+        if (!isSafeRelTarget(clean)) return error.InvalidImportTarget;
         const suffixes = [_][]const u8{ "", ".js", ".mjs", "/index.js", "/index.mjs" };
         const found: struct {
             logical: []u8,
@@ -1478,6 +1502,11 @@ fn copyClosure(
                 const cand = try std.fmt.allocPrint(gpa, "{s}{s}", .{ clean, sfx });
                 const sp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ stage, cand });
                 defer gpa.free(sp);
+                var link_buf: [4096]u8 = undefined;
+                if (dir.readLink(io, sp, &link_buf)) |_| {
+                    gpa.free(cand);
+                    continue;
+                } else |_| {}
                 if (dir.readFileAlloc(io, sp, gpa, .limited(4 * 1024 * 1024))) |bytes| {
                     break :blk .{ .logical = cand, .bytes = bytes };
                 } else |_| {
@@ -1672,4 +1701,14 @@ test "direct spec rejects unsafe input" {
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("ftp://example.com/pkg"));
     const cb = try parseDirectSpec("https://codeberg.org/owner/repo");
     try std.testing.expectEqual(ForgeKind.codeberg, cb.kind.?);
+}
+
+test "isSafeRelTarget rejects path traversal and unsafe targets" {
+    try std.testing.expect(isSafeRelTarget("dist/index.js"));
+    try std.testing.expect(isSafeRelTarget("./lib/foo.mjs"));
+    try std.testing.expect(!isSafeRelTarget(""));
+    try std.testing.expect(!isSafeRelTarget("/etc/passwd"));
+    try std.testing.expect(!isSafeRelTarget("../secret.js"));
+    try std.testing.expect(!isSafeRelTarget("a/../../b.js"));
+    try std.testing.expect(!isSafeRelTarget("a\\b.js"));
 }

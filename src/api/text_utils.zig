@@ -105,21 +105,26 @@ pub fn matchGlob(pattern: []const u8, path: []const u8) bool {
 }
 
 fn matchGlobInner(pat: []const u8, str: []const u8) bool {
+    // Pure iterative two-checkpoint glob matcher:
+    // - `*` checkpoint (`star_pi`/`star_si`) matches any char except `/`
+    // - `**` checkpoint (`dstar_pi`/`dstar_si`) matches any char including `/`
+    // Zero recursion, zero heap allocation, immune to exponential backtracking.
     var pi: usize = 0;
     var si: usize = 0;
     var star_pi: ?usize = null;
     var star_si: usize = 0;
+    var dstar_pi: ?usize = null;
+    var dstar_si: usize = 0;
 
     while (si < str.len) {
         if (pi + 1 < pat.len and pat[pi] == '*' and pat[pi + 1] == '*') {
             var next_pi = pi + 2;
             while (next_pi < pat.len and (pat[next_pi] == '*' or pat[next_pi] == '/')) : (next_pi += 1) {}
-            if (next_pi == pat.len) return true;
-            var try_si = si;
-            while (try_si <= str.len) : (try_si += 1) {
-                if (matchGlobInner(pat[next_pi..], str[try_si..])) return true;
-            }
-            return false;
+            dstar_pi = next_pi;
+            dstar_si = si;
+            star_pi = null;
+            pi = next_pi;
+            continue;
         }
         if (pi < pat.len and pat[pi] == '*') {
             pi += 1;
@@ -147,10 +152,18 @@ fn matchGlobInner(pat: []const u8, str: []const u8) bool {
             continue;
         }
         if (star_pi) |sp| {
-            if (str[star_si] == '/') return false;
-            star_si += 1;
-            si = star_si;
-            pi = sp;
+            if (str[star_si] != '/') {
+                star_si += 1;
+                si = star_si;
+                pi = sp;
+                continue;
+            }
+            star_pi = null;
+        }
+        if (dstar_pi) |dp| {
+            dstar_si += 1;
+            si = dstar_si;
+            pi = dp;
             continue;
         }
         return false;
@@ -258,6 +271,8 @@ test "text_utils: SIMD escapeHtml boundaries and glob edge cases" {
     try std.testing.expect(!matchGlob("[!a-z]", "m"));
     try std.testing.expect(!matchGlob("a?b", "a/b"));
     try std.testing.expect(!matchGlob("[unclosed", "u"));
+    try std.testing.expect(!matchGlob("**/**/**/**/**/**/**/**/x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    try std.testing.expect(matchGlob("**/**/**/x", "a/b/c/d/e/f/g/x"));
 
     const rt = c.newRuntime() orelse return error.OutOfMemory;
     defer c.freeRuntime(rt);
