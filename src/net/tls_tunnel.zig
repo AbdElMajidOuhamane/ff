@@ -196,6 +196,71 @@ pub fn connectDirect(
     host: HostName,
     port: u16,
 ) !*Client.Connection {
+    return connectTlsImpl(client, null, host, port);
+}
+
+/// Direct TLS connection to a pre-validated IpAddress (prevents DNS rebinding),
+/// while using `host` for TLS SNI, certificate verification, and connection pool key.
+pub fn connectTlsAddr(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
+    return connectTlsImpl(client, addr, host, port);
+}
+
+/// Direct plaintext TCP connection to a pre-validated IpAddress (prevents DNS rebinding).
+pub fn connectPlainAddr(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
+    const io = client.io;
+    if (try client.connection_pool.findConnection(io, .{
+        .host = host,
+        .port = port,
+        .protocol = .plain,
+    })) |node| return node;
+
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    var stream_owned = true;
+    errdefer if (stream_owned) stream.close(io);
+    tls_transport.tuneFd(stream.socket.handle);
+
+    const PlainConn = struct { connection: Client.Connection };
+    const alloc_len = @sizeOf(PlainConn) + host.bytes.len + client.read_buffer_size + client.write_buffer_size;
+    const base = try client.allocator.alignedAlloc(u8, .of(PlainConn), alloc_len);
+    errdefer client.allocator.free(base);
+    const host_buffer = base[@sizeOf(PlainConn)..][0..host.bytes.len];
+    const socket_read_buffer = host_buffer.ptr[host_buffer.len..][0..client.read_buffer_size];
+    const socket_write_buffer = socket_read_buffer.ptr[socket_read_buffer.len..][0..client.write_buffer_size];
+    @memcpy(host_buffer, host.bytes);
+
+    const pc: *PlainConn = @ptrCast(base);
+    pc.connection = .{
+        .client = client,
+        .stream_writer = stream.writer(io, socket_write_buffer),
+        .stream_reader = stream.reader(io, socket_read_buffer),
+        .pool_node = .{},
+        .port = port,
+        .host_len = @intCast(host.bytes.len),
+        .proxied = false,
+        .closing = false,
+        .protocol = .plain,
+    };
+    stream_owned = false;
+    try client.connection_pool.addUsed(io, &pc.connection);
+    return &pc.connection;
+}
+
+fn connectTlsImpl(
+    client: *Client,
+    addr_opt: ?Io.net.IpAddress,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
     const io = client.io;
 
     if (try client.connection_pool.findConnection(io, .{
@@ -204,7 +269,10 @@ pub fn connectDirect(
         .protocol = .tls,
     })) |node| return node;
 
-    var stream = try host.connect(io, port, .{ .mode = .stream });
+    var stream = if (addr_opt) |addr|
+        try addr.connect(io, .{ .mode = .stream })
+    else
+        try host.connect(io, port, .{ .mode = .stream });
     var stream_owned = true;
     errdefer if (stream_owned) stream.close(io);
     tls_transport.tuneFd(stream.socket.handle);

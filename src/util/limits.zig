@@ -1,4 +1,5 @@
 const std = @import("std");
+const permissions = @import("../security/permissions.zig");
 const builtin = @import("builtin");
 
 const page = std.heap.page_size_min;
@@ -123,21 +124,32 @@ pub fn initFromArgs(args: std.process.Args) LimitsError!void {
         global_limits.wall_timeout_ms = try parseWallTimeout(span);
     }
 
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(std.heap.page_allocator);
+    var it_all = args.iterate();
+    while (it_all.next()) |a| list.append(std.heap.page_allocator, a) catch return error.InvalidHeapSize;
+    const end = permissions.runtimeArgsEnd(list.items);
+
     var worker_heap_explicit = false;
-    var it = args.iterate();
-    while (it.next()) |a| {
+    var idx: usize = 1;
+    while (idx < end) : (idx += 1) {
+        const a = list.items[idx];
+        const has_next = idx + 1 < end;
         if (std.mem.startsWith(u8, a, "--max-heap=")) {
             const val = a["--max-heap=".len..];
             global_limits.heap_bytes = parseByteSize(val) catch return error.InvalidHeapSize;
         } else if (std.mem.eql(u8, a, "--max-heap")) {
-            const val = it.next() orelse return error.InvalidHeapSize;
-            global_limits.heap_bytes = parseByteSize(val) catch return error.InvalidHeapSize;
+            if (!has_next) return error.InvalidHeapSize;
+            idx += 1;
+            global_limits.heap_bytes = parseByteSize(list.items[idx]) catch return error.InvalidHeapSize;
         } else if (std.mem.startsWith(u8, a, "--max-stack=")) {
             const val = a["--max-stack=".len..];
             if (val.len == 0) return error.MissingStackSizeValue;
             global_limits.stack_bytes = parseByteSize(val) catch return error.InvalidByteSize;
         } else if (std.mem.eql(u8, a, "--max-stack")) {
-            const val = it.next() orelse return error.MissingStackSizeValue;
+            if (!has_next) return error.MissingStackSizeValue;
+            idx += 1;
+            const val = list.items[idx];
             if (val.len == 0 or std.mem.startsWith(u8, val, "-")) return error.MissingStackSizeValue;
             global_limits.stack_bytes = parseByteSize(val) catch return error.InvalidByteSize;
         } else if (std.mem.startsWith(u8, a, "--worker-heap=")) {
@@ -145,40 +157,46 @@ pub fn initFromArgs(args: std.process.Args) LimitsError!void {
             global_limits.worker_heap_bytes = parseByteSize(val) catch return error.InvalidWorkerHeapSize;
             worker_heap_explicit = true;
         } else if (std.mem.eql(u8, a, "--worker-heap")) {
-            const val = it.next() orelse return error.InvalidWorkerHeapSize;
-            global_limits.worker_heap_bytes = parseByteSize(val) catch return error.InvalidWorkerHeapSize;
+            if (!has_next) return error.InvalidWorkerHeapSize;
+            idx += 1;
+            global_limits.worker_heap_bytes = parseByteSize(list.items[idx]) catch return error.InvalidWorkerHeapSize;
             worker_heap_explicit = true;
         } else if (std.mem.startsWith(u8, a, "--cpu-budget=")) {
             const val = a["--cpu-budget=".len..];
             const ms = std.fmt.parseInt(u32, val, 10) catch return error.InvalidCpuBudget;
             global_limits.cpu_budget_ms = ms;
         } else if (std.mem.eql(u8, a, "--cpu-budget")) {
-            const val = it.next() orelse return error.InvalidCpuBudget;
-            const ms = std.fmt.parseInt(u32, val, 10) catch return error.InvalidCpuBudget;
+            if (!has_next) return error.InvalidCpuBudget;
+            idx += 1;
+            const ms = std.fmt.parseInt(u32, list.items[idx], 10) catch return error.InvalidCpuBudget;
             global_limits.cpu_budget_ms = ms;
         } else if (std.mem.startsWith(u8, a, "--wall-timeout=")) {
             const val = a["--wall-timeout=".len..];
             global_limits.wall_timeout_ms = try parseWallTimeout(val);
         } else if (std.mem.eql(u8, a, "--wall-timeout")) {
-            const val = it.next() orelse return error.InvalidWallTimeout;
-            global_limits.wall_timeout_ms = try parseWallTimeout(val);
+            if (!has_next) return error.InvalidWallTimeout;
+            idx += 1;
+            global_limits.wall_timeout_ms = try parseWallTimeout(list.items[idx]);
         } else if (std.mem.startsWith(u8, a, "--max-log-bytes=")) {
             const val = a["--max-log-bytes=".len..];
             global_limits.max_log_bytes = try parseMaxLogBytes(val);
         } else if (std.mem.eql(u8, a, "--max-log-bytes")) {
-            const val = it.next() orelse return error.InvalidMaxLogBytes;
-            global_limits.max_log_bytes = try parseMaxLogBytes(val);
+            if (!has_next) return error.InvalidMaxLogBytes;
+            idx += 1;
+            global_limits.max_log_bytes = try parseMaxLogBytes(list.items[idx]);
         } else if (std.mem.startsWith(u8, a, "--max-connections=")) {
             const val = a["--max-connections=".len..];
             global_limits.max_connections = try parseMaxConnections(val);
         } else if (std.mem.eql(u8, a, "--max-connections")) {
-            const val = it.next() orelse return error.InvalidMaxConnections;
-            global_limits.max_connections = try parseMaxConnections(val);
+            if (!has_next) return error.InvalidMaxConnections;
+            idx += 1;
+            global_limits.max_connections = try parseMaxConnections(list.items[idx]);
         } else if (std.mem.eql(u8, a, "--simple-sandbox")) {
             global_limits.sandbox = true;
         } else if (std.mem.eql(u8, a, "--env-file")) {
-            const path = it.next() orelse return error.MissingEnvFilePath;
-            global_limits.env_file = path;
+            if (!has_next) return error.MissingEnvFilePath;
+            idx += 1;
+            global_limits.env_file = list.items[idx];
         } else if (std.mem.startsWith(u8, a, "--env-file=")) {
             const val = a["--env-file=".len..];
             if (val.len == 0) return error.MissingEnvFilePath;

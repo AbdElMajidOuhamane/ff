@@ -163,6 +163,7 @@ comptime {
     std.debug.assert(@offsetOf(LandlockPathBeneathAttr, "parent_fd") == 8);
 }
 
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
 
 const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
@@ -178,25 +179,32 @@ const LANDLOCK_ACCESS_FS_MAKE_SOCK: u64 = 1 << 9;
 const LANDLOCK_ACCESS_FS_MAKE_FIFO: u64 = 1 << 10;
 const LANDLOCK_ACCESS_FS_MAKE_BLOCK: u64 = 1 << 11;
 const LANDLOCK_ACCESS_FS_MAKE_SYM: u64 = 1 << 12;
+const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
 
 const LANDLOCK_FILE_ACCESS_MASK: u64 =
     LANDLOCK_ACCESS_FS_EXECUTE |
     LANDLOCK_ACCESS_FS_WRITE_FILE |
-    LANDLOCK_ACCESS_FS_READ_FILE;
+    LANDLOCK_ACCESS_FS_READ_FILE |
+    LANDLOCK_ACCESS_FS_TRUNCATE;
 
 const LANDLOCK_READ_FILE_ACCESS: u64 = LANDLOCK_ACCESS_FS_READ_FILE;
 const LANDLOCK_READ_DIR_ACCESS: u64 =
     LANDLOCK_ACCESS_FS_READ_FILE |
     LANDLOCK_ACCESS_FS_READ_DIR;
 
-const LANDLOCK_WRITE_FILE_ACCESS: u64 = LANDLOCK_ACCESS_FS_WRITE_FILE;
+const LANDLOCK_WRITE_FILE_ACCESS: u64 =
+    LANDLOCK_ACCESS_FS_WRITE_FILE |
+    LANDLOCK_ACCESS_FS_TRUNCATE;
 const LANDLOCK_WRITE_DIR_ACCESS: u64 =
     LANDLOCK_ACCESS_FS_WRITE_FILE |
     LANDLOCK_ACCESS_FS_REMOVE_DIR |
     LANDLOCK_ACCESS_FS_REMOVE_FILE |
     LANDLOCK_ACCESS_FS_MAKE_DIR |
     LANDLOCK_ACCESS_FS_MAKE_REG |
-    LANDLOCK_ACCESS_FS_MAKE_SYM;
+    LANDLOCK_ACCESS_FS_MAKE_SYM |
+    LANDLOCK_ACCESS_FS_REFER |
+    LANDLOCK_ACCESS_FS_TRUNCATE;
 
 const LANDLOCK_HANDLED_ALL_V1: u64 =
     LANDLOCK_ACCESS_FS_EXECUTE |
@@ -212,6 +220,18 @@ const LANDLOCK_HANDLED_ALL_V1: u64 =
     LANDLOCK_ACCESS_FS_MAKE_FIFO |
     LANDLOCK_ACCESS_FS_MAKE_BLOCK |
     LANDLOCK_ACCESS_FS_MAKE_SYM;
+
+const LANDLOCK_HANDLED_ALL_V2: u64 = LANDLOCK_HANDLED_ALL_V1 | LANDLOCK_ACCESS_FS_REFER;
+const LANDLOCK_HANDLED_ALL_V3: u64 = LANDLOCK_HANDLED_ALL_V2 | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+pub fn landlockHandledMask(abi: u32) u64 {
+    return switch (abi) {
+        0 => 0,
+        1 => LANDLOCK_HANDLED_ALL_V1,
+        2 => LANDLOCK_HANDLED_ALL_V2,
+        else => LANDLOCK_HANDLED_ALL_V3,
+    };
+}
 
 fn addLandlockPath(ruleset_fd: i32, path: []const u8, dir_access: u64, file_access: u64) void {
     if (comptime builtin.os.tag != .linux) return;
@@ -251,12 +271,18 @@ fn addLandlockPath(ruleset_fd: i32, path: []const u8, dir_access: u64, file_acce
 fn applyLandlock(cfg: *const perm.Config) SandboxError!void {
     if (comptime builtin.os.tag != .linux) return error.SandboxUnsupportedOnOs;
 
+    const abi_rc = std.os.linux.syscall3(.landlock_create_ruleset, 0, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (std.os.linux.errno(abi_rc) != .SUCCESS) return error.LandlockFailed;
+    const abi_mask = landlockHandledMask(@intCast(abi_rc));
+    if (abi_mask == 0) return error.LandlockFailed;
+
     var handled: u64 = 0;
     if (cfg.read != .all) handled |= LANDLOCK_READ_DIR_ACCESS | LANDLOCK_ACCESS_FS_EXECUTE;
     if (cfg.write != .all) handled |= LANDLOCK_WRITE_DIR_ACCESS;
+    handled &= abi_mask;
     if (handled == 0) return;
 
-    const attr = LandlockRulesetAttr{ .handled_access_fs = handled & LANDLOCK_HANDLED_ALL_V1 };
+    const attr = LandlockRulesetAttr{ .handled_access_fs = handled };
     const rs_rc = std.os.linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(LandlockRulesetAttr), 0);
     if (std.os.linux.errno(rs_rc) != .SUCCESS) return error.LandlockFailed;
     const ruleset_fd: i32 = @intCast(rs_rc);
@@ -410,4 +436,16 @@ test "sandbox apply fails closed on non-Linux hosts" {
         const cfg = perm.Config{};
         try std.testing.expectError(error.SandboxUnsupportedOnOs, apply(&cfg));
     }
+}
+
+test "landlockHandledMask negotiates ABI v1, v2 (REFER), and v3 (TRUNCATE)" {
+    try std.testing.expectEqual(@as(u64, 0), landlockHandledMask(0));
+    try std.testing.expectEqual(LANDLOCK_HANDLED_ALL_V1, landlockHandledMask(1));
+    try std.testing.expectEqual(LANDLOCK_HANDLED_ALL_V2, landlockHandledMask(2));
+    try std.testing.expectEqual(LANDLOCK_HANDLED_ALL_V3, landlockHandledMask(3));
+    try std.testing.expectEqual(LANDLOCK_HANDLED_ALL_V3, landlockHandledMask(5));
+    try std.testing.expect((landlockHandledMask(1) & LANDLOCK_ACCESS_FS_REFER) == 0);
+    try std.testing.expect((landlockHandledMask(2) & LANDLOCK_ACCESS_FS_REFER) != 0);
+    try std.testing.expect((landlockHandledMask(2) & LANDLOCK_ACCESS_FS_TRUNCATE) == 0);
+    try std.testing.expect((landlockHandledMask(3) & LANDLOCK_ACCESS_FS_TRUNCATE) != 0);
 }

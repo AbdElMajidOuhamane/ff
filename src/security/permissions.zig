@@ -10,7 +10,7 @@
 const std = @import("std");
 
 const gpa = std.heap.page_allocator;
-const max_path = std.fs.max_path_bytes;
+pub const max_path = std.fs.max_path_bytes;
 const Io = std.Io;
 
 pub const Kind = enum { read, write, net, env, run, ffi };
@@ -91,6 +91,31 @@ pub const Config = struct {
         }
     }
 
+    pub fn checkModuleRead(self: *const Config, entry_dir: ?[]const u8, path: []const u8) Decision {
+        if (path.len == 0 or path.len >= max_path) return .denied;
+        var canon_buf: [max_path]u8 = undefined;
+        const canon = canonicalizeInput(path, &canon_buf) catch return .denied;
+
+        if (self.deny_read_paths) |d_paths| {
+            for (d_paths) |scope| {
+                if (isWithin(scope.path, canon)) return .denied;
+            }
+        }
+        switch (self.read) {
+            .all => return .allowed,
+            .scoped => |scopes| {
+                for (scopes) |scope| {
+                    if (isWithin(scope.path, canon)) return .allowed;
+                }
+            },
+            .denied => {},
+        }
+        if (entry_dir) |ed| {
+            if (isWithin(ed, canon)) return .allowed;
+        }
+        return .denied;
+    }
+
     pub fn checkPath(self: *const Config, kind: Kind, path: []const u8) Decision {
         const d_scopes = switch (kind) {
             .read => self.deny_read_paths,
@@ -133,7 +158,8 @@ pub const Config = struct {
         if (std.mem.indexOfScalar(u8, host_in, 0) != null) return .denied;
 
         var buf: [256]u8 = undefined;
-        const host = lowerInto(host_in, &buf);
+        const host = canonicalizeHost(host_in, &buf);
+        if (host.len == 0) return .denied;
 
         if (self.deny_net) |d_scopes| {
             for (d_scopes) |scope| {
@@ -154,32 +180,41 @@ pub const Config = struct {
 
     pub fn checkResolvedIp(self: *const Config, addr: std.Io.net.IpAddress) Decision {
         if (self.deny_private_net and isPrivateIpAddress(addr)) return .denied;
+        if (self.deny_net) |d_scopes| {
+            var ip_buf: [64]u8 = undefined;
+            const ip_str = formatIpOnly(addr, &ip_buf);
+            const port = addr.getPort();
+            for (d_scopes) |scope| {
+                if (netScopeMatches(scope, ip_str, port)) return .denied;
+            }
+        }
         return .allowed;
     }
 
-    pub fn checkHostNotPrivate(self: *const Config, host_in: []const u8, port: u16) Decision {
-        if (!self.deny_private_net) return .allowed;
-        if (host_in.len == 0 or host_in.len >= 256) return .denied;
-        if (std.mem.indexOfScalar(u8, host_in, 0) != null) return .denied;
+    pub fn needsIpValidation(self: *const Config) bool {
+        return self.deny_private_net or self.deny_net != null;
+    }
 
-        const host = if (host_in.len >= 2 and host_in[0] == '[' and host_in[host_in.len - 1] == ']')
-            host_in[1 .. host_in.len - 1]
-        else
-            host_in;
-        if (host.len == 0) return .denied;
+    pub fn resolveAndCheckHost(self: *const Config, host_in: []const u8, port: u16) !std.Io.net.IpAddress {
+        if (host_in.len == 0 or host_in.len >= 256) return error.InvalidHost;
+        if (std.mem.indexOfScalar(u8, host_in, 0) != null) return error.InvalidHost;
 
-        if (std.Io.net.IpAddress.parse(host, port)) |addr| {
-            return self.checkResolvedIp(addr);
+        var canon_buf: [256]u8 = undefined;
+        const canon_host = canonicalizeHost(host_in, &canon_buf);
+        if (canon_host.len == 0) return error.InvalidHost;
+
+        if (std.Io.net.IpAddress.parse(canon_host, port)) |addr| {
+            if (self.checkResolvedIp(addr) == .denied) return error.PermissionDenied;
+            return addr;
         } else |_| {}
 
         var host_buf: [256]u8 = undefined;
-        @memcpy(host_buf[0..host.len], host);
-        host_buf[host.len] = 0;
-        const host_z: [:0]const u8 = host_buf[0..host.len :0];
+        @memcpy(host_buf[0..canon_host.len], canon_host);
+        host_buf[canon_host.len] = 0;
+        const host_z: [:0]const u8 = host_buf[0..canon_host.len :0];
 
         var port_buf: [8]u8 = undefined;
-        const port_slice = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch return .denied;
-        if (port_slice.len >= port_buf.len) return .denied;
+        const port_slice = std.fmt.bufPrint(&port_buf, "{d}", .{port}) catch return error.InvalidHost;
         port_buf[port_slice.len] = 0;
         const port_z: [:0]const u8 = port_buf[0..port_slice.len :0];
 
@@ -189,26 +224,38 @@ pub const Config = struct {
 
         var res: ?*std.c.addrinfo = null;
         const eai = std.c.getaddrinfo(host_z.ptr, port_z.ptr, &hints, &res);
-        if (@backingInt(eai) != 0) return .denied;
+        if (@backingInt(eai) != 0) return error.DnsFailed;
         defer if (res) |r| std.c.freeaddrinfo(r);
 
         var cur: ?*std.c.addrinfo = res;
-        var saw_addr = false;
+        var first_addr: ?std.Io.net.IpAddress = null;
         while (cur) |info| : (cur = info.next) {
             const sa = info.addr orelse continue;
-            saw_addr = true;
-            if (info.family == std.posix.AF.INET) {
-                const sin: *const std.c.sockaddr.in = @ptrCast(@alignCast(sa));
-                const bytes: [4]u8 = @bitCast(sin.addr);
-                if (isPrivateIpv4(bytes)) return .denied;
-            } else if (info.family == std.posix.AF.INET6) {
-                const sin6: *const std.c.sockaddr.in6 = @ptrCast(@alignCast(sa));
-                if (isPrivateIpv6(sin6.addr)) return .denied;
-            } else {
-                return .denied; // fail closed on unknown family
-            }
+            const addr: std.Io.net.IpAddress = switch (info.family) {
+                std.posix.AF.INET => blk: {
+                    const sin: *const std.c.sockaddr.in = @ptrCast(@alignCast(sa));
+                    const bytes: [4]u8 = @bitCast(sin.addr);
+                    break :blk .{ .ip4 = .{ .bytes = bytes, .port = port } };
+                },
+                std.posix.AF.INET6 => blk: {
+                    const sin6: *const std.c.sockaddr.in6 = @ptrCast(@alignCast(sa));
+                    break :blk .{ .ip6 = .{ .bytes = sin6.addr, .port = port, .flow = sin6.flowinfo, .interface = .{ .index = sin6.scope_id } } };
+                },
+                else => return error.PermissionDenied,
+            };
+            if (self.checkResolvedIp(addr) == .denied) return error.PermissionDenied;
+            if (first_addr == null) first_addr = addr;
         }
-        return if (saw_addr) .allowed else .denied;
+        return first_addr orelse error.DnsFailed;
+    }
+
+    pub fn checkHostNotPrivate(self: *const Config, host_in: []const u8, port: u16) Decision {
+        if (!self.needsIpValidation()) return .allowed;
+        _ = self.resolveAndCheckHost(host_in, port) catch |err| switch (err) {
+            error.PermissionDenied, error.InvalidHost => return .denied,
+            error.DnsFailed => return if (self.deny_private_net) .denied else .allowed,
+        };
+        return .allowed;
     }
 
     pub fn checkEnv(self: *const Config, name: []const u8) bool {
@@ -232,11 +279,19 @@ pub const Config = struct {
                 if (program.len == 0 or program.len >= max_path) return .denied;
                 if (std.mem.indexOfScalar(u8, program, 0) != null) return .denied;
 
-                const base = std.fs.path.basename(program);
                 for (scopes) |scope| {
                     if (std.mem.indexOfScalar(u8, scope.name, '/') == null) {
-                        // Bare name: matches the basename of the invocation.
-                        if (std.mem.eql(u8, scope.name, base)) return .allowed;
+                        // Bare name: allow bare command names (PATH lookup) or
+                        // explicit paths inside trusted system bin directories.
+                        if (std.mem.indexOfScalar(u8, program, '/') == null) {
+                            if (std.mem.eql(u8, scope.name, program)) return .allowed;
+                        } else {
+                            var canon_buf: [max_path]u8 = undefined;
+                            const canon = canonicalizeInput(program, &canon_buf) catch continue;
+                            if (std.mem.eql(u8, scope.name, std.fs.path.basename(canon)) and isTrustedBinDir(canon)) {
+                                return .allowed;
+                            }
+                        }
                     } else {
                         // Absolute scope: only match an explicit path.
                         if (std.mem.indexOfScalar(u8, program, '/') == null) continue;
@@ -282,6 +337,7 @@ pub const Config = struct {
         var deny_private_net = false;
 
         for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--")) break;
             if (std.mem.eql(u8, arg, "--allow-all")) {
                 all = true;
                 continue;
@@ -482,6 +538,20 @@ var cwd_len: usize = 0;
 var cwd_valid = false;
 
 /// Refresh the cached working directory after `process.chdir`.
+var entry_dir_buf: [max_path]u8 = undefined;
+var entry_dir_len: usize = 0;
+
+pub fn setEntryDir(dir_path: []const u8) void {
+    var canon_buf: [max_path]u8 = undefined;
+    const canon = canonicalizeInput(dir_path, &canon_buf) catch return;
+    @memcpy(entry_dir_buf[0..canon.len], canon);
+    entry_dir_len = canon.len;
+}
+
+pub fn getEntryDir() ?[]const u8 {
+    return if (entry_dir_len > 0) entry_dir_buf[0..entry_dir_len] else null;
+}
+
 pub fn refreshCwd() void {
     const n = std.process.currentPath(getIo(), &cwd_buf) catch {
         cwd_valid = false;
@@ -497,6 +567,57 @@ fn currentCwd() ![]const u8 {
     return cwd_buf[0..cwd_len];
 }
 
+pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--env-file") or
+        std.mem.eql(u8, arg, "--max-heap") or
+        std.mem.eql(u8, arg, "--max-stack") or
+        std.mem.eql(u8, arg, "--worker-heap") or
+        std.mem.eql(u8, arg, "--cpu-budget") or
+        std.mem.eql(u8, arg, "--wall-timeout") or
+        std.mem.eql(u8, arg, "--max-log-bytes") or
+        std.mem.eql(u8, arg, "--max-connections") or
+        std.mem.eql(u8, arg, "--port") or
+        std.mem.eql(u8, arg, "--embed") or
+        std.mem.eql(u8, arg, "-o") or
+        std.mem.eql(u8, arg, "--output") or
+        std.mem.eql(u8, arg, "-e") or
+        std.mem.eql(u8, arg, "--eval");
+}
+
+fn isSubcommandToken(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "run") or
+        std.mem.eql(u8, arg, "compile") or
+        std.mem.eql(u8, arg, "test") or
+        std.mem.eql(u8, arg, "imprint") or
+        std.mem.eql(u8, arg, "install") or
+        std.mem.eql(u8, arg, "uninstall") or
+        std.mem.eql(u8, arg, "init") or
+        std.mem.eql(u8, arg, "doctor") or
+        std.mem.eql(u8, arg, "repl");
+}
+
+/// Returns the end index of runtime flags before `--` or the first positional script argument.
+pub fn runtimeArgsEnd(args: []const []const u8) usize {
+    var i: usize = 1; // skip argv[0]
+    var saw_subcmd = false;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) return i;
+        if (std.mem.startsWith(u8, a, "-")) {
+            if (isRuntimeFlagWithValue(a) and i + 1 < args.len) {
+                i += 1;
+            }
+            continue;
+        }
+        if (!saw_subcmd and isSubcommandToken(a)) {
+            saw_subcmd = true;
+            continue;
+        }
+        return i;
+    }
+    return args.len;
+}
+
 pub fn initFromArgs(args: std.process.Args) !void {
     if (initialized) return;
     arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -508,8 +629,11 @@ pub fn initFromArgs(args: std.process.Args) !void {
     var it = args.iterate();
     while (it.next()) |a| try list.append(alloc, a);
 
+    const end = runtimeArgsEnd(list.items);
+    const slice = if (list.items.len > 1) list.items[1..end] else list.items[0..0];
+
     const initial_cfg = try alloc.create(Config);
-    initial_cfg.* = try Config.parse(alloc, list.items);
+    initial_cfg.* = try Config.parse(alloc, slice);
     current = initial_cfg.*;
     current_atomic.store(initial_cfg, .release);
     initialized = true;
@@ -795,70 +919,221 @@ fn parseNetScope(alloc: std.mem.Allocator, raw: []const u8) !NetScope {
         host = host[2..];
     }
 
-    const stored = try alloc.alloc(u8, host.len);
-    for (host, 0..) |ch, i| stored[i] = std.ascii.toLower(ch);
+    var host_canon_buf: [256]u8 = undefined;
+    const stored = if (host.len == 0)
+        ""
+    else blk: {
+        const host_canon = canonicalizeHost(host, &host_canon_buf);
+        if (host_canon.len == 0) return error.InvalidScope;
+        break :blk try alloc.dupe(u8, host_canon);
+    };
     return .{ .host = stored, .port = port, .wildcard = wildcard };
 }
 
-/// Absolute + symlink-canonical for the existing prefix, lexically appended
-/// for the not-yet-existing suffix. Stack-only.
-fn canonicalizeInput(path: []const u8, out: []u8) ![]const u8 {
-    const cwd = currentCwd() catch return error.CurrentDirUnlinked;
-
-    var resolve_buf: [2 * max_path]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&resolve_buf);
-    const abs = std.fs.path.resolve(fba.allocator(), &.{ cwd, path }) catch
-        return error.PathTooLong;
-
-    return canonicalizeLenient(abs, out);
+fn formatIpOnly(addr: std.Io.net.IpAddress, out: *[64]u8) []const u8 {
+    return switch (addr) {
+        .ip4 => |ip4| std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{
+            ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+        }) catch "",
+        .ip6 => |ip6| std.fmt.bufPrint(out, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{
+            ip6.bytes[0],  ip6.bytes[1],  ip6.bytes[2],  ip6.bytes[3],
+            ip6.bytes[4],  ip6.bytes[5],  ip6.bytes[6],  ip6.bytes[7],
+            ip6.bytes[8],  ip6.bytes[9],  ip6.bytes[10], ip6.bytes[11],
+            ip6.bytes[12], ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
+        }) catch "",
+    };
 }
 
-fn canonicalizeLenient(abs_in: []const u8, out: []u8) ![]const u8 {
-    if (abs_in.len == 0 or abs_in.len >= out.len) return error.PathTooLong;
-    if (!std.fs.path.isAbsolute(abs_in)) return error.InvalidPath;
-    if (std.mem.indexOfScalar(u8, abs_in, 0) != null) return error.InvalidPath;
+fn parseInetAtonPart(part: []const u8) ?u32 {
+    if (part.len == 0) return null;
+    if (std.mem.startsWith(u8, part, "0x") or std.mem.startsWith(u8, part, "0X")) {
+        if (part.len <= 2) return null;
+        return std.fmt.parseInt(u32, part[2..], 16) catch null;
+    }
+    if (part.len > 1 and part[0] == '0') {
+        return std.fmt.parseInt(u32, part[1..], 8) catch null;
+    }
+    return std.fmt.parseInt(u32, part, 10) catch null;
+}
 
-    var end = abs_in.len;
-    while (end > 1 and abs_in[end - 1] == '/') end -= 1;
-    const abs = abs_in[0..end];
+fn parseInetAtonIpv4(host: []const u8) ?[4]u8 {
+    if (host.len == 0) return null;
+    var parts: [4]u32 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |seg| {
+        if (n >= 4) return null;
+        parts[n] = parseInetAtonPart(seg) orelse return null;
+        n += 1;
+    }
+    if (n == 0) return null;
+    const addr32: u32 = switch (n) {
+        1 => parts[0],
+        2 => if (parts[0] <= 0xff and parts[1] <= 0xffffff) (parts[0] << 24) | parts[1] else return null,
+        3 => if (parts[0] <= 0xff and parts[1] <= 0xff and parts[2] <= 0xffff) (parts[0] << 24) | (parts[1] << 16) | parts[2] else return null,
+        4 => if (parts[0] <= 0xff and parts[1] <= 0xff and parts[2] <= 0xff and parts[3] <= 0xff)
+            (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+        else
+            return null,
+        else => return null,
+    };
+    return .{
+        @intCast((addr32 >> 24) & 0xff),
+        @intCast((addr32 >> 16) & 0xff),
+        @intCast((addr32 >> 8) & 0xff),
+        @intCast(addr32 & 0xff),
+    };
+}
 
-    var cut = abs.len;
-    while (true) {
-        if (std.Io.Dir.cwd().realPathFile(getIo(), abs[0..cut], out)) |n| {
-            if (cut == abs.len) return out[0..n];
+pub fn canonicalizeHost(host_in: []const u8, out: []u8) []const u8 {
+    if (host_in.len == 0 or host_in.len > out.len) return "";
+    var h = host_in;
+    if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') {
+        h = h[1 .. h.len - 1];
+    }
+    while (h.len > 1 and h[h.len - 1] == '.') {
+        h = h[0 .. h.len - 1];
+    }
+    if (h.len == 0) return "";
 
-            // `realPathFile` failed for the full path, so any symlink in the
-            // not-yet-existing suffix is dangling or points at a non-directory.
-            // Appending it lexically and letting the OS follow it would escape
-            // the scope. Inspect only the first missing component: nothing
-            // deeper can exist under a missing parent.
-            const first_end = std.mem.indexOfScalarPos(u8, abs, cut + 1, '/') orelse abs.len;
-            var link_buf: [max_path]u8 = undefined;
-            if (std.Io.Dir.cwd().readLink(getIo(), abs[0..first_end], &link_buf)) |_| {
-                return error.SymLinkLoop;
-            } else |link_err| switch (link_err) {
-                error.NotLink, error.FileNotFound, error.NotDir => {},
-                else => return link_err,
-            }
+    if (parseInetAtonIpv4(h)) |b| {
+        return std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch "";
+    }
+    if (std.Io.net.IpAddress.parseIp6(h, 0)) |ip6| {
+        const b = ip6.ip6.bytes;
+        return std.fmt.bufPrint(out, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{
+            b[0],  b[1],  b[2],  b[3],
+            b[4],  b[5],  b[6],  b[7],
+            b[8],  b[9],  b[10], b[11],
+            b[12], b[13], b[14], b[15],
+        }) catch "";
+    } else |_| {}
 
-            const suffix = abs[cut..];
-            if (n + suffix.len >= out.len) return error.PathTooLong;
-            if (n == 1 and suffix.len > 0 and suffix[0] == '/') {
-                @memcpy(out[1..][0 .. suffix.len - 1], suffix[1..]);
-                return out[0 .. n + suffix.len - 1];
-            }
-            @memcpy(out[n..][0..suffix.len], suffix);
-            return out[0 .. n + suffix.len];
-        } else |err| switch (err) {
-            error.FileNotFound, error.NotDir => {},
-            else => return err,
+    if (h.len > out.len) return "";
+    for (h, 0..) |ch, i| out[i] = std.ascii.toLower(ch);
+    return out[0..h.len];
+}
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn popPathComponent(buf: []const u8, cur_len: usize) usize {
+    if (cur_len <= 1) return 1;
+    var i = cur_len - 1;
+    while (i > 0 and buf[i] != '/') : (i -= 1) {}
+    return if (i == 0) 1 else i;
+}
+
+/// POSIX component-by-component canonicalizer: resolves symlinks at each
+/// component *before* evaluating subsequent `..`, preventing symlink+`..`
+/// scope escapes. Stack-only, bounded by `MAX_SYMLINK_HOPS`.
+fn isTrustedBinDir(canon_path: []const u8) bool {
+    const dir = std.fs.path.dirname(canon_path) orelse return false;
+    const trusted_dirs = [_][]const u8{
+        "/bin",
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/sbin",
+        "/usr/sbin",
+    };
+    for (trusted_dirs) |td| {
+        if (std.mem.eql(u8, dir, td)) return true;
+    }
+    return false;
+}
+
+pub fn canonicalizeInput(path: []const u8, out: []u8) ![]const u8 {
+    if (path.len == 0 or out.len < max_path) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+
+    var cur_buf: [max_path]u8 = undefined;
+    var cur_len: usize = 0;
+
+    var work_buf: [2 * max_path]u8 = undefined;
+    var w_pos: usize = 0;
+    var w_end: usize = 0;
+
+    if (std.fs.path.isAbsolute(path)) {
+        cur_buf[0] = '/';
+        cur_len = 1;
+        if (path.len >= work_buf.len) return error.PathTooLong;
+        @memcpy(work_buf[0..path.len], path);
+        w_end = path.len;
+    } else {
+        const cwd = currentCwd() catch return error.CurrentDirUnlinked;
+        if (cwd.len == 0 or cwd.len >= cur_buf.len) return error.PathTooLong;
+        @memcpy(cur_buf[0..cwd.len], cwd);
+        cur_len = cwd.len;
+        if (path.len >= work_buf.len) return error.PathTooLong;
+        @memcpy(work_buf[0..path.len], path);
+        w_end = path.len;
+    }
+
+    var hops: usize = 0;
+    var link_buf: [max_path]u8 = undefined;
+    var scratch_buf: [2 * max_path]u8 = undefined;
+
+    while (w_pos < w_end) {
+        while (w_pos < w_end and work_buf[w_pos] == '/') : (w_pos += 1) {}
+        if (w_pos == w_end) break;
+
+        var comp_end = w_pos;
+        while (comp_end < w_end and work_buf[comp_end] != '/') : (comp_end += 1) {}
+        const comp = work_buf[w_pos..comp_end];
+        w_pos = comp_end;
+
+        if (std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) {
+            cur_len = popPathComponent(&cur_buf, cur_len);
+            continue;
         }
 
-        if (cut == 1) return error.InvalidPath;
-        const slash = std.mem.lastIndexOfScalar(u8, abs[0..cut], '/') orelse
-            return error.InvalidPath;
-        cut = if (slash == 0) 1 else slash;
+        const prev_len = cur_len;
+        if (cur_len > 1) {
+            if (cur_len + 1 >= cur_buf.len) return error.PathTooLong;
+            cur_buf[cur_len] = '/';
+            cur_len += 1;
+        }
+        if (cur_len + comp.len >= cur_buf.len) return error.PathTooLong;
+        @memcpy(cur_buf[cur_len..][0..comp.len], comp);
+        cur_len += comp.len;
+
+        if (std.Io.Dir.cwd().readLink(getIo(), cur_buf[0..cur_len], &link_buf)) |target_len| {
+            hops += 1;
+            if (hops > MAX_SYMLINK_HOPS) return error.SymLinkLoop;
+
+            const target = link_buf[0..target_len];
+            if (target.len == 0) return error.InvalidPath;
+            if (target[0] == '/') {
+                cur_buf[0] = '/';
+                cur_len = 1;
+            } else {
+                cur_len = prev_len;
+            }
+
+            const rem = work_buf[w_pos..w_end];
+            const need_sep: usize = if (rem.len > 0) 1 else 0;
+            if (target.len + need_sep + rem.len >= scratch_buf.len) return error.PathTooLong;
+            @memcpy(scratch_buf[0..target.len], target);
+            var s_len = target.len;
+            if (rem.len > 0) {
+                scratch_buf[s_len] = '/';
+                s_len += 1;
+                @memcpy(scratch_buf[s_len..][0..rem.len], rem);
+                s_len += rem.len;
+            }
+            @memcpy(work_buf[0..s_len], scratch_buf[0..s_len]);
+            w_pos = 0;
+            w_end = s_len;
+        } else |err| switch (err) {
+            error.NotLink, error.FileNotFound, error.NotDir => {},
+            else => return err,
+        }
     }
+
+    if (cur_len >= out.len) return error.PathTooLong;
+    @memcpy(out[0..cur_len], cur_buf[0..cur_len]);
+    return out[0..cur_len];
 }
 
 fn isWithin(root: []const u8, target: []const u8) bool {
@@ -877,25 +1152,37 @@ pub fn isPrivateIpv4(b: [4]u8) bool {
     if (b[0] == 169 and b[1] == 254) return true; // 169.254.0.0/16 (link-local / metadata)
     if (b[0] == 172 and (b[1] & 0xF0) == 16) return true; // 172.16.0.0/12 (RFC1918)
     if (b[0] == 192 and b[1] == 0 and b[2] == 0) return true; // 192.0.0.0/24 (IETF protocol)
+    if (b[0] == 192 and b[1] == 0 and b[2] == 2) return true; // 192.0.2.0/24 (TEST-NET-1)
     if (b[0] == 192 and b[1] == 168) return true; // 192.168.0.0/16 (RFC1918)
     if (b[0] == 198 and (b[1] & 0xFE) == 18) return true; // 198.18.0.0/15 (benchmark)
+    if (b[0] == 198 and b[1] == 51 and b[2] == 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+    if (b[0] == 203 and b[1] == 0 and b[2] == 113) return true; // 203.0.113.0/24 (TEST-NET-3)
     if (b[0] >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
     return false;
 }
 
-/// Pure-bitmask check for private/loopback/link-local/IPv4-mapped IPv6 ranges.
+/// Pure-bitmask check for private/loopback/link-local/transitional IPv6 ranges.
 pub fn isPrivateIpv6(b: [16]u8) bool {
-    var all_zero = true;
-    for (b[0..15]) |byte| {
+    var prefix_96_zero = true;
+    for (b[0..12]) |byte| {
         if (byte != 0) {
-            all_zero = false;
+            prefix_96_zero = false;
             break;
         }
     }
-    if (all_zero and (b[15] == 0 or b[15] == 1)) return true; // :: or ::1
+    if (prefix_96_zero) {
+        // ::, ::1, and ::/96 IPv4-compatible IPv6
+        const tail_zero_or_one = b[12] == 0 and b[13] == 0 and b[14] == 0 and (b[15] == 0 or b[15] == 1);
+        if (tail_zero_or_one) return true;
+        return isPrivateIpv4(b[12..16].*);
+    }
     if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 (ULA)
     if (b[0] == 0xFE and (b[1] & 0xC0) == 0x80) return true; // fe80::/10 (link-local)
     if (b[0] == 0xFF) return true; // ff00::/8 (multicast)
+    // 100::/64 (discard-only)
+    if (b[0] == 0x01 and b[1] == 0x00 and b[2] == 0 and b[3] == 0 and b[4] == 0 and b[5] == 0 and b[6] == 0 and b[7] == 0) return true;
+    // 2001:db8::/32 (documentation)
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0d and b[3] == 0xb8) return true;
     // ::ffff:0:0/96 (IPv4-mapped IPv6)
     var v4_mapped = b[10] == 0xFF and b[11] == 0xFF;
     if (v4_mapped) {
@@ -907,6 +1194,25 @@ pub fn isPrivateIpv6(b: [16]u8) bool {
         }
     }
     if (v4_mapped) return isPrivateIpv4(b[12..16].*);
+    // 64:ff9b::/96 (NAT64)
+    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b and
+        b[4] == 0 and b[5] == 0 and b[6] == 0 and b[7] == 0 and
+        b[8] == 0 and b[9] == 0 and b[10] == 0 and b[11] == 0)
+    {
+        return isPrivateIpv4(b[12..16].*);
+    }
+    // 64:ff9b:1::/48 (NAT64 local-use)
+    if (b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xff and b[3] == 0x9b and b[4] == 0 and b[5] == 1) {
+        return true;
+    }
+    // 2002::/16 (6to4 — embedded IPv4 in b[2..6])
+    if (b[0] == 0x20 and b[1] == 0x02) {
+        return isPrivateIpv4(b[2..6].*);
+    }
+    // 2001::/32 (Teredo — client/server embedded IPv4)
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x00 and b[3] == 0x00) {
+        return true;
+    }
     return false;
 }
 
@@ -984,6 +1290,7 @@ test "env and run scopes" {
     try std.testing.expect(!cfg.checkEnv("SECRET"));
     try std.testing.expectEqual(Decision.allowed, cfg.checkRun("git"));
     try std.testing.expectEqual(Decision.allowed, cfg.checkRun("/usr/bin/git"));
+    try std.testing.expectEqual(Decision.denied, cfg.checkRun("/tmp/git"));
     try std.testing.expectEqual(Decision.allowed, cfg.checkRun("/bin/sh"));
     try std.testing.expectEqual(Decision.denied, cfg.checkRun("/bin/echo"));
 }
@@ -1131,18 +1438,48 @@ test "Config.isAllowed and Config.revoke across all categories" {
     var run_abs = try Config.parse(arena.allocator(), &.{"--allow-run=/bin/sh"});
     try std.testing.expectEqual(Decision.allowed, run_abs.checkRun("/bin/sh"));
     var cbuf: [max_path]u8 = undefined;
-    const cl = try canonicalizeLenient("/nonexistent_ff_xyz/a", &cbuf);
+    const cl = try canonicalizeInput("/nonexistent_ff_xyz/a", &cbuf);
     try std.testing.expectEqualStrings("/nonexistent_ff_xyz/a", cl);
 
-    // >max_path -> error.PathTooLong, dangling symlink -> error.SymLinkLoop
+    // >max_path -> error.PathTooLong, dangling symlink -> resolves to target
     var long_path: [max_path + 16]u8 = undefined;
     @memset(&long_path, 'a');
     long_path[0] = '/';
-    try std.testing.expectError(error.PathTooLong, canonicalizeLenient(&long_path, &cbuf));
+    try std.testing.expectError(error.PathTooLong, canonicalizeInput(&long_path, &cbuf));
 
     const link_path = "/tmp/ff_perm_dangling_test_link";
     std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
     try std.Io.Dir.cwd().symLink(getIo(), "/tmp/ff_perm_nonexistent_target_xyz", link_path, .{});
     defer std.Io.Dir.cwd().deleteFile(getIo(), link_path) catch {};
-    try std.testing.expectError(error.SymLinkLoop, canonicalizeLenient(link_path, &cbuf));
+    const resolved_dangling = try canonicalizeInput(link_path, &cbuf);
+    try std.testing.expect(std.mem.endsWith(u8, resolved_dangling, "/tmp/ff_perm_nonexistent_target_xyz"));
+
+    // Issue #1: symlink + .. must resolve symlink BEFORE popping ..
+    const esc_dir = "/tmp/ff_perm_esc_dir";
+    std.Io.Dir.cwd().deleteTree(getIo(), esc_dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(getIo(), esc_dir);
+    defer std.Io.Dir.cwd().deleteTree(getIo(), esc_dir) catch {};
+    try std.Io.Dir.cwd().symLink(getIo(), "/etc", esc_dir ++ "/link", .{});
+    const esc_cfg = try Config.parse(arena.allocator(), &.{"--allow-read=" ++ esc_dir});
+    try std.testing.expectEqual(Decision.denied, esc_cfg.checkPath(.read, esc_dir ++ "/link/../etc/hosts"));
+
+    // Issue #4 & #5: deny-net canonicalization + IPv4/IPv6 private ranges
+    const net_cfg = try Config.parse(arena.allocator(), &.{ "--allow-net", "--deny-net=localhost,127.0.0.1,::1" });
+    try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("localhost.", 8080));
+    try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("2130706433", 8080));
+    try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("0x7f000001", 8080));
+    try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("0:0:0:0:0:0:0:1", 8080));
+    try std.testing.expect(isPrivateIpv4(.{ 192, 0, 2, 1 }));
+    try std.testing.expect(isPrivateIpv4(.{ 198, 51, 100, 1 }));
+    try std.testing.expect(isPrivateIpv4(.{ 203, 0, 113, 1 }));
+    try std.testing.expect(isPrivateIpv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1 }));
+    try std.testing.expect(isPrivateIpv6(.{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 }));
+    try std.testing.expect(isPrivateIpv6(.{ 0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
+    try std.testing.expect(isPrivateIpv6(.{ 0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
+
+    // Issue #7: runtimeArgsEnd stops at `--` and first script positional arg
+    try std.testing.expectEqual(@as(usize, 2), runtimeArgsEnd(&.{ "ff", "--allow-read=/tmp", "app.js", "--allow-all" }));
+    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "run", "--allow-net", "app.js", "--allow-all" }));
+    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "--max-heap", "64MB", "app.js", "--allow-all" }));
+    try std.testing.expectEqual(@as(usize, 2), runtimeArgsEnd(&.{ "ff", "--allow-read", "--", "--allow-all" }));
 }

@@ -9,6 +9,8 @@ const serialize = @import("serialize.zig");
 const crypto_api = @import("../api/crypto.zig");
 const thread_marker = @import("thread_marker.zig");
 const pubsub_api = @import("../api/pubsub.zig");
+const perm = @import("../security/permissions.zig");
+const deny = @import("../security/deny.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
@@ -148,6 +150,13 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
         _ = qjs.throwTypeError(ctx, "Worker module not found");
         return qjs.JS_EXCEPTION;
     };
+
+    if (perm.global().checkModuleRead(perm.getEntryDir(), abs) == .denied) {
+        freeSlot(slot);
+        gpa.free(abs);
+        if (initial) |b| gpa.free(b);
+        return deny.throw(ctx, "Worker", .read, path);
+    }
 
     var ch = port_mod.MessagePort.create() catch {
         freeSlot(slot);

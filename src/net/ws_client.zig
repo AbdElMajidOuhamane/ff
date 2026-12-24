@@ -396,9 +396,12 @@ fn connectSlot(s: usize) void {
     var conn: ?*http.Client.Connection = null;
     var req: ?http.Client.Request = null;
     defer if (req) |*r| r.deinit();
-    if (perm.global().checkHostNotPrivate(hosts[s], ports[s]) == .denied) {
-        failClose(s, null, "PermissionDenied: private network", &req);
-        return;
+    var validated_addr: ?std.Io.net.IpAddress = null;
+    if (perm.global().needsIpValidation()) {
+        validated_addr = perm.global().resolveAndCheckHost(hosts[s], ports[s]) catch {
+            failClose(s, null, "PermissionDenied: private or denied network", &req);
+            return;
+        };
     }
     if (wflags[s].tls_active) {
         var uri_buf: [768]u8 = undefined;
@@ -421,6 +424,15 @@ fn connectSlot(s: usize) void {
                 return;
             };
             tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s]) catch {
+                failClose(s, null, "connect failed", &req);
+                return;
+            };
+        } else if (validated_addr) |addr| {
+            const host_name = std.Io.net.HostName.init(hosts[s]) catch {
+                failClose(s, null, "invalid host", &req);
+                return;
+            };
+            tunnel_conn = tls_tunnel.connectTlsAddr(wss_client, addr, host_name, ports[s]) catch {
                 failClose(s, null, "connect failed", &req);
                 return;
             };
@@ -483,7 +495,11 @@ fn connectSlot(s: usize) void {
             failClose(s, null, "invalid host", &req);
             return;
         };
-        conn = tls.clientForHost(hosts[s], ports[s], .plain).connect(host, ports[s], .plain) catch {
+        const ws_client = tls.clientForHost(hosts[s], ports[s], .plain);
+        conn = (if (validated_addr) |addr|
+            tls_tunnel.connectPlainAddr(ws_client, addr, host, ports[s])
+        else
+            ws_client.connect(host, ports[s], .plain)) catch {
             failClose(s, null, "connect failed", &req);
             return;
         };

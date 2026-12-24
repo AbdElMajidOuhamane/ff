@@ -46,6 +46,7 @@ const rstream = @import("../types/readable_stream.zig");
 const cron_api = @import("../api/cron.zig");
 const lazy_api = @import("lazy_api.zig");
 const pubsub_api = @import("../api/pubsub.zig");
+const perm = @import("../security/permissions.zig");
 const tcp_api = @import("../net/tcp_api.zig");
 var boot_arena: std.heap.ArenaAllocator = undefined;
 var boot_inited: bool = false;
@@ -216,6 +217,10 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
 fn moduleLoader(ctx: ?*qjs.Context, module_name: [*c]const u8, opaque_: ?*anyopaque) callconv(.c) ?*qjs.ModuleDef {
     _ = opaque_;
     const name = std.mem.span(module_name);
+    if (perm.global().checkModuleRead(perm.getEntryDir(), name) == .denied) {
+        _ = qjs.throwReferenceError(ctx, "PermissionDenied: import requires --allow-read for '%s'", name.ptr);
+        return null;
+    }
     const src = mod.readFile(gpa, name) catch {
         _ = qjs.throwReferenceError(ctx, "could not load module filename '%s'", name.ptr);
         return null;
@@ -687,6 +692,9 @@ pub const Runtime = struct {
     // script parsing fails — import/export cannot parse as a script. The cost
     // is one extra parse for modules, zero for scripts, and only at startup.
     pub fn evalModule(self: *Runtime, source: []const u8, filename: [:0]const u8) bool {
+        if (!std.mem.startsWith(u8, filename, "<")) {
+            perm.setEntryDir(std.fs.path.dirname(filename) orelse ".");
+        }
         var stripped_heap: ?[:0]u8 = null;
         defer if (stripped_heap) |h| gpa.free(h);
         const effective_src: []const u8 = if (ts_strip.isTypeScriptPath(filename)) blk: {

@@ -537,9 +537,12 @@ fn runJob(slot_id: u16) void {
             failSlot(s, "PermissionDenied: fetch requires --allow-net");
             return;
         }
-        if (perm.global().checkHostNotPrivate(hop_host.bytes, hop_port) == .denied) {
-            failSlot(s, "PermissionDenied: private network access denied (--deny-private-net)");
-            return;
+        var validated_addr: ?std.Io.net.IpAddress = null;
+        if (perm.global().needsIpValidation()) {
+            validated_addr = perm.global().resolveAndCheckHost(hop_host.bytes, hop_port) catch {
+                failSlot(s, "PermissionDenied: private or denied network address");
+                return;
+            };
         }
 
         // Origin tracking + credential stripping. Format is host:port:scheme
@@ -594,6 +597,12 @@ fn runJob(slot_id: u16) void {
                     failSlot(s, "Network error");
                     return;
                 };
+            } else if (validated_addr) |addr| {
+                tunnel_conn = tls_tunnel.connectTlsAddr(req_client, addr, hop_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
             } else if (std.Io.net.IpAddress.parse(hop_host.bytes, 0)) |_| {
                 tunnel_conn = tls_tunnel.connectDirect(req_client, hop_host, hop_port) catch |err| {
                     if (builtin.mode == .debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
@@ -601,6 +610,14 @@ fn runJob(slot_id: u16) void {
                     return;
                 };
             } else |_| {}
+        } else if (validated_addr) |addr| {
+            if (req_client.http_proxy == null) {
+                tunnel_conn = tls_tunnel.connectPlainAddr(req_client, addr, hop_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] plain connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            }
         }
         var req = req_client.request(current_method, current_uri, .{
             .extra_headers = hop_hdrs,

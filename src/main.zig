@@ -453,6 +453,7 @@ fn run(init: std.process.Init) !void {
             const size = buf.len;
 
             if (std.mem.endsWith(u8, first_arg, ".ffbc")) {
+                permissions.setEntryDir(std.fs.path.dirname(first_arg) orelse ".");
                 if (!runtime.evalBytecode(buf[0..size])) microtasks.had_error = true;
                 runAndExit(runtime);
             } else {

@@ -155,6 +155,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         runtime.deinit();
     }
 
+    permissions.setEntryDir(std.fs.path.dirname(in_path) orelse ".");
     const in_z = try allocator.dupeSentinel(u8, in_path, 0);
     defer allocator.free(in_z);
     const fn_obj = qjs.eval(runtime.ctx, src.ptr, src.len, in_z.ptr, qjs.EVAL_TYPE_MODULE | qjs.EVAL_FLAG_COMPILE_ONLY);
