@@ -160,60 +160,52 @@ fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
     return base[byte_offset..][0..byte_length];
 }
 
+fn isFloatTypedArray(ctx: ?*c.Context, val: c.Value) bool {
+    const ctor = c.getPropertyStr(ctx, val, "constructor");
+    defer c.freeValue(ctx, ctor);
+    if (c.isObject(ctor) == 0) return false;
+    const name = c.getPropertyStr(ctx, ctor, "name");
+    defer c.freeValue(ctx, name);
+    if (c.isString(name) == 0) return false;
+    var len: usize = 0;
+    const ptr = c.toCStringLen(ctx, &len, name) orelse return false;
+    defer c.freeCString(ctx, ptr);
+    const s = ptr[0..len];
+    return std.mem.eql(u8, s, "Float32Array") or
+        std.mem.eql(u8, s, "Float64Array") or
+        std.mem.eql(u8, s, "Float16Array");
+}
+
 fn getRandomValuesCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
     if (argc < 1 or c.isObject(argv[0]) == 0) {
         _ = c.throwTypeError(ctx, "getRandomValues requires a TypedArray argument");
         return c.JS_EXCEPTION;
     }
-    // Fast batch path: Uint8Array — fill backing store in one call.
-    var direct_size: usize = 0;
-    if (c.getUint8Array(ctx, &direct_size, argv[0])) |dst| {
-        if (direct_size == 0 or direct_size > 65536) {
-            if (c.hasException(ctx)) {
-                const exc = c.getException(ctx);
-                c.freeValue(ctx, exc);
-            }
-            _ = c.throwTypeError(ctx, "getRandomValues: max 65536 bytes");
-            return c.JS_EXCEPTION;
-        }
-        getRandomBytes(dst[0..direct_size]);
-        return c.dupValue(ctx, argv[0]);
-    }
-    if (c.hasException(ctx)) {
-        const exc = c.getException(ctx);
-        c.freeValue(ctx, exc);
-    }
-    // Cold fallback: generic length-based fill (non-Uint8 views).
-    const len_val = c.getPropertyStr(ctx, argv[0], "length");
-    if (c.isException(len_val) != 0) return len_val;
-    var size: i32 = 0;
-    if (c.toInt32(ctx, &size, len_val) != 0) {
-        c.freeValue(ctx, len_val);
+    var byte_offset: usize = 0;
+    var byte_length: usize = 0;
+    var bytes_per_elem: usize = 0;
+    const ab = c.getTypedArrayBuffer(ctx, argv[0], &byte_offset, &byte_length, &bytes_per_elem);
+    if (c.isException(ab) != 0) return ab;
+    defer c.freeValue(ctx, ab);
+
+    if (isFloatTypedArray(ctx, argv[0])) {
+        _ = c.throwTypeError(ctx, "getRandomValues does not support float TypedArrays");
         return c.JS_EXCEPTION;
     }
-    c.freeValue(ctx, len_val);
-    if (size <= 0 or size > 65536) {
+    if (byte_length > 65536) {
         _ = c.throwTypeError(ctx, "getRandomValues: max 65536 bytes");
         return c.JS_EXCEPTION;
     }
-    // Stack-first chunked fill: 512B window, batched SetProperty calls,
-    // no 64KB frame. Size cap keeps this loop off any hot path.
-    var chunk: [512]u8 = undefined;
-    var off: i32 = 0;
-    while (off < size) {
-        const n: usize = @min(chunk.len, @as(usize, @intCast(size - off)));
-        getRandomBytes(chunk[0..n]);
-        var k: usize = 0;
-        while (k < n) : (k += 1) {
-            const elem = c.newInt32(ctx, chunk[k]);
-            if (c.setPropertyUint32(ctx, argv[0], @intCast(off + @as(i32, @intCast(k))), elem) < 0) {
-                c.freeValue(ctx, elem);
-                return c.JS_EXCEPTION;
-            }
-        }
-        off += @intCast(n);
+    if (byte_length == 0) return c.dupValue(ctx, argv[0]);
+
+    var ab_size: usize = 0;
+    const ab_ptr = c.getArrayBuffer(ctx, &ab_size, ab) orelse return c.JS_EXCEPTION;
+    if (byte_offset + byte_length > ab_size) {
+        _ = c.throwTypeError(ctx, "getRandomValues: TypedArray out of bounds");
+        return c.JS_EXCEPTION;
     }
+    getRandomBytes(ab_ptr[byte_offset..][0..byte_length]);
     return c.dupValue(ctx, argv[0]);
 }
 
@@ -847,4 +839,38 @@ pub fn setup(ctx: *c.Context) void {
     _ = c.definePropertyValueStr(ctx, global, "atob", atob_fn, c.PROP_C_W_E);
 
     _ = c.definePropertyValueStr(ctx, global, "crypto", crypto_obj, c.PROP_C_W_E);
+}
+
+test "crypto.getRandomValues fills all bits of Uint32Array/Uint16Array and rejects Float32Array" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  const u32 = new Uint32Array(16);
+        \\  crypto.getRandomValues(u32);
+        \\  let highBits = false;
+        \\  for (let i = 0; i < u32.length; i++) {
+        \\    if (u32[i] > 0xff) { highBits = true; break; }
+        \\  }
+        \\  const u16 = new Uint16Array(16);
+        \\  crypto.getRandomValues(u16);
+        \\  let high16 = false;
+        \\  for (let i = 0; i < u16.length; i++) {
+        \\    if (u16[i] > 0xff) { high16 = true; break; }
+        \\  }
+        \\  let floatErr = false;
+        \\  try { crypto.getRandomValues(new Float32Array(4)); } catch { floatErr = true; }
+        \\  let bigErr = false;
+        \\  try { crypto.getRandomValues(new Uint32Array(16385)); } catch { bigErr = true; }
+        \\  return highBits && high16 && floatErr && bigErr;
+        \\})();
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<crypto_test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    try std.testing.expect(c.toBool(ctx, res) == 1);
 }

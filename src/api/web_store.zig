@@ -425,12 +425,94 @@ const WindowEntry = struct {
     reset_ms: i64,
 };
 
+pub const RateLimitResult = struct {
+    allowed: bool,
+    remaining: u32,
+    reset_ms: i64,
+};
+
 const RateLimiterState = struct {
     map: std.StringHashMapUnmanaged(WindowEntry) = .{},
     max_requests: u32 = 60,
     window_ms: i64 = 60_000,
     max_keys: usize = 16_384,
+
+    pub fn deinit(self: *RateLimiterState, alloc: std.mem.Allocator) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        self.map.deinit(alloc);
+    }
+
+    pub fn checkKey(self: *RateLimiterState, alloc: std.mem.Allocator, key: []const u8, now: i64) error{OutOfMemory}!RateLimitResult {
+        std.debug.assert(self.max_requests > 0 and self.window_ms > 0);
+        if (self.map.getPtr(key)) |entry| {
+            var allowed = true;
+            if (now >= entry.reset_ms) {
+                entry.count = 1;
+                entry.reset_ms = now + self.window_ms;
+            } else if (entry.count < self.max_requests) {
+                entry.count += 1;
+            } else {
+                allowed = false;
+            }
+            return .{
+                .allowed = allowed,
+                .remaining = self.max_requests - entry.count,
+                .reset_ms = @max(@as(i64, 0), entry.reset_ms - now),
+            };
+        }
+
+        if (self.map.count() >= self.max_keys) {
+            sweepExpiredKeys(self, alloc, now);
+            // Fail closed when saturated with active keys so an attacker
+            // cycling keys cannot evict tracked counters.
+            if (self.map.count() >= self.max_keys) {
+                var min_reset: i64 = now + self.window_ms;
+                var vit = self.map.valueIterator();
+                while (vit.next()) |entry| {
+                    if (entry.reset_ms < min_reset) min_reset = entry.reset_ms;
+                }
+                return .{
+                    .allowed = false,
+                    .remaining = 0,
+                    .reset_ms = @max(@as(i64, 0), min_reset - now),
+                };
+            }
+        }
+
+        const owned = try alloc.dupe(u8, key);
+        errdefer alloc.free(owned);
+        try self.map.put(alloc, owned, .{ .count = 1, .reset_ms = now + self.window_ms });
+        return .{
+            .allowed = true,
+            .remaining = self.max_requests - 1,
+            .reset_ms = self.window_ms,
+        };
+    }
 };
+
+fn sweepExpiredKeys(state: *RateLimiterState, alloc: std.mem.Allocator, now: i64) void {
+    var batch: [64][]const u8 = undefined;
+    var rounds: usize = 0;
+    const max_rounds = (state.max_keys / batch.len) + 1;
+    while (rounds <= max_rounds) : (rounds += 1) {
+        var batch_len: usize = 0;
+        var it = state.map.iterator();
+        while (it.next()) |kv| {
+            if (now >= kv.value_ptr.reset_ms) {
+                batch[batch_len] = kv.key_ptr.*;
+                batch_len += 1;
+                if (batch_len == batch.len) break;
+            }
+        }
+        if (batch_len == 0) break;
+        for (batch[0..batch_len]) |k| {
+            _ = state.map.remove(k);
+            alloc.free(k);
+        }
+        if (batch_len < batch.len) break;
+    }
+}
 
 fn ratelimitFinalizer(_: ?*c.Runtime, val: c.Value) callconv(.c) void {
     const ptr = c.getOpaque(val, ratelimit_class_id) orelse return;
@@ -499,15 +581,6 @@ fn jsRateLimiterConstructor(
     return obj;
 }
 
-fn evictFirstKey(state: *RateLimiterState) void {
-    var it = state.map.keyIterator();
-    if (it.next()) |k| {
-        const key_slice = k.*;
-        _ = state.map.remove(key_slice);
-        std.heap.smp_allocator.free(key_slice);
-    }
-}
-
 fn jsRateLimiterCheck(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const ptr = c.getOpaque2(ctx, this_val, ratelimit_class_id) orelse return c.JS_EXCEPTION;
     const state: *RateLimiterState = @ptrCast(@alignCast(ptr));
@@ -519,33 +592,11 @@ fn jsRateLimiterCheck(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     const key = kptr[0..klen];
 
     const now = nowMs();
-    std.debug.assert(state.max_requests > 0 and state.window_ms > 0);
     const gpa = std.heap.smp_allocator;
-    var allowed = true;
-    var remaining: u32 = 0;
-    var reset_ms: i64 = now + state.window_ms;
-
-    if (state.map.getPtr(key)) |entry| {
-        if (now >= entry.reset_ms) {
-            entry.count = 1;
-            entry.reset_ms = now + state.window_ms;
-        } else if (entry.count < state.max_requests) {
-            entry.count += 1;
-        } else {
-            allowed = false;
-        }
-        remaining = state.max_requests - entry.count;
-        reset_ms = @max(@as(i64, 0), entry.reset_ms - now);
-    } else {
-        if (state.map.count() >= state.max_keys) evictFirstKey(state);
-        const owned = gpa.dupe(u8, key) catch return c.throwOutOfMemory(ctx);
-        state.map.put(gpa, owned, .{ .count = 1, .reset_ms = now + state.window_ms }) catch {
-            gpa.free(owned);
-            return c.throwOutOfMemory(ctx);
-        };
-        remaining = state.max_requests - 1;
-        reset_ms = state.window_ms;
-    }
+    const result = state.checkKey(gpa, key, now) catch return c.throwOutOfMemory(ctx);
+    const allowed = result.allowed;
+    const remaining = result.remaining;
+    const reset_ms = result.reset_ms;
 
     std.debug.assert(remaining <= state.max_requests);
     const res = c.newObject(ctx);
@@ -721,7 +772,10 @@ test "cookies, Cache, RateLimiter comprehensive JS tests" {
         \\while (Date.now() - tw < 5) {}
         \\const rAfterExp = rl.check("ip1");
         \\rl.check("ip2");
-        \\rl.check("ip3"); // triggers evictFirstKey
+        \\const rSat = rl.check("ip3"); // saturated: fails closed without evicting ip1/ip2
+        \\const tw2 = Date.now();
+        \\while (Date.now() - tw2 < 5) {}
+        \\const rAfterSweep = rl.check("ip3"); // expired entries swept, ip3 admitted
         \\const rst = rl.reset("ip3") && !rl.reset("missing") && !rl.reset();
         \\rl.clear();
         \\let rlErrs = 0;
@@ -735,11 +789,27 @@ test "cookies, Cache, RateLimiter comprehensive JS tests" {
         \\hdr1.includes("Domain=example.com") && hdr1.includes("SameSite=Strict") &&
         \\hdr2.includes("SameSite=Lax") && hdr3.includes("SameSite=None") &&
         \\expiredGone && delOk && noArgGet && cache.size === 0 && cacheErrs === 4 &&
-        \\r1.allowed && r2.allowed && !r3.allowed && rAfterExp.allowed && rst && rlErrs === 4
+        \\r1.allowed && r2.allowed && !r3.allowed && rAfterExp.allowed && !rSat.allowed && rAfterSweep.allowed && rst && rlErrs === 4
     ;
     const val = c.eval(ctx, script, script.len, "<test>", c.EVAL_TYPE_GLOBAL);
     defer c.freeValue(ctx, val);
     try std.testing.expect(c.isException(val) == 0);
     try std.testing.expect(c.toBool(ctx, val) > 0);
     c.runGC(rt);
+}
+
+test "RateLimiter sweeps expired keys and fails closed on active saturation" {
+    var rl = RateLimiterState{ .max_requests = 1, .window_ms = 100, .max_keys = 2 };
+    defer rl.deinit(std.testing.allocator);
+
+    try std.testing.expect((try rl.checkKey(std.testing.allocator, "a", 1000)).allowed);
+    try std.testing.expect(!(try rl.checkKey(std.testing.allocator, "a", 1010)).allowed);
+    try std.testing.expect((try rl.checkKey(std.testing.allocator, "b", 1020)).allowed);
+
+    // Saturated with active keys: new key fails closed, active key "a" stays blocked.
+    try std.testing.expect(!(try rl.checkKey(std.testing.allocator, "attacker1", 1030)).allowed);
+    try std.testing.expect(!(try rl.checkKey(std.testing.allocator, "a", 1040)).allowed);
+
+    // After "a" expires at 1100, sweepExpiredKeys reclaims it for "c".
+    try std.testing.expect((try rl.checkKey(std.testing.allocator, "c", 1105)).allowed);
 }
