@@ -33,6 +33,7 @@ const kv_api = @import("../api/kv.zig");
 const queue_api = @import("../api/queue.zig");
 const embed_api = @import("../api/embed.zig");
 const pubsub_api = @import("../api/pubsub.zig");
+const dns_api = @import("../api/dns.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -72,6 +73,7 @@ pub const ApiId = enum(u5) {
     kv,
     queue,
     pubsub,
+    dns,
 };
 
 const Entry = struct {
@@ -144,6 +146,7 @@ const ENTRIES = [_]Entry{
     .{ .name = "Queue", .api = .queue, .needs_loop = true },
     .{ .name = "pubsub", .api = .pubsub, .needs_loop = true },
     .{ .name = "BroadcastChannel", .api = .pubsub, .needs_loop = true },
+    .{ .name = "dns", .api = .dns, .needs_loop = true },
 };
 
 comptime {
@@ -209,6 +212,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .kv => kv_api.setup(ctx.?),
         .queue => queue_api.setup(ctx.?),
         .pubsub => pubsub_api.setup(ctx.?),
+        .dns => dns_api.setup(ctx.?),
     }
 }
 

@@ -35,6 +35,7 @@ const redis_api = @import("../api/redis.zig");
 const redis_client = @import("../net/redis_client.zig");
 const ffi_api = @import("../api/ffi.zig");
 const udp_api = @import("../api/udp.zig");
+const dns_api = @import("../api/dns.zig");
 const child_process_api = @import("../api/child_process.zig");
 const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 
@@ -109,6 +110,7 @@ pub fn deinitNetwork() void {
     worker_mod.deinit();
     sql_api.deinit();
     redis_api.deinit();
+    dns_api.deinit();
     interrupt.stopMonitor();
 }
 
