@@ -328,7 +328,7 @@ fn run(init: std.process.Init) !void {
     } else |_| {}
 
     var first_arg: [:0]const u8 = undefined;
-    while (true) {
+    for (0..1024) |_| {
         first_arg = args_iter.next() orelse {
             cli.printUsage();
             return;
@@ -342,6 +342,9 @@ fn run(init: std.process.Init) !void {
         } else {
             break;
         }
+    } else {
+        cli.printUsage();
+        return;
     }
     const cmd = parseCommand(first_arg);
     switch (cmd) {

@@ -18,7 +18,8 @@ pub const FuzzArgs = struct {
 pub fn randomIntExponential(rand: std.Random, comptime T: type, avg: T) T {
     comptime {
         const info = @typeInfo(T);
-        assert(info == .int and info.int.signedness == .unsigned);
+        assert(info == .int);
+        assert(info.int.signedness == .unsigned);
     }
     std.debug.assert(avg >= 1);
     const u: f64 = 1.0 - rand.float(f64); // (0, 1]

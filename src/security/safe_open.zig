@@ -106,12 +106,12 @@ pub fn readFilePinned(alloc: std.mem.Allocator, path: []const u8, max_bytes: usi
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var buf: [8192]u8 = undefined;
-    while (true) {
+    for (0..max_bytes + 1) |_| {
         const n = std.posix.read(fd, &buf) catch |err| return err;
         if (n == 0) break;
         if (out.items.len + n > max_bytes) return error.FileTooBig;
         try out.appendSlice(alloc, buf[0..n]);
-    }
+    } else return error.FileTooBig;
     return out.toOwnedSlice(alloc);
 }
 

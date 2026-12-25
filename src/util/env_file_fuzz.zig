@@ -61,8 +61,11 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         try env_file.parseContent(gpa, input, &out);
         for (out.items) |e| {
             assert(e.key.len > 0);
-            assert(e.key[0] != ' ' and e.key[0] != '\t' and e.key[0] != '\r');
-            assert(e.key[e.key.len - 1] != ' ' and e.key[e.key.len - 1] != '\t');
+            assert(e.key[0] != ' ');
+            assert(e.key[0] != '\t');
+            assert(e.key[0] != '\r');
+            assert(e.key[e.key.len - 1] != ' ');
+            assert(e.key[e.key.len - 1] != '\t');
             assert(std.mem.indexOfScalar(u8, e.key, '\n') == null);
             assert(std.mem.indexOfScalar(u8, e.val, '\n') == null);
         }
