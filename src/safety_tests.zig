@@ -40,7 +40,7 @@ test "zero-alloc hot paths: dns_wire, http_native, ws_native, ts_strip" {
     @memcpy(resp[12 + q_sec.len ..][0..ans.len], ans);
     var recs: [dns_wire.MAX_RECORDS]dns_wire.Record = undefined;
     var pool: [512]u8 = undefined;
-    const pr = try dns_wire.parseResponse(resp[0 .. 12 + q_sec.len + ans.len], 0x1234, .TXT, &recs, &pool);
+    const pr = try dns_wire.parseResponse(resp[0 .. 12 + q_sec.len + ans.len], 0x1234, .TXT, "api.example.com", &recs, &pool);
     try std.testing.expectEqual(@as(usize, 1), pr.count);
 
     // 2. HTTP request parse

@@ -1706,4 +1706,55 @@ test "kv_store: WAL replay of delete, batch, and SimDisk compact" {
         _ = try reopened.compactAt(125);
         try std.testing.expectEqualStrings("v3", (try reopened.getAt("k3", 125)).?.value);
     }
+
+    // Truncated frame header & truncated frame payload recovery.
+    disk.truncateTail(disk.len());
+    try std.testing.expectEqual(@as(u64, 0), disk.len());
+    {
+        var store = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 16 }, 200);
+        defer store.deinit();
+        _ = try store.setAt("keep", "yes", .string, 0, 200);
+    }
+    const good_len = disk.len();
+    try disk.append(&[_]u8{ 0xFF, 0xFE, 0xFD }); // partial header
+    {
+        var reopened = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 16 }, 210);
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings("yes", (try reopened.getAt("keep", 210)).?.value);
+    }
+    try std.testing.expectEqual(good_len, disk.len());
+
+    // Valid frame header claiming payload larger than file -> truncated = true.
+    var trunc_hdr: [FRAME_HEADER_SIZE]u8 = @splat(0);
+    const fhdr = FrameHeader{
+        .checksum = 0,
+        .payload_len = 512,
+        .version = 1,
+        .kind = @backingInt(FrameKind.put),
+        .op_count = 1,
+    };
+    fhdr.encode(&.{}, &trunc_hdr);
+    try disk.append(&trunc_hdr);
+    {
+        var reopened = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 16 }, 220);
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings("yes", (try reopened.getAt("keep", 220)).?.value);
+    }
+
+    // Trigger KeyContext.eql (same & different indices) and FailingAllocator on listAt / compact.
+    var store_mem = try KvStore.openMemory(std.testing.allocator, .{ .max_entries = 64 });
+    defer store_mem.deinit();
+    var kbuf: [16]u8 = undefined;
+    for (0..40) |i| {
+        const k = std.fmt.bufPrint(&kbuf, "key-{d}", .{i}) catch unreachable;
+        _ = try store_mem.setAt(k, "val", .string, 0, 300);
+    }
+    _ = try store_mem.incrAt("counter", 5, 0, 300);
+    for (0..24) |fail_idx| {
+        var fa_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const fa = fa_state.allocator();
+        if (store_mem.listAt(fa, .{}, 300)) |items| {
+            KvStore.freeListItems(fa, items);
+        } else |_| {}
+    }
 }

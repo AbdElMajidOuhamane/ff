@@ -207,4 +207,5 @@ test "fileErrText maps common open failures" {
     try std.testing.expectEqualStrings("no such file", fileErrText(error.FileNotFound));
     try std.testing.expectEqualStrings("permission denied", fileErrText(error.AccessDenied));
     try std.testing.expectEqualStrings("is a directory", fileErrText(error.IsDir));
+    try std.testing.expectEqualStrings("BrokenPipe", fileErrText(error.BrokenPipe));
 }

@@ -161,6 +161,7 @@ test {
 
 test {
     _ = @import("engine/lazy_api.zig");
+    _ = @import("testing/fuzz.zig");
 }
 
 test {

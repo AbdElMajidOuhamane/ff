@@ -464,4 +464,19 @@ test "embed_bundle: all MIME types, path bounds, and corrupt header branches" {
     defer std.testing.allocator.free(bad_cnt);
     std.mem.writeInt(u32, bad_cnt[12..16], MAX_EMBED_FILES + 1, .little);
     try std.testing.expectError(error.CorruptBundle, EmbedBundle.parseCopy(std.testing.allocator, bad_cnt));
+
+    // FailingAllocator sweep over encode, parseCopy, and list.
+    const entries = [_]InputAsset{.{ .path = "index.html", .data = "<h1>hi</h1>" }};
+    const encoded = try encode(std.testing.allocator, &entries);
+    defer std.testing.allocator.free(encoded);
+    for (0..12) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        if (encode(fa.allocator(), &entries)) |b| fa.allocator().free(b) else |_| {}
+        var fa2 = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        if (EmbedBundle.parseCopy(fa2.allocator(), encoded)) |b_ok| {
+            var b = b_ok;
+            defer b.deinit();
+            if (b.list(fa2.allocator(), null)) |l| fa2.allocator().free(l) else |_| {}
+        } else |_| {}
+    }
 }

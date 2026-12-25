@@ -461,4 +461,15 @@ test "Engine comptime layout and zero-state safety" {
     try std.testing.expectEqual(@as(?[]const u8, null), selectedAlpn(&eng));
     try std.testing.expect(!handshakeDone(&eng));
     deinit(&eng);
+
+    // Exercise enc_in compaction when enc_in_w == ENC_IN_CAP and enc_in_r > 0.
+    var iobuf: [IOBUF_LEN]u8 = undefined;
+    eng.iobuf = &iobuf;
+    eng.enc_in_r = ENC_IN_CAP - 6;
+    eng.enc_in_w = ENC_IN_CAP;
+    @memset(iobuf[ENC_IN_CAP - 6 .. ENC_IN_CAP], 0x55);
+    const space = recvRecSpace(&eng);
+    try std.testing.expectEqual(@as(usize, ENC_IN_CAP - 6), space.len);
+    try std.testing.expectEqual(@as(usize, 0), eng.enc_in_r);
+    try std.testing.expectEqual(@as(usize, 6), eng.enc_in_w);
 }

@@ -698,7 +698,9 @@ pub const QueueStore = struct {
         for (0..1_000_000) |_| {
             const rc = sqlite_c.sqlite3_step(stmt);
             if (rc == sqlite_c.SQLITE_ROW) {
-                try list.append(allocator, try rowToJobRecord(allocator, stmt));
+                var rec = try rowToJobRecord(allocator, stmt);
+                errdefer rec.deinit(allocator);
+                try list.append(allocator, rec);
             } else if (rc == sqlite_c.SQLITE_DONE) {
                 break;
             } else {
@@ -920,4 +922,40 @@ test "queue_store: validation, lease-to-dead, global stats/listDead, and closed 
     try std.testing.expectError(error.StoreClosed, store.listDead(std.testing.allocator, null, 10));
     try std.testing.expectError(error.StoreClosed, store.retryDeadAt(id1, 300));
     try std.testing.expectError(error.StoreClosed, store.purge(.completed, null));
+}
+
+test "queue_store: empty payload bind and FailingAllocator cleanup" {
+    var store = try QueueStore.open(std.testing.allocator, ":memory:", .{});
+    defer store.close();
+    const id = try store.enqueueAt("empty", "", .{}, 100);
+    try std.testing.expect(id > 0);
+    var claimed = (try store.claimNextAt(std.testing.allocator, "empty", 100)).?;
+    defer claimed.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", claimed.payload);
+    _ = try store.failAt(id, "", 101);
+    _ = try store.enqueueAt("failq", "{\"a\":1}", .{ .max_retries = 0 }, 102);
+    const id2 = try store.enqueueAt("failq2", "{\"b\":2}", .{ .max_retries = 0 }, 102);
+    var c2 = (try store.claimNextAt(std.testing.allocator, "failq2", 102)).?;
+    defer c2.deinit(std.testing.allocator);
+    _ = try store.failAt(id2, "err-msg", 103);
+
+    for (0..12) |fail_idx| {
+        var fa_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        const fa = fa_state.allocator();
+        if (store.getJob(fa, id2)) |j_opt| {
+            if (j_opt) |j_val| {
+                var j = j_val;
+                j.deinit(fa);
+            }
+        } else |_| {}
+        if (store.listDead(fa, null, 10)) |jobs| {
+            QueueStore.freeJobs(fa, jobs);
+        } else |_| {}
+        if (store.claimNextAt(fa, "failq", 110)) |j_opt| {
+            if (j_opt) |j_val| {
+                var j = j_val;
+                j.deinit(fa);
+            }
+        } else |_| {}
+    }
 }

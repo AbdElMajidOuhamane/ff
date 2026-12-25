@@ -26,6 +26,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     var recs: [dns_wire.MAX_RECORDS]dns_wire.Record = undefined;
     var pool: [2048]u8 = undefined;
     var ns_out: [dns_wire.MAX_NAMESERVERS]std.Io.net.IpAddress = undefined;
+    var ip6_buf: [64]u8 = undefined;
 
     var events: usize = 0;
     while (args.events_max == null or events < args.events_max.?) : (events += 1) {
@@ -44,8 +45,15 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                 else
                     rand.int(u16);
                 const qt = fuzz.pick(rand, dns_wire.RecordType, &all_types);
-                const res = dns_wire.parseResponse(pkt, id, qt, &recs, &pool) catch continue;
+                const exp_name: ?[]const u8 = if (rand.boolean()) "api.example.com" else null;
+                const res = dns_wire.parseResponse(pkt, id, qt, exp_name, &recs, &pool) catch continue;
                 assert(res.count <= dns_wire.MAX_RECORDS);
+                for (recs[0..res.count]) |rec| {
+                    if (rec == .AAAA) {
+                        const s = dns_wire.formatIp6(rec.AAAA, &ip6_buf);
+                        assert(s.len > 0);
+                    }
+                }
             },
             .decode_name => {
                 const pkt = fuzz.randomSlice(rand, &inbuf);

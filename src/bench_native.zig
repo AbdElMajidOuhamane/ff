@@ -232,7 +232,7 @@ pub fn main() !void {
             const s0 = nowNs();
             for (0..batch) |_| {
                 _ = try dns_wire.encodeQuery(&qbuf, 0x1234, "api.example.com", .TXT);
-                const pr = try dns_wire.parseResponse(pkt, 0x1234, .TXT, &recs, &pool);
+                const pr = try dns_wire.parseResponse(pkt, 0x1234, .TXT, "api.example.com", &recs, &pool);
                 std.mem.doNotOptimizeAway(pr.count);
             }
             samples[i] = (nowNs() - s0) / batch;
