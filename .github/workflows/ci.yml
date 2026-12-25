@@ -245,7 +245,7 @@ jobs:
           zig build fuzz:build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl -Dffi=false
           kcov --include-path=./src kcov-output ./zig-out/bin/fuzz smoke
           for s in 123 124 125 126 127; do
-            for t in ws_frame http_request semver tls_pem tls_engine dns_wire utf8 http2_stream; do
+            for t in ws_frame http_request semver tls_pem tls_engine dns_wire toml csv utf8 http2_stream; do
               kcov --include-path=./src kcov-output ./zig-out/bin/fuzz "$t" "$s" --events-max=200000
             done
           done
