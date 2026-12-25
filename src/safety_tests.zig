@@ -18,6 +18,7 @@ const ts_strip = @import("util/ts_strip.zig");
 const semver = @import("commands/semver.zig");
 const toml_native = @import("api/toml_native.zig");
 const csv_native = @import("api/csv_native.zig");
+const resilience = @import("api/resilience.zig");
 const c = @import("c.zig").c;
 
 test "zero-alloc hot paths: dns_wire, http_native, ws_native, ts_strip" {
@@ -66,6 +67,17 @@ test "zero-alloc hot paths: dns_wire, http_native, ws_native, ts_strip" {
     // 6. Semver parseVersion
     const sv = try semver.parseVersion("1.2.3");
     try std.testing.expectEqual(@as(u32, 1), sv.major);
+
+    // 7. Resilience CircuitBreakerState & computeRetryDelayMs
+    var cb = resilience.CircuitBreakerState{ .failure_threshold = 2, .success_threshold = 1, .reset_timeout_ms = 100 };
+    _ = cb.allow(10);
+    cb.recordFailure(10);
+    _ = cb.allow(20);
+    cb.recordFailure(20);
+    _ = cb.allow(150);
+    cb.recordSuccess(155);
+    const delay = resilience.computeRetryDelayMs(2, 100, 1000, true, 77);
+    try std.testing.expect(delay <= 400);
 
     try std.testing.expectEqual(@as(usize, 0), ca.alloc_count);
     try std.testing.expectEqual(@as(usize, 0), ca.bytes_allocated);

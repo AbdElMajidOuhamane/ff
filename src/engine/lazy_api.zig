@@ -36,6 +36,7 @@ const pubsub_api = @import("../api/pubsub.zig");
 const dns_api = @import("../api/dns.zig");
 const toml_native = @import("../api/toml_native.zig");
 const csv_native = @import("../api/csv_native.zig");
+const resilience = @import("../api/resilience.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -78,6 +79,7 @@ pub const ApiId = enum(u6) {
     dns,
     toml,
     csv,
+    resilience,
 };
 
 const Entry = struct {
@@ -153,6 +155,8 @@ const ENTRIES = [_]Entry{
     .{ .name = "dns", .api = .dns, .needs_loop = true },
     .{ .name = "TOML", .api = .toml, .needs_loop = false },
     .{ .name = "CSV", .api = .csv, .needs_loop = false },
+    .{ .name = "CircuitBreaker", .api = .resilience, .needs_loop = false },
+    .{ .name = "retry", .api = .resilience, .needs_loop = true },
 };
 
 comptime {
@@ -221,6 +225,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .dns => dns_api.setup(ctx.?),
         .toml => toml_native.setup(ctx.?),
         .csv => csv_native.setup(ctx.?),
+        .resilience => resilience.setup(ctx),
     }
 }
 
