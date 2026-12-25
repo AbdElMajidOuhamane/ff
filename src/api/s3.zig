@@ -8,6 +8,24 @@ const c = @import("../c.zig").c;
 const gpa = std.heap.smp_allocator;
 
 pub const MAX_S3_KEY_BYTES: usize = 1024;
+pub const MAX_PRESIGN_EXPIRES_SEC: u32 = 604_800;
+pub const DEFAULT_PRESIGN_EXPIRES_SEC: u32 = 3600;
+
+comptime {
+    assert(MAX_S3_KEY_BYTES == 1024);
+    assert(MAX_PRESIGN_EXPIRES_SEC == 604_800);
+    assert(DEFAULT_PRESIGN_EXPIRES_SEC >= 1);
+    assert(DEFAULT_PRESIGN_EXPIRES_SEC <= MAX_PRESIGN_EXPIRES_SEC);
+}
+
+pub const PresignOptions = struct {
+    expires_sec: u32 = DEFAULT_PRESIGN_EXPIRES_SEC,
+    session_token: []const u8 = "",
+    content_type: []const u8 = "",
+    content_disposition: []const u8 = "",
+    cache_control: []const u8 = "",
+    force_path_style: bool = true,
+};
 
 var s3_class_id: c.ClassID = 0;
 
@@ -39,6 +57,26 @@ fn hexLower(bytes: []const u8, out: []u8) []const u8 {
         out[i * 2 + 1] = digits[b & 0x0F];
     }
     return out[0 .. bytes.len * 2];
+}
+
+fn isUnreserved(ch: u8) bool {
+    return (ch >= 'A' and ch <= 'Z') or
+        (ch >= 'a' and ch <= 'z') or
+        (ch >= '0' and ch <= '9') or
+        ch == '-' or ch == '_' or ch == '.' or ch == '~';
+}
+
+fn uriEncodeAppend(alloc: std.mem.Allocator, out: *std.ArrayList(u8), input: []const u8, encode_slash: bool) !void {
+    const hex = "0123456789ABCDEF";
+    for (input) |ch| {
+        if (isUnreserved(ch) or (!encode_slash and ch == '/')) {
+            try out.append(alloc, ch);
+        } else {
+            try out.append(alloc, '%');
+            try out.append(alloc, hex[ch >> 4]);
+            try out.append(alloc, hex[ch & 0x0F]);
+        }
+    }
 }
 
 pub fn sha256Hex(data: []const u8, out: *[64]u8) []const u8 {
@@ -210,6 +248,129 @@ pub fn presignSigV4(
     return try std.fmt.allocPrint(alloc, "{s}{s}?{s}&X-Amz-Signature={s}", .{ base, canonical_uri, query, sig });
 }
 
+pub fn presignSigV4WithOpts(
+    alloc: std.mem.Allocator,
+    method: []const u8,
+    endpoint: []const u8,
+    bucket: []const u8,
+    key: []const u8,
+    region: []const u8,
+    access_key: []const u8,
+    secret_key: []const u8,
+    opts: PresignOptions,
+    unix_sec: i64,
+) ![]u8 {
+    if (opts.expires_sec < 1 or opts.expires_sec > MAX_PRESIGN_EXPIRES_SEC) return error.InvalidExpires;
+    if (key.len > MAX_S3_KEY_BYTES) return error.KeyTooLong;
+    assert(bucket.len > 0);
+    assert(region.len > 0);
+
+    const ep = splitEndpointHostPath(endpoint);
+    if (ep.host.len == 0) return error.InvalidEndpoint;
+
+    const scheme = if (std.mem.indexOf(u8, endpoint, "://")) |i| endpoint[0..i] else "https";
+    const host = if (opts.force_path_style)
+        try alloc.dupe(u8, ep.host)
+    else
+        try std.fmt.allocPrint(alloc, "{s}.{s}", .{ bucket, ep.host });
+    defer alloc.free(host);
+
+    const base_url = if (opts.force_path_style)
+        try alloc.dupe(u8, std.mem.trimEnd(u8, endpoint, "/"))
+    else blk: {
+        const trimmed_path = std.mem.trimEnd(u8, ep.base_path, "/");
+        break :blk try std.fmt.allocPrint(alloc, "{s}://{s}.{s}{s}", .{ scheme, bucket, ep.host, trimmed_path });
+    };
+    defer alloc.free(base_url);
+
+    var uri_buf: std.ArrayList(u8) = .empty;
+    defer uri_buf.deinit(alloc);
+    const clean_key = std.mem.trimStart(u8, key, "/");
+    if (opts.force_path_style) {
+        try uri_buf.append(alloc, '/');
+        try uriEncodeAppend(alloc, &uri_buf, bucket, true);
+        if (clean_key.len > 0) {
+            try uri_buf.append(alloc, '/');
+            try uriEncodeAppend(alloc, &uri_buf, clean_key, false);
+        }
+    } else {
+        try uri_buf.append(alloc, '/');
+        if (clean_key.len > 0) {
+            try uriEncodeAppend(alloc, &uri_buf, clean_key, false);
+        }
+    }
+    const canon_uri = uri_buf.items;
+
+    var amz_date: [16]u8 = undefined;
+    _ = formatIsoTimestamp(unix_sec, &amz_date);
+    const date_stamp = amz_date[0..8];
+
+    const scope = try std.fmt.allocPrint(alloc, "{s}/{s}/s3/aws4_request", .{ date_stamp, region });
+    defer alloc.free(scope);
+
+    const signed_headers = if (opts.content_type.len > 0) "content-type;host" else "host";
+    const canon_hdrs = if (opts.content_type.len > 0)
+        try std.fmt.allocPrint(alloc, "content-type:{s}\nhost:{s}\n", .{ opts.content_type, host })
+    else
+        try std.fmt.allocPrint(alloc, "host:{s}\n", .{host});
+    defer alloc.free(canon_hdrs);
+
+    // Canonical query parameters in strict lexicographical order:
+    // X-Amz-Algorithm, X-Amz-Credential, X-Amz-Date, X-Amz-Expires,
+    // [X-Amz-Security-Token], X-Amz-SignedHeaders,
+    // [response-cache-control], [response-content-disposition]
+    var q_buf: std.ArrayList(u8) = .empty;
+    defer q_buf.deinit(alloc);
+    try q_buf.appendSlice(alloc, "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=");
+    try uriEncodeAppend(alloc, &q_buf, access_key, true);
+    try q_buf.appendSlice(alloc, "%2F");
+    try q_buf.appendSlice(alloc, date_stamp);
+    try q_buf.appendSlice(alloc, "%2F");
+    try uriEncodeAppend(alloc, &q_buf, region, true);
+    try q_buf.appendSlice(alloc, "%2Fs3%2Faws4_request&X-Amz-Date=");
+    try q_buf.appendSlice(alloc, &amz_date);
+    var exp_buf: [16]u8 = undefined;
+    const exp_str = std.fmt.bufPrint(&exp_buf, "{d}", .{opts.expires_sec}) catch unreachable;
+    try q_buf.appendSlice(alloc, "&X-Amz-Expires=");
+    try q_buf.appendSlice(alloc, exp_str);
+    if (opts.session_token.len > 0) {
+        try q_buf.appendSlice(alloc, "&X-Amz-Security-Token=");
+        try uriEncodeAppend(alloc, &q_buf, opts.session_token, true);
+    }
+    try q_buf.appendSlice(alloc, "&X-Amz-SignedHeaders=");
+    try uriEncodeAppend(alloc, &q_buf, signed_headers, true);
+    if (opts.cache_control.len > 0) {
+        try q_buf.appendSlice(alloc, "&response-cache-control=");
+        try uriEncodeAppend(alloc, &q_buf, opts.cache_control, true);
+    }
+    if (opts.content_disposition.len > 0) {
+        try q_buf.appendSlice(alloc, "&response-content-disposition=");
+        try uriEncodeAppend(alloc, &q_buf, opts.content_disposition, true);
+    }
+    const query = q_buf.items;
+
+    const canon_req = try std.fmt.allocPrint(alloc, "{s}\n{s}\n{s}\n{s}\n{s}\nUNSIGNED-PAYLOAD", .{
+        method,
+        canon_uri,
+        query,
+        canon_hdrs,
+        signed_headers,
+    });
+    defer alloc.free(canon_req);
+
+    var req_hash: [64]u8 = undefined;
+    const req_hex = sha256Hex(canon_req, &req_hash);
+    const sts = try std.fmt.allocPrint(alloc, "AWS4-HMAC-SHA256\n{s}\n{s}\n{s}", .{ &amz_date, scope, req_hex });
+    defer alloc.free(sts);
+
+    const skey = deriveSigningKey(secret_key, date_stamp, region, "s3");
+    const sig_raw = hmacSha256(&skey, sts);
+    var sig_hex: [64]u8 = undefined;
+    const sig = hexLower(&sig_raw, &sig_hex);
+
+    return try std.fmt.allocPrint(alloc, "{s}{s}?{s}&X-Amz-Signature={s}", .{ base_url, canon_uri, query, sig });
+}
+
 fn s3Finalizer(_: ?*c.Runtime, val: c.Value) callconv(.c) void {
     const ptr = c.getOpaque(val, s3_class_id) orelse return;
     const cfg: *S3Config = @ptrCast(@alignCast(ptr));
@@ -352,24 +513,144 @@ fn s3SignHeaders(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
     return out;
 }
 
+const ParsedJsPresignOpts = struct {
+    expires_sec: u32 = DEFAULT_PRESIGN_EXPIRES_SEC,
+    content_type: []u8 = &.{},
+    content_disposition: []u8 = &.{},
+    cache_control: []u8 = &.{},
+
+    fn deinit(self: *ParsedJsPresignOpts) void {
+        if (self.content_type.len > 0) gpa.free(self.content_type);
+        if (self.content_disposition.len > 0) gpa.free(self.content_disposition);
+        if (self.cache_control.len > 0) gpa.free(self.cache_control);
+    }
+};
+
+fn parsePresignJsOpts(ctx: ?*c.Context, arg: c.Value) !ParsedJsPresignOpts {
+    var out: ParsedJsPresignOpts = .{};
+    errdefer out.deinit();
+
+    if (c.isUndefined(arg) != 0 or c.isNull(arg) != 0) return out;
+    if (c.isNumber(arg) != 0) {
+        var exp_i: i64 = 0;
+        if (c.toInt64(ctx, &exp_i, arg) != 0 or exp_i < 1 or exp_i > MAX_PRESIGN_EXPIRES_SEC) {
+            return error.InvalidExpires;
+        }
+        out.expires_sec = @intCast(exp_i);
+        return out;
+    }
+    if (c.isObject(arg) == 0) return error.InvalidExpires;
+
+    const exp_in = c.getPropertyStr(ctx, arg, "expiresIn");
+    defer c.freeValue(ctx, exp_in);
+    if (c.isUndefined(exp_in) == 0 and c.isNull(exp_in) == 0) {
+        var exp_i: i64 = 0;
+        if (c.toInt64(ctx, &exp_i, exp_in) != 0 or exp_i < 1 or exp_i > MAX_PRESIGN_EXPIRES_SEC) {
+            return error.InvalidExpires;
+        }
+        out.expires_sec = @intCast(exp_i);
+    } else {
+        const exp_alt = c.getPropertyStr(ctx, arg, "expires");
+        defer c.freeValue(ctx, exp_alt);
+        if (c.isUndefined(exp_alt) == 0 and c.isNull(exp_alt) == 0) {
+            var exp_i: i64 = 0;
+            if (c.toInt64(ctx, &exp_i, exp_alt) != 0 or exp_i < 1 or exp_i > MAX_PRESIGN_EXPIRES_SEC) {
+                return error.InvalidExpires;
+            }
+            out.expires_sec = @intCast(exp_i);
+        }
+    }
+
+    const ct = c.getPropertyStr(ctx, arg, "contentType");
+    defer c.freeValue(ctx, ct);
+    if (c.isUndefined(ct) == 0 and c.isNull(ct) == 0) {
+        var len: usize = 0;
+        const s = c.toCStringLen(ctx, &len, ct) orelse return error.OutOfMemory;
+        defer c.freeCString(ctx, s);
+        out.content_type = try gpa.dupe(u8, s[0..len]);
+    }
+
+    const cd = c.getPropertyStr(ctx, arg, "contentDisposition");
+    defer c.freeValue(ctx, cd);
+    if (c.isUndefined(cd) == 0 and c.isNull(cd) == 0) {
+        var len: usize = 0;
+        const s = c.toCStringLen(ctx, &len, cd) orelse return error.OutOfMemory;
+        defer c.freeCString(ctx, s);
+        out.content_disposition = try gpa.dupe(u8, s[0..len]);
+    }
+
+    const cc = c.getPropertyStr(ctx, arg, "cacheControl");
+    defer c.freeValue(ctx, cc);
+    if (c.isUndefined(cc) == 0 and c.isNull(cc) == 0) {
+        var len: usize = 0;
+        const s = c.toCStringLen(ctx, &len, cc) orelse return error.OutOfMemory;
+        defer c.freeCString(ctx, s);
+        out.cache_control = try gpa.dupe(u8, s[0..len]);
+    }
+    return out;
+}
+
+fn s3PresignWithMethod(ctx: ?*c.Context, cfg: *const S3Config, method: []const u8, key_val: c.Value, opts_val: c.Value) c.Value {
+    var klen: usize = 0;
+    const kstr = c.toCStringLen(ctx, &klen, key_val) orelse return c.JS_EXCEPTION;
+    defer c.freeCString(ctx, kstr);
+
+    var parsed = parsePresignJsOpts(ctx, opts_val) catch |err| switch (err) {
+        error.InvalidExpires => return c.throwRangeError(ctx, "S3 presign expiresIn must be between 1 and 604800 seconds"),
+        error.OutOfMemory => return c.throwOutOfMemory(ctx),
+    };
+    defer parsed.deinit();
+
+    const url = presignSigV4WithOpts(
+        gpa,
+        method,
+        cfg.endpoint,
+        cfg.bucket,
+        kstr[0..klen],
+        cfg.region,
+        cfg.access_key,
+        cfg.secret_key,
+        .{
+            .expires_sec = parsed.expires_sec,
+            .session_token = cfg.session_token,
+            .content_type = parsed.content_type,
+            .content_disposition = parsed.content_disposition,
+            .cache_control = parsed.cache_control,
+            .force_path_style = cfg.force_path_style,
+        },
+        nowSec(),
+    ) catch |err| switch (err) {
+        error.KeyTooLong => return c.throwRangeError(ctx, "S3 key exceeds maximum length"),
+        error.InvalidExpires => return c.throwRangeError(ctx, "S3 presign expiresIn must be between 1 and 604800 seconds"),
+        error.InvalidEndpoint => return c.throwTypeError(ctx, "S3Client invalid endpoint"),
+        error.OutOfMemory => return c.throwOutOfMemory(ctx),
+    };
+    defer gpa.free(url);
+    return c.newStringLen(ctx, url.ptr, url.len);
+}
+
 fn s3Presign(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const cfg = getS3Config(ctx, this_val) orelse return c.JS_EXCEPTION;
-    if (argc < 2) return c.throwTypeError(ctx, "presign(method, key, expiresSec?) requires method and key");
+    if (argc < 2) return c.throwTypeError(ctx, "presign(method, key, optsOrExpires?) requires method and key");
     var mlen: usize = 0;
     const mstr = c.toCStringLen(ctx, &mlen, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, mstr);
-    var klen: usize = 0;
-    const kstr = c.toCStringLen(ctx, &klen, argv[1]) orelse return c.JS_EXCEPTION;
-    defer c.freeCString(ctx, kstr);
-    var exp: u32 = 3600;
-    if (argc >= 3 and c.isNumber(argv[2]) != 0) _ = c.toUint32(ctx, &exp, argv[2]);
+    const opts_val = if (argc >= 3) argv[2] else c.JS_UNDEFINED;
+    return s3PresignWithMethod(ctx, cfg, mstr[0..mlen], argv[1], opts_val);
+}
 
-    const uri = buildObjectUri(cfg, kstr[0..klen]) catch return c.throwOutOfMemory(ctx);
-    defer gpa.free(uri);
-    const url = presignSigV4(gpa, mstr[0..mlen], cfg.endpoint, uri, cfg.region, cfg.access_key, cfg.secret_key, exp, nowSec()) catch
-        return c.throwOutOfMemory(ctx);
-    defer gpa.free(url);
-    return c.newStringLen(ctx, url.ptr, url.len);
+fn s3PresignGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const cfg = getS3Config(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (argc < 1) return c.throwTypeError(ctx, "presignGet(key, optsOrExpires?) requires key");
+    const opts_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    return s3PresignWithMethod(ctx, cfg, "GET", argv[0], opts_val);
+}
+
+fn s3PresignPut(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const cfg = getS3Config(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (argc < 1) return c.throwTypeError(ctx, "presignPut(key, optsOrExpires?) requires key");
+    const opts_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
+    return s3PresignWithMethod(ctx, cfg, "PUT", argv[0], opts_val);
 }
 
 fn s3Request(ctx: ?*c.Context, this_val: c.Value, method: []const u8, key: c.Value, body_val: c.Value, query: []const u8) c.Value {
@@ -455,6 +736,8 @@ pub fn setup(ctx: ?*c.Context) void {
     const proto = c.newObject(ctx);
     _ = c.definePropertyValueStr(ctx, proto, "signHeaders", c.newCFunction(ctx, &s3SignHeaders, "signHeaders", 2), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "presign", c.newCFunction(ctx, &s3Presign, "presign", 2), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, proto, "presignGet", c.newCFunction(ctx, &s3PresignGet, "presignGet", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, proto, "presignPut", c.newCFunction(ctx, &s3PresignPut, "presignPut", 1), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "get", c.newCFunction(ctx, &s3Get, "get", 1), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "put", c.newCFunction(ctx, &s3Put, "put", 2), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, proto, "delete", c.newCFunction(ctx, &s3Delete, "delete", 1), c.PROP_C_W_E);
@@ -492,6 +775,38 @@ test "SigV4 signing, presigned URL, and helpers edge cases" {
     const ep = splitEndpointHostPath("http://127.0.0.1:9000/prefix/");
     try std.testing.expectEqualStrings("127.0.0.1:9000", ep.host);
     try std.testing.expectEqualStrings("/prefix/", ep.base_path);
+
+    // presignSigV4WithOpts: percent-encoding, session token, response headers, virtual-hosted
+    const pre_get = try presignSigV4WithOpts(
+        a,
+        "GET",
+        "https://s3.us-east-1.amazonaws.com",
+        "my-bucket",
+        "my folder/hello world.txt",
+        "us-east-1",
+        "AKID",
+        "SECRET",
+        .{
+            .expires_sec = 600,
+            .session_token = "TOK/1",
+            .content_disposition = "attachment; filename=\"hello.txt\"",
+            .cache_control = "max-age=60",
+            .force_path_style = false,
+        },
+        1700000000,
+    );
+    defer a.free(pre_get);
+    try std.testing.expect(std.mem.startsWith(u8, pre_get, "https://my-bucket.s3.us-east-1.amazonaws.com/my%20folder/hello%20world.txt?"));
+    try std.testing.expect(std.mem.indexOf(u8, pre_get, "X-Amz-Security-Token=TOK%2F1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pre_get, "response-cache-control=max-age%3D60") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pre_get, "response-content-disposition=attachment") != null);
+
+    try std.testing.expectError(error.InvalidExpires, presignSigV4WithOpts(a, "GET", "https://s3.amazonaws.com", "b", "k", "us-east-1", "ak", "sk", .{ .expires_sec = 0 }, 1700000000));
+    try std.testing.expectError(error.InvalidExpires, presignSigV4WithOpts(a, "GET", "https://s3.amazonaws.com", "b", "k", "us-east-1", "ak", "sk", .{ .expires_sec = MAX_PRESIGN_EXPIRES_SEC + 1 }, 1700000000));
+    try std.testing.expectError(error.InvalidEndpoint, presignSigV4WithOpts(a, "GET", "https://", "b", "k", "us-east-1", "ak", "sk", .{}, 1700000000));
+    var long_key: [MAX_S3_KEY_BYTES + 1]u8 = undefined;
+    @memset(&long_key, 'a');
+    try std.testing.expectError(error.KeyTooLong, presignSigV4WithOpts(a, "GET", "https://s3.amazonaws.com", "b", &long_key, "us-east-1", "ak", "sk", .{}, 1700000000));
 }
 
 test "QuickJS S3Client signHeaders, presign, fetch methods, and error paths" {
@@ -514,6 +829,11 @@ test "QuickJS S3Client signHeaders, presign, fetch methods, and error paths" {
         \\  });
         \\  const h = s3.signHeaders('PUT', '/k.txt', 'hello');
         \\  const u = s3.presign('GET', 'k.txt', 120);
+        \\  const uAlt = s3.presignGet('k.txt', { expires: 60 });
+        \\  const ug = s3.presignGet('my dir/a b.txt', { expiresIn: 300, contentDisposition: 'inline', cacheControl: 'no-cache' });
+        \\  const up = s3.presignPut('uploads/vid.mp4', { expiresIn: 900, contentType: 'video/mp4' });
+        \\  const s3vh = new S3Client({ endpoint: 'https://s3.us-east-1.amazonaws.com', region: 'us-east-1', bucket: 'vb', accessKeyId: 'ak', secretAccessKey: 'sk', forcePathStyle: false });
+        \\  const uvh = s3vh.presignGet('');
         \\  const g = s3.get('k.txt');
         \\  const p = s3.put('k.txt', 'payload');
         \\  const d = s3.delete('k.txt');
@@ -529,14 +849,27 @@ test "QuickJS S3Client signHeaders, presign, fetch methods, and error paths" {
         \\  try { s3.head(); } catch (_) { errs++; }
         \\  try { new S3Client({ bucket: 'b' }); } catch (_) { errs++; }
         \\  try { S3Client.prototype.get.call({}, 'k'); } catch (_) { errs++; }
+        \\  try { s3.presignGet('k', 0); } catch (_) { errs++; }
+        \\  try { s3.presignPut('k', { expiresIn: 604801 }); } catch (_) { errs++; }
+        \\  try { s3.presignGet('k', { expires: 0 }); } catch (_) { errs++; }
+        \\  try { s3.presignGet('k', 'bad'); } catch (_) { errs++; }
+        \\  try { s3.presignGet(); } catch (_) { errs++; }
+        \\  try { s3.presignPut(); } catch (_) { errs++; }
+        \\  try { s3.presignGet('a'.repeat(1025)); } catch (_) { errs++; }
         \\  return h['x-amz-security-token'] === 'st' &&
         \\    u.includes('X-Amz-Expires=120') &&
+        \\    uAlt.includes('X-Amz-Expires=60') &&
+        \\    uvh.startsWith('https://vb.s3.us-east-1.amazonaws.com/?') &&
+        \\    ug.includes('/bkt/my%20dir/a%20b.txt?') &&
+        \\    ug.includes('response-content-disposition=inline') &&
+        \\    ug.includes('response-cache-control=no-cache') &&
+        \\    up.includes('X-Amz-SignedHeaders=content-type%3Bhost') &&
         \\    g.init.method === 'GET' && g.url === 'https://r2.example.com/bkt/k.txt' &&
         \\    p.init.method === 'PUT' && p.init.body === 'payload' &&
         \\    d.init.method === 'DELETE' &&
         \\    hd.init.method === 'HEAD' &&
         \\    ls.url.includes('?list-type=2') &&
-        \\    errs === 9;
+        \\    errs === 16;
         \\})();
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
