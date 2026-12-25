@@ -14,6 +14,7 @@ const Fuzzers = .{
     .semver = @import("commands/semver_fuzz.zig"),
     .upgrade_sig = @import("commands/upgrade_fuzz.zig"),
     .tls_pem = @import("net/tls_server_fuzz.zig"),
+    .tls_engine = @import("net/tls_engine_fuzz.zig"),
     .utf8 = @import("api/text_encoding_fuzz.zig"),
     .permissions = @import("security/permissions_fuzz.zig"),
     .limits = @import("util/limits_fuzz.zig"),

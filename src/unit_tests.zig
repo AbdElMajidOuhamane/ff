@@ -28,6 +28,18 @@ test {
 }
 
 test {
+    _ = @import("net/tls_engine.zig");
+}
+
+test {
+    _ = @import("net/tls_server.zig");
+}
+
+test {
+    _ = @import("net/tls_client.zig");
+}
+
+test {
     _ = @import("net/udp_native.zig");
 }
 
