@@ -66,7 +66,34 @@ fn isValidZlibHeader(input: []const u8) bool {
     return (check % 31) == 0;
 }
 
-pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) ![]u8 {
+fn readLimited(
+    reader: *std.Io.Reader,
+    out: *std.Io.Writer.Allocating,
+    max_output: usize,
+) error{ InvalidCompressedData, OutputTooLarge, OutOfMemory }!void {
+    const cap = std.math.add(usize, max_output, 1) catch return error.OutputTooLarge;
+    var total: usize = 0;
+    const max_iters = cap + 1;
+    for (0..max_iters) |_| {
+        if (total >= cap) return error.OutputTooLarge;
+        const remaining = cap - total;
+        const n = reader.stream(&out.writer, .limited(remaining)) catch |err| switch (err) {
+            error.EndOfStream => return,
+            error.ReadFailed => return error.InvalidCompressedData,
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        total += n;
+        if (total > max_output) return error.OutputTooLarge;
+    }
+    return error.OutputTooLarge;
+}
+
+pub fn decompressBytesLimited(
+    alloc: std.mem.Allocator,
+    fmt: Format,
+    input: []const u8,
+    max_output: usize,
+) ![]u8 {
     assert(input.len <= MAX_OUTPUT_BYTES);
     if (input.len == 0) return error.InvalidCompressedData;
     if (fmt == .deflate and !isValidZlibHeader(input)) return error.InvalidCompressedData;
@@ -77,16 +104,16 @@ pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8)
     var in_reader: std.Io.Reader = .fixed(input);
     if (fmt == .zstd) {
         var dec: zstd.Decompress = .init(&in_reader, &.{}, .{});
-        _ = dec.reader.streamRemaining(&out.writer) catch return error.InvalidCompressedData;
+        try readLimited(&dec.reader, &out, max_output);
     } else {
         const container = fmt.toFlateContainer().?;
         var dec: flate.Decompress = .init(&in_reader, container, &.{});
-        _ = dec.reader.streamRemaining(&out.writer) catch return error.InvalidCompressedData;
+        try readLimited(&dec.reader, &out, max_output);
     }
     if (in_reader.seek < input.len) return error.InvalidCompressedData;
 
     const written = out.written();
-    if (written.len > MAX_OUTPUT_BYTES) return error.OutputTooLarge;
+    if (written.len > max_output) return error.OutputTooLarge;
     if (fmt == .deflate) {
         const expected_adler = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .big);
         if (std.hash.Adler32.hash(written) != expected_adler) return error.InvalidCompressedData;
@@ -97,6 +124,10 @@ pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8)
         if (@as(u32, @truncate(written.len)) != expected_isize) return error.InvalidCompressedData;
     }
     return try out.toOwnedSlice();
+}
+
+pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) ![]u8 {
+    return decompressBytesLimited(alloc, fmt, input, MAX_OUTPUT_BYTES);
 }
 
 // ── Streaming JS State ──────────────────────────────────────────────────────
@@ -707,4 +738,20 @@ test "compression: zlib header, Adler32/CRC32/ISIZE validation, DataView, and tr
         if (compressBytes(fa.allocator(), .gzip, "hello world")) |out| fa.allocator().free(out) else |_| {}
         if (decompressBytes(fa.allocator(), .gzip, gz)) |out| fa.allocator().free(out) else |_| {}
     }
+}
+
+test "decompressBytesLimited stops streaming when output exceeds cap" {
+    const a = std.testing.allocator;
+    const zeroes = try a.alloc(u8, 256 * 1024);
+    defer a.free(zeroes);
+    @memset(zeroes, 0);
+
+    const gz = try compressBytes(a, .gzip, zeroes);
+    defer a.free(gz);
+    try std.testing.expect(gz.len < 4096);
+
+    try std.testing.expectError(error.OutputTooLarge, decompressBytesLimited(a, .gzip, gz, 4096));
+    const ok = try decompressBytesLimited(a, .gzip, gz, 256 * 1024);
+    defer a.free(ok);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), ok.len);
 }

@@ -165,20 +165,46 @@ fn copyStrProp(ctx: ?*qjs.Context, from: qjs.Value, to: qjs.Value, key: [*c]cons
     _ = qjs.definePropertyValueStr(ctx, to, key, d, qjs.PROP_C_W_E);
 }
 
+fn allowedErrorCtorName(name: []const u8) [*c]const u8 {
+    const allowed = [_]struct { slice: []const u8, z: [*c]const u8 }{
+        .{ .slice = "Error", .z = "Error" },
+        .{ .slice = "EvalError", .z = "EvalError" },
+        .{ .slice = "RangeError", .z = "RangeError" },
+        .{ .slice = "ReferenceError", .z = "ReferenceError" },
+        .{ .slice = "SyntaxError", .z = "SyntaxError" },
+        .{ .slice = "TypeError", .z = "TypeError" },
+        .{ .slice = "URIError", .z = "URIError" },
+    };
+    for (allowed) |entry| {
+        if (std.mem.eql(u8, name, entry.slice)) return entry.z;
+    }
+    return "Error";
+}
+
 fn isMarkedError(ctx: ?*qjs.Context, val: qjs.Value) bool {
     if (qjs.isObject(val) == 0) return false;
-    const m = qjs.getPropertyStr(ctx, val, ERROR_MARKER);
-    defer qjs.freeValue(ctx, m);
-    if (qjs.isException(m) != 0) return false;
+    const atom = qjs.newAtom(ctx, ERROR_MARKER);
+    if (atom == 0) return false;
+    defer qjs.freeAtom(ctx, atom);
+    var desc: qjs.PropertyDescriptor = undefined;
+    const rc = qjs.getOwnProperty(ctx, &desc, val, atom);
+    if (rc <= 0) return false;
+    if ((desc.flags & qjs.PROP_GETSET) != 0) {
+        qjs.freeValue(ctx, desc.getter);
+        qjs.freeValue(ctx, desc.setter);
+        return false;
+    }
+    defer qjs.freeValue(ctx, desc.value);
+    if (qjs.isNumber(desc.value) == 0) return false;
     var n: i32 = 0;
-    if (qjs.toInt32(ctx, &n, m) != 0) return false;
+    if (qjs.toInt32(ctx, &n, desc.value) != 0) return false;
     return n == 1;
 }
 
 fn getStrProp(ctx: ?*qjs.Context, obj: qjs.Value, key: [*c]const u8) ?[]u8 {
     const v = qjs.getPropertyStr(ctx, obj, key);
     defer qjs.freeValue(ctx, v);
-    if (qjs.isException(v) != 0 or qjs.isUndefined(v) != 0) return null;
+    if (qjs.isException(v) != 0 or qjs.isString(v) == 0) return null;
     var len: usize = 0;
     const p = qjs.toCStringLen(ctx, &len, v) orelse return null;
     defer qjs.freeCString(ctx, p);
@@ -200,15 +226,11 @@ fn reviveError(ctx: ?*qjs.Context, marked: qjs.Value) qjs.Value {
         if (stack) |s| gpa.free(s);
     }
 
-    // Preserve subclass (TypeError, RangeError, ...): construct via the
-    // global ctor of the same name; fall back to plain Error.
+    // Preserve standard Error subclasses only: never invoke arbitrary globals
+    // named by untrusted cloned data (e.g. name = "eval").
     const global = qjs.getGlobalObject(ctx);
     defer qjs.freeValue(ctx, global);
-    const name_z = if (name) |n| gpa.dupeSentinel(u8, n, 0) catch null else null;
-    defer {
-        if (name_z) |z| gpa.free(z);
-    }
-    const name_key: [*c]const u8 = if (name_z) |z| z.ptr else "Error";
+    const name_key: [*c]const u8 = if (name) |n| allowedErrorCtorName(n) else "Error";
     var ctor = qjs.getPropertyStr(ctx, global, name_key);
     if (qjs.isException(ctor) != 0 or qjs.isFunction(ctx, ctor) == 0) {
         qjs.freeValue(ctx, ctor);

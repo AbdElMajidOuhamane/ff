@@ -227,6 +227,8 @@ pub const freeValue = qjs_c.JS_FreeValue;
 pub const freeValueRT = qjs_c.JS_FreeValueRT;
 
 // ─── Property access ───────────────────────────────────────────
+pub const PropertyDescriptor = qjs_c.JSPropertyDescriptor;
+pub const getOwnProperty = qjs_c.JS_GetOwnProperty;
 pub const getOwnPropertyNames = qjs_c.JS_GetOwnPropertyNames;
 pub const freePropertyEnum = qjs_c.JS_FreePropertyEnum;
 pub const getPropertyStr = qjs_c.JS_GetPropertyStr;

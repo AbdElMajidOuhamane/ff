@@ -616,6 +616,7 @@ fn jsExecNoArgs(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
     // B2c FIX: toCStringLen's buffer is already NUL-terminated — the old
     // allocSentinel copy existed only to terminate. Pass through directly.
     var err: [*c]u8 = null;
+    defer if (err != null) sqlite_c.sqlite3_free(err);
     const rc = sqlite_c.sqlite3_exec(db.handle, sql_ptr, null, null, &err);
     if (rc != sqlite_c.SQLITE_OK) {
         if (err != null) {
@@ -654,6 +655,15 @@ fn sqliteAuthorizer(
     if (action == sqlite_c.SQLITE_FUNCTION and arg1 != null) {
         const fn_name = std.mem.span(arg1);
         if (std.ascii.eqlIgnoreCase(fn_name, "load_extension")) {
+            return sqlite_c.SQLITE_DENY;
+        }
+    }
+    if (action == sqlite_c.SQLITE_PRAGMA and arg1 != null) {
+        const pragma_name = std.mem.span(arg1);
+        if (std.ascii.eqlIgnoreCase(pragma_name, "temp_store_directory") or
+            std.ascii.eqlIgnoreCase(pragma_name, "data_store_directory") or
+            std.ascii.eqlIgnoreCase(pragma_name, "temp_store"))
+        {
             return sqlite_c.SQLITE_DENY;
         }
     }
@@ -726,6 +736,10 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const obj = c.newObjectClass(ctx, db_class_id);
     c.setOpaque(obj, @ptrCast(wrap));
 
+    const is_memory = std.mem.eql(u8, path, ":memory:");
+    if (is_memory) {
+        _ = execSimple(db, "PRAGMA temp_store=MEMORY");
+    }
     _ = sqlite_c.sqlite3_limit(db, sqlite_c.SQLITE_LIMIT_ATTACHED, 0);
     _ = sqlite_c.sqlite3_db_config(db, sqlite_c.SQLITE_DBCONFIG_DEFENSIVE, @as(c_int, 1), @as(?*c_int, null));
     _ = sqlite_c.sqlite3_set_authorizer(db, sqliteAuthorizer, null);

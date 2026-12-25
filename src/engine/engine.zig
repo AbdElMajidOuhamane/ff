@@ -119,33 +119,47 @@ var g_runtime: ?*Runtime = null;
 var timeout_class_id: qjs.ClassID = 0;
 var timeout_class_registered: bool = false;
 
-// F2: no TimeoutData heap node. The timer slot (u8, max 128) is encoded
-// directly in the opaque pointer as (slot + 1); +1 keeps slot 0 distinct
-// from NULL. Type safety is preserved: getOpaque2 still NULL-guards on the
-// Timeout class id, so a forged integer can never be misread from a
-// non-Timeout object. Zero heap allocation per setTimeout/setInterval and
-// no pointer chase on ref/unref/refresh/hasRef/clear.
-fn slotFromOpaque(ptr: *anyopaque) ?u8 {
-    const v: usize = @intFromPtr(ptr);
-    if (v == 0 or v > 128) return null;
-    return @intCast(v - 1);
+// Timer handle encoded directly in the opaque pointer as
+// (((gen << 8) | slot) + 1); +1 keeps slot 0 / gen 0 distinct from NULL.
+// Type safety is preserved: getOpaque2 NULL-guards on timeout_class_id, and
+// generation matching rejects stale Timeout handles after slot reuse.
+const TimeoutHandle = struct {
+    slot: u8,
+    gen: u32,
+};
+
+fn encodeTimeoutOpaque(slot: usize, gen: u32) *anyopaque {
+    const packed_val: usize = (@as(usize, gen) << 8) | (slot & 0xFF);
+    return @ptrFromInt(packed_val + 1);
+}
+
+fn decodeTimeoutOpaque(ptr: *anyopaque) ?TimeoutHandle {
+    const raw: usize = @intFromPtr(ptr);
+    if (raw == 0) return null;
+    const v = raw - 1;
+    const slot = v & 0xFF;
+    const gen: u32 = @truncate(v >> 8);
+    if (slot >= 128 or gen == 0) return null;
+    return .{ .slot = @intCast(slot), .gen = gen };
 }
 
 fn timeoutFinalizer(rt: ?*qjs.Runtime, val: qjs.Value) callconv(.c) void {
     _ = rt;
     _ = val;
-    // No-op: the opaque is a tagged slot index, not a heap pointer.
+    // No-op: the opaque is a tagged slot/generation handle, not a heap pointer.
 }
 
-fn timeoutSlotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?u8 {
+fn timeoutSlotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value, tm: *const TimerManager) ?u8 {
     const data_ptr = qjs.getOpaque2(ctx, this_val, timeout_class_id) orelse return null;
-    return slotFromOpaque(data_ptr);
+    const h = decodeTimeoutOpaque(data_ptr) orelse return null;
+    if (tm.generation(h.slot) != h.gen) return null;
+    return h.slot;
 }
 
-fn makeTimeout(ctx: ?*qjs.Context, id: usize) ?qjs.Value {
+fn makeTimeout(ctx: ?*qjs.Context, id: usize, gen: u32) ?qjs.Value {
     ensureTimeoutClass(ctx);
     const obj = qjs.newObjectClass(ctx, @intCast(timeout_class_id));
-    qjs.setOpaque(obj, @ptrFromInt(id + 1));
+    qjs.setOpaque(obj, encodeTimeoutOpaque(id, gen));
     return obj;
 }
 
@@ -478,7 +492,7 @@ pub const Runtime = struct {
         if (fetch_api.getAbortSignalData(ctx, sig_val)) |sd| {
             if (sd.aborted) {
                 if (as_object) {
-                    return makeTimeout(ctx, 128) orelse qjs.throwOutOfMemory(ctx);
+                    return makeTimeout(ctx, 128, 0) orelse qjs.throwOutOfMemory(ctx);
                 }
                 return qjs.newInt32(ctx, -1);
             }
@@ -498,19 +512,21 @@ pub const Runtime = struct {
         };
         _ = fetch_api.attachTimerToSignal(ctx, sig_val, slot);
         if (as_object) {
-            return makeTimeout(ctx, slot) orelse qjs.throwOutOfMemory(ctx);
+            return makeTimeout(ctx, slot, tm.generation(@intCast(slot))) orelse qjs.throwOutOfMemory(ctx);
         }
         return qjs.newInt32(ctx, @intCast(slot));
     }
 
-    fn extractTimeoutId(ctx: ?*qjs.Context, val: qjs.Value) ?usize {
+    fn extractTimeoutId(ctx: ?*qjs.Context, val: qjs.Value, tm: *const TimerManager) ?usize {
         // Timeout object or bare numeric id (back-compat + worker numerics).
         if (qjs.getOpaque2(ctx, val, timeout_class_id)) |ptr| {
-            const slot = slotFromOpaque(ptr) orelse return null;
-            return @intCast(slot);
+            const h = decodeTimeoutOpaque(ptr) orelse return null;
+            if (tm.generation(h.slot) != h.gen) return null;
+            return @intCast(h.slot);
         }
+        if (qjs.isNumber(val) == 0) return null;
         var id: i32 = 0;
-        _ = qjs.toInt32(ctx, &id, val);
+        if (qjs.toInt32(ctx, &id, val) != 0) return null;
         if (id < 0 or id >= 128) return null;
         return @intCast(id);
     }
@@ -531,7 +547,7 @@ pub const Runtime = struct {
         const rt = g_runtime orelse return;
         const tm = &(rt.timer_manager orelse return);
         if (argc < 1) return;
-        const id = extractTimeoutId(ctx, argv[0]) orelse return;
+        const id = extractTimeoutId(ctx, argv[0], tm) orelse return;
         tm.clear(id);
     }
 
@@ -540,7 +556,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.unrefSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -550,7 +566,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.refSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -560,7 +576,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.refreshSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -570,7 +586,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_FALSE;
         const tm = &(rt.timer_manager orelse return qjs.JS_FALSE);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_FALSE;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_FALSE;
         if (id >= 128) return qjs.JS_FALSE;
         return if (tm.isReferenced(id)) qjs.JS_TRUE else qjs.JS_FALSE;
     }

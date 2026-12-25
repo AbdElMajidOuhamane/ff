@@ -107,9 +107,11 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
             },
             .derive_key => {
                 const sec = fuzz.randomSlice(rand, &val_buf);
-                const k = s3.deriveSigningKey(sec, "20261225", region, "s3");
-                if (sec.len + 4 > 256) {
-                    assert(std.mem.eql(u8, &k, &std.mem.zeroes([32]u8)));
+                const k1 = s3.deriveSigningKey(sec, "20261225", region, "s3");
+                const k2 = s3.deriveSigningKey(sec, "20261225", region, "s3");
+                assert(std.mem.eql(u8, &k1, &k2));
+                if (sec.len + 4 > 64) {
+                    assert(!std.mem.eql(u8, &k1, &std.mem.zeroes([32]u8)));
                 }
             },
             .timestamp => {

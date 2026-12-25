@@ -22,8 +22,14 @@ fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+fn nextConsumerGen(cur: u32) u32 {
+    const n = cur +% 1;
+    return if (n == 0) 1 else n;
+}
+
 const Consumer = struct {
     active: bool = false,
+    gen: u32 = 0,
     name_buf: [queue_store.MAX_NAME_BYTES]u8 = undefined,
     name_len: u8 = 0,
     handler: c.Value = c.JS_UNDEFINED,
@@ -42,11 +48,19 @@ const QueueWrap = struct {
     store: QueueStore,
     consumers: [queue_store.MAX_CONSUMERS_PER_QUEUE]Consumer = @splat(.{}),
 
+    fn stopConsumerChecked(self: *QueueWrap, ctx: ?*c.Context, rt: ?*c.Runtime, idx: usize, expected_gen: u32) void {
+        if (idx >= self.consumers.len) return;
+        if (!self.consumers[idx].active) return;
+        if (self.consumers[idx].gen != expected_gen) return;
+        self.stopConsumer(ctx, rt, idx);
+    }
+
     fn stopConsumer(self: *QueueWrap, ctx: ?*c.Context, rt: ?*c.Runtime, idx: usize) void {
         if (idx >= self.consumers.len) return;
         const con = &self.consumers[idx];
         if (!con.active) return;
         con.active = false;
+        con.gen = nextConsumerGen(con.gen);
         if (loop_mod.timer_mgr) |tm| {
             if (con.timer_slot) |slot| {
                 tm.clear(slot);
@@ -178,17 +192,21 @@ fn onJobResolve(
     const wrap = getWrapOpaque(ctx, func_data[0]) orelse return c.JS_UNDEFINED;
     var job_id: i64 = 0;
     var con_idx_i: i32 = 0;
+    var con_gen_i: i64 = 0;
     _ = c.toInt64(ctx, &job_id, func_data[1]);
     _ = c.toInt32(ctx, &con_idx_i, func_data[2]);
+    _ = c.toInt64(ctx, &con_gen_i, func_data[3]);
+    const con_gen: u32 = if (con_gen_i > 0) @truncate(@as(u64, @intCast(con_gen_i))) else 0;
 
     if (con_idx_i >= 0 and con_idx_i < wrap.consumers.len) {
         const idx: usize = @intCast(con_idx_i);
-        if (wrap.consumers[idx].in_flight > 0) wrap.consumers[idx].in_flight -= 1;
+        const same_gen = con_gen != 0 and wrap.consumers[idx].gen == con_gen;
+        if (same_gen and wrap.consumers[idx].in_flight > 0) wrap.consumers[idx].in_flight -= 1;
         if (!wrap.store.closed) {
             _ = wrap.store.completeAt(job_id, nowMs()) catch |err| {
                 std.debug.print("queue: completeAt failed for job {d}: {s}\n", .{ job_id, @errorName(err) });
             };
-            if (wrap.consumers[idx].active) {
+            if (same_gen and wrap.consumers[idx].active) {
                 drainConsumer(ctx.?, func_data[0], wrap, idx);
             }
         }
@@ -207,20 +225,24 @@ fn onJobReject(
     const wrap = getWrapOpaque(ctx, func_data[0]) orelse return c.JS_UNDEFINED;
     var job_id: i64 = 0;
     var con_idx_i: i32 = 0;
+    var con_gen_i: i64 = 0;
     _ = c.toInt64(ctx, &job_id, func_data[1]);
     _ = c.toInt32(ctx, &con_idx_i, func_data[2]);
+    _ = c.toInt64(ctx, &con_gen_i, func_data[3]);
+    const con_gen: u32 = if (con_gen_i > 0) @truncate(@as(u64, @intCast(con_gen_i))) else 0;
 
     var err_buf: [queue_store.MAX_ERROR_BYTES]u8 = undefined;
     const msg = if (argc >= 1) extractExceptionMsg(ctx, argv[0], &err_buf) else "rejected";
 
     if (con_idx_i >= 0 and con_idx_i < wrap.consumers.len) {
         const idx: usize = @intCast(con_idx_i);
-        if (wrap.consumers[idx].in_flight > 0) wrap.consumers[idx].in_flight -= 1;
+        const same_gen = con_gen != 0 and wrap.consumers[idx].gen == con_gen;
+        if (same_gen and wrap.consumers[idx].in_flight > 0) wrap.consumers[idx].in_flight -= 1;
         if (!wrap.store.closed) {
             _ = wrap.store.failAt(job_id, msg, nowMs()) catch |err| {
                 std.debug.print("queue: failAt failed for job {d}: {s}\n", .{ job_id, @errorName(err) });
             };
-            if (wrap.consumers[idx].active) {
+            if (same_gen and wrap.consumers[idx].active) {
                 drainConsumer(ctx.?, func_data[0], wrap, idx);
             }
         }
@@ -275,9 +297,10 @@ fn drainConsumer(ctx: *c.Context, queue_obj: c.Value, wrap: *QueueWrap, con_idx:
                     queue_obj,
                     c.newInt64(ctx, job.id),
                     c.newInt32(ctx, @intCast(con_idx)),
+                    c.newInt64(ctx, @intCast(con.gen)),
                 };
-                const resolve_cb = c.newCFunctionData(ctx, onJobResolve, 1, 0, 3, &data);
-                const reject_cb = c.newCFunctionData(ctx, onJobReject, 1, 0, 3, &data);
+                const resolve_cb = c.newCFunctionData(ctx, onJobResolve, 1, 0, 4, &data);
+                const reject_cb = c.newCFunctionData(ctx, onJobReject, 1, 0, 4, &data);
                 defer {
                     c.freeValue(ctx, resolve_cb);
                     c.freeValue(ctx, reject_cb);
@@ -310,13 +333,17 @@ fn drainConsumer(ctx: *c.Context, queue_obj: c.Value, wrap: *QueueWrap, con_idx:
 }
 
 fn pollTrampoline(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    if (argc < 2) return c.JS_UNDEFINED;
+    if (argc < 3) return c.JS_UNDEFINED;
     const wrap = getWrapOpaque(ctx, argv[0]) orelse return c.JS_UNDEFINED;
     var con_idx_i: i32 = 0;
+    var con_gen_i: i64 = 0;
     if (c.toInt32(ctx, &con_idx_i, argv[1]) != 0 or con_idx_i < 0 or con_idx_i >= wrap.consumers.len) {
         return c.JS_UNDEFINED;
     }
+    if (c.toInt64(ctx, &con_gen_i, argv[2]) != 0 or con_gen_i <= 0) return c.JS_UNDEFINED;
     const idx: usize = @intCast(con_idx_i);
+    const expected_gen: u32 = @truncate(@as(u64, @intCast(con_gen_i)));
+    if (!wrap.consumers[idx].active or wrap.consumers[idx].gen != expected_gen) return c.JS_UNDEFINED;
     wrap.consumers[idx].initial_timer_slot = null;
     drainConsumer(ctx.?, argv[0], wrap, idx);
     return c.JS_UNDEFINED;
@@ -507,8 +534,10 @@ fn jsConsumerStop(
 ) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, func_data[0]) orelse return c.JS_UNDEFINED;
     var con_idx_i: i32 = 0;
-    if (c.toInt32(ctx, &con_idx_i, func_data[1]) == 0 and con_idx_i >= 0 and con_idx_i < wrap.consumers.len) {
-        wrap.stopConsumer(ctx, c.getRuntime(ctx), @intCast(con_idx_i));
+    var con_gen_i: i64 = 0;
+    if (c.toInt32(ctx, &con_idx_i, func_data[1]) == 0 and c.toInt64(ctx, &con_gen_i, func_data[2]) == 0 and con_idx_i >= 0 and con_idx_i < wrap.consumers.len and con_gen_i > 0) {
+        const expected_gen: u32 = @truncate(@as(u64, @intCast(con_gen_i)));
+        wrap.stopConsumerChecked(ctx, c.getRuntime(ctx), @intCast(con_idx_i), expected_gen);
     }
     return c.JS_UNDEFINED;
 }
@@ -554,10 +583,15 @@ fn jsQueueConsume(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     } else return c.throwRangeError(ctx, "Queue: maximum 32 active consumers exceeded");
 
     const tm = loop_mod.timer_mgr orelse return c.throwTypeError(ctx, "Queue: event loop timer manager not initialized");
-    const tramp_fn = c.newCFunction(ctx, pollTrampoline, "queuePoll", 2);
+    const tramp_fn = c.newCFunction(ctx, pollTrampoline, "queuePoll", 3);
     defer c.freeValue(ctx, tramp_fn);
 
-    var tramp_args = [_]c.Value{ this_val, c.newInt32(ctx, @intCast(free_idx)) };
+    const gen = nextConsumerGen(wrap.consumers[free_idx].gen);
+    var tramp_args = [_]c.Value{
+        this_val,
+        c.newInt32(ctx, @intCast(free_idx)),
+        c.newInt64(ctx, @intCast(gen)),
+    };
     const interval_slot = tm.setInterval(ctx.?, tramp_fn, poll_ms, &tramp_args) catch {
         return c.throwRangeError(ctx, "Queue: timer table full");
     };
@@ -566,6 +600,7 @@ fn jsQueueConsume(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     const con = &wrap.consumers[free_idx];
     con.* = .{
         .active = true,
+        .gen = gen,
         .name_len = @intCast(nlen),
         .handler = c.dupValue(ctx, argv[1]),
         .concurrency = concurrency,
@@ -581,8 +616,12 @@ fn jsQueueConsume(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
         wrap.stopConsumer(ctx, c.getRuntime(ctx), free_idx);
         return handle;
     }
-    var stop_data = [_]c.Value{ this_val, c.newInt32(ctx, @intCast(free_idx)) };
-    const stop_fn = c.newCFunctionData(ctx, jsConsumerStop, 0, 0, 2, &stop_data);
+    var stop_data = [_]c.Value{
+        this_val,
+        c.newInt32(ctx, @intCast(free_idx)),
+        c.newInt64(ctx, @intCast(gen)),
+    };
+    const stop_fn = c.newCFunctionData(ctx, jsConsumerStop, 0, 0, 3, &stop_data);
     _ = c.definePropertyValueStr(ctx, handle, "stop", stop_fn, c.PROP_C_W_E);
     return handle;
 }

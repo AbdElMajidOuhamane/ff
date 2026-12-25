@@ -95,14 +95,24 @@ pub fn deriveSigningKey(secret_key: []const u8, date_stamp: []const u8, region: 
     assert(date_stamp.len == 8);
     assert(region.len > 0);
     assert(service.len > 0);
-    var kbuf: [256]u8 = undefined;
-    const prefix = if (secret_key.len + 4 <= kbuf.len) blk: {
+    // RFC 2104: HMAC-SHA256 hashes keys longer than the 64-byte block size
+    // with SHA-256 first. Stream "AWS4" + secret_key on the stack so secrets
+    // of any length produce authentic keys with zero heap allocation.
+    var k_date: [32]u8 = undefined;
+    if (secret_key.len + 4 <= 64) {
+        var kbuf: [64]u8 = undefined;
         @memcpy(kbuf[0..4], "AWS4");
         @memcpy(kbuf[4..][0..secret_key.len], secret_key);
-        break :blk kbuf[0 .. 4 + secret_key.len];
-    } else return std.mem.zeroes([32]u8);
+        k_date = hmacSha256(kbuf[0 .. 4 + secret_key.len], date_stamp);
+    } else {
+        var hasher = crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("AWS4");
+        hasher.update(secret_key);
+        var key_digest: [32]u8 = undefined;
+        hasher.final(&key_digest);
+        k_date = hmacSha256(&key_digest, date_stamp);
+    }
 
-    const k_date = hmacSha256(prefix, date_stamp);
     const k_region = hmacSha256(&k_date, region);
     const k_service = hmacSha256(&k_region, service);
     return hmacSha256(&k_service, "aws4_request");
@@ -766,11 +776,22 @@ test "SigV4 signing, presigned URL, and helpers edge cases" {
     try std.testing.expect(std.mem.indexOf(u8, pre, "X-Amz-Signature=") != null);
     try std.testing.expect(std.mem.indexOf(u8, pre, "X-Amz-Expires=900") != null);
 
-    // Oversized secret returns zeroes cleanly
-    var big_sec: [260]u8 = undefined;
-    @memset(&big_sec, 'x');
-    const z = deriveSigningKey(&big_sec, "20261206", "us-east-1", "s3");
-    try std.testing.expectEqualSlices(u8, &std.mem.zeroes([32]u8), &z);
+    // Long secrets (> 252 bytes) must hash per RFC 2104, never collapse to zero.
+    var big_a: [300]u8 = undefined;
+    @memset(&big_a, 'a');
+    var big_b: [300]u8 = undefined;
+    @memset(&big_b, 'b');
+    const ka = deriveSigningKey(&big_a, "20261206", "us-east-1", "s3");
+    const kb = deriveSigningKey(&big_b, "20261206", "us-east-1", "s3");
+    try std.testing.expect(!std.mem.eql(u8, &ka, &std.mem.zeroes([32]u8)));
+    try std.testing.expect(!std.mem.eql(u8, &ka, &kb));
+    const ref_key = try std.fmt.allocPrint(a, "AWS4{s}", .{big_a});
+    defer a.free(ref_key);
+    const ref_date = hmacSha256(ref_key, "20261206");
+    const ref_reg = hmacSha256(&ref_date, "us-east-1");
+    const ref_svc = hmacSha256(&ref_reg, "s3");
+    const ref_final = hmacSha256(&ref_svc, "aws4_request");
+    try std.testing.expectEqualSlices(u8, &ref_final, &ka);
 
     const ep = splitEndpointHostPath("http://127.0.0.1:9000/prefix/");
     try std.testing.expectEqualStrings("127.0.0.1:9000", ep.host);

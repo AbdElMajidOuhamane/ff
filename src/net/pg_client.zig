@@ -160,24 +160,23 @@ pub fn txPool(tx: *Tx) *Pool {
     return tx.pool;
 }
 
-/// Finalizer path: Tx JS object collected. In-flight jobs root the object, so
-/// the pinned conn is idle here; destroy it (server aborts the open txn).
-pub fn destroyTx(tx: *Tx) void {
+/// Finalizer path: Tx JS object collected. Never invokes JS callbacks.
+pub fn destroyTx(tx: *Tx, rt: ?*c.Runtime) void {
+    const pool = tx.pool;
     if (tx.conn) |conn| {
         tx.conn = null;
         tx.active = false;
         if (conn.tx == tx) conn.tx = null;
         conn.flags.in_tx = false;
-        if (conn.job == null and !conn.flags.read_armed and !conn.flags.write_armed and conn.state != .dead) {
-            const pool = conn.pool;
+        if (conn.job == null and !conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed and conn.state != .dead) {
             removeConn(pool, conn);
             conn.deinit();
         } else {
-            // Practically unreachable (see above); fail safe, never strand.
-            failConn(conn, "transaction abandoned");
+            terminateAndDestroyFromFinalizer(conn, rt);
         }
     }
     gpa.destroy(tx);
+    pool.releaseRef();
 }
 
 pub const Job = struct {
@@ -276,6 +275,24 @@ pub const Job = struct {
         self.arena.deinit();
         gpa.destroy(self);
     }
+
+    /// Runtime-only teardown for GC finalizers: never invokes JS callbacks.
+    fn destroyRT(self: *Job, rt: ?*c.Runtime) void {
+        if (rt) |r| {
+            if (c.isUndefined(self.resolve) == 0) c.freeValueRT(r, self.resolve);
+            if (c.isUndefined(self.reject) == 0) c.freeValueRT(r, self.reject);
+            if (c.isUndefined(self.rows_val) == 0) c.freeValueRT(r, self.rows_val);
+            if (c.isUndefined(self.tx_obj) == 0) c.freeValueRT(r, self.tx_obj);
+            for (self.fields) |f| if (f.atom != 0) c.freeAtomRT(r, f.atom);
+        }
+        self.resolve = c.JS_UNDEFINED;
+        self.reject = c.JS_UNDEFINED;
+        self.rows_val = c.JS_UNDEFINED;
+        self.tx_obj = c.JS_UNDEFINED;
+        self.fields = &.{};
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
 };
 
 const ConnState = enum(u8) {
@@ -319,7 +336,8 @@ const ConnFlags = packed struct(u8) {
     in_tx: bool = false,
     /// Re-entrancy latch: processBuffer → armRead → tlsPump must not nest.
     tls_pumping: bool = false,
-    _pad: u2 = 0,
+    connect_armed: bool = false,
+    _pad: u1 = 0,
 };
 
 comptime {
@@ -376,6 +394,7 @@ const Conn = struct {
     close_comp: xev.Completion = .{},
 
     fn deinit(self: *Conn) void {
+        const pool = self.pool;
         detachTx(self);
         if (self.tls) |st| {
             tls_client.deinitState(st);
@@ -393,6 +412,9 @@ const Conn = struct {
             self.flags.fd_open = false;
         }
         gpa.destroy(self);
+        std.debug.assert(pool.live_conns > 0);
+        pool.live_conns -= 1;
+        pool.maybeFree();
     }
 };
 
@@ -403,7 +425,10 @@ pub const Pool = struct {
     job_freelist: std.ArrayList(*Job) = .empty,
     wait_head: ?*Job = null,
     wait_tail: ?*Job = null,
+    refs: u32 = 1,
+    live_conns: u32 = 0,
     closed: bool = false,
+    destroyed: bool = false,
 
     pub fn create(config: Config) !*Pool {
         // Fail closed: verify-full without a sealed anchor store would silently
@@ -436,13 +461,57 @@ pub const Pool = struct {
         return p;
     }
 
+    fn retainRef(self: *Pool) void {
+        std.debug.assert(self.refs > 0);
+        self.refs += 1;
+    }
+
+    fn maybeFree(self: *Pool) void {
+        if (self.refs == 0 and self.live_conns == 0) {
+            self.conns.deinit(gpa);
+            self.idle.deinit(gpa);
+            self.job_freelist.deinit(gpa);
+            freeConfig(self.config);
+            gpa.destroy(self);
+        }
+    }
+
+    fn releaseRef(self: *Pool) void {
+        std.debug.assert(self.refs > 0);
+        self.refs -= 1;
+        self.maybeFree();
+    }
+
     pub fn destroy(self: *Pool) void {
         self.closeNow();
+        self.destroyed = true;
         while (self.job_freelist.pop()) |j| {
             j.destroy();
         }
-        freeConfig(self.config);
-        gpa.destroy(self);
+        self.releaseRef();
+    }
+
+    /// GC-finalizer teardown: marks the pool closed and frees native state
+    /// without invoking any JS promise callbacks.
+    pub fn destroyFromFinalizer(self: *Pool, rt: ?*c.Runtime) void {
+        self.closed = true;
+        self.destroyed = true;
+        while (self.wait_head) |job| {
+            self.wait_head = job.wait_next;
+            if (self.wait_head == null) self.wait_tail = null;
+            job.wait_next = null;
+            _ = pending.fetchSub(1, .acq_rel);
+            job.destroyRT(rt);
+        }
+        self.idle.clearRetainingCapacity();
+        while (self.conns.items.len > 0) {
+            const conn = self.conns.pop().?;
+            terminateAndDestroyFromFinalizer(conn, rt);
+        }
+        while (self.job_freelist.pop()) |j| {
+            j.destroyRT(rt);
+        }
+        self.releaseRef();
     }
 
     /// Preallocated op state (TB §1): freelist hit = 0 gpa.
@@ -528,10 +597,17 @@ pub const Pool = struct {
         const tcp = try xev.TCP.init(addr);
         const conn = try gpa.create(Conn);
         conn.* = .{ .pool = self, .tcp = tcp };
+        self.live_conns += 1;
         job.in_startup = true;
         job.wait_next = null;
         conn.job = job;
-        try self.conns.append(gpa, conn);
+        self.conns.append(gpa, conn) catch |err| {
+            _ = std.c.close(tcp.fd);
+            self.live_conns -= 1;
+            gpa.destroy(conn);
+            return err;
+        };
+        conn.flags.connect_armed = true;
         tcp.connect(loop, &conn.connect_comp, addr, Conn, conn, connectCb);
     }
 
@@ -638,6 +714,7 @@ fn detachTx(conn: *Conn) void {
 }
 
 fn destroyConn(conn: *Conn) void {
+    const pool = conn.pool;
     detachTx(conn);
     if (conn.tls) |st| {
         tls_client.deinitState(st);
@@ -652,6 +729,31 @@ fn destroyConn(conn: *Conn) void {
     conn.rbuf.deinit(gpa);
     conn.wqueue.deinit(gpa);
     gpa.destroy(conn);
+    std.debug.assert(pool.live_conns > 0);
+    pool.live_conns -= 1;
+    pool.maybeFree();
+}
+
+fn terminateAndDestroyFromFinalizer(conn: *Conn, rt: ?*c.Runtime) void {
+    detachTx(conn);
+    if (conn.flags.fd_open) {
+        if (conn.tls == null) {
+            const term = "X\x00\x00\x00\x04";
+            _ = std.c.write(conn.tcp.fd, term.ptr, term.len);
+        }
+        _ = std.c.close(conn.tcp.fd);
+        conn.flags.fd_open = false;
+    }
+    if (conn.job) |job| {
+        conn.job = null;
+        _ = pending.fetchSub(1, .acq_rel);
+        job.destroyRT(rt);
+    }
+    conn.state = .dead;
+    removeConn(conn.pool, conn);
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
+        destroyConn(conn);
+    }
 }
 
 fn terminateAndDestroy(conn: *Conn) void {
@@ -673,7 +775,7 @@ fn terminateAndDestroy(conn: *Conn) void {
     }
     conn.state = .dead;
     removeConn(conn.pool, conn);
-    if (!conn.flags.read_armed and !conn.flags.write_armed) {
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
         destroyConn(conn);
     }
 }
@@ -750,7 +852,7 @@ fn failConn(conn: *Conn, msg: []const u8) void {
         _ = std.c.close(conn.tcp.fd);
         conn.flags.fd_open = false;
     }
-    if (!conn.flags.read_armed and !conn.flags.write_armed) {
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
         destroyConn(conn);
     }
 }
@@ -764,6 +866,11 @@ fn connectCb(
 ) xev.CallbackAction {
     _ = comp;
     const conn = ud orelse return .disarm;
+    conn.flags.connect_armed = false;
+    if (conn.state == .dead or conn.pool.closed) {
+        failConn(conn, "pool is closed");
+        return .disarm;
+    }
     r catch {
         failConn(conn, "connection failed");
         return .disarm;
@@ -1353,6 +1460,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         pool.release(conn);
         return;
     };
+    pool.retainRef();
     tx.* = .{ .pool = pool, .conn = conn };
     conn.tx = tx;
     conn.flags.in_tx = true;
@@ -1362,6 +1470,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         tx.conn = null;
         tx.active = false;
         gpa.destroy(tx);
+        pool.releaseRef();
         job.has_error = true;
         job.err = .{ .severity = "ERROR", .code = "XX000", .message = "tx factory missing" };
         settleJobDone(job);
@@ -1377,6 +1486,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         tx.conn = null;
         tx.active = false;
         gpa.destroy(tx);
+        pool.releaseRef();
         job.has_error = true;
         job.err = .{ .severity = "ERROR", .code = "XX000", .message = "failed to create transaction" };
         settleJobDone(job);
@@ -1565,6 +1675,8 @@ fn beginScram(conn: *Conn, mechanisms: []const u8) !void {
     conn.auth_phase = .scram_wait_server_first;
 }
 
+const MAX_SCRAM_ITERATIONS: u32 = 600_000;
+
 fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     const scram = conn.scram orelse return error.NoScram;
     if (scram.server_first.len > 0) gpa.free(scram.server_first);
@@ -1581,6 +1693,12 @@ fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     const n = nonce orelse return error.BadScram;
     const sb = salt_b64 orelse return error.BadScram;
     const is = iter_s orelse return error.BadScram;
+    // RFC 5802 §5.1: server nonce must start with client nonce and add entropy.
+    const r_idx = std.mem.indexOf(u8, scram.client_first_bare, "r=") orelse return error.BadScram;
+    const client_nonce = scram.client_first_bare[r_idx + 2 ..];
+    if (client_nonce.len == 0) return error.BadScram;
+    if (!std.mem.startsWith(u8, n, client_nonce)) return error.BadScram;
+    if (n.len <= client_nonce.len) return error.BadScram;
     if (scram.combined_nonce.len > 0) gpa.free(scram.combined_nonce);
     scram.combined_nonce = try gpa.dupe(u8, n);
     var salt_dec: [64]u8 = undefined;
@@ -1590,6 +1708,7 @@ fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     if (scram.salt.len > 0) gpa.free(scram.salt);
     scram.salt = try gpa.dupe(u8, salt_dec[0..salt_len]);
     scram.iterations = std.fmt.parseInt(u32, is, 10) catch return error.BadScram;
+    if (scram.iterations < 1 or scram.iterations > MAX_SCRAM_ITERATIONS) return error.BadScram;
 
     const cfg = &conn.pool.config;
     var salted: [32]u8 = undefined;

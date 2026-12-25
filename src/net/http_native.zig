@@ -561,7 +561,7 @@ pub fn ensureTables(cap: usize) !void {
     @memset(conn_chunk_off, 0);
     conn_chunk_cstr = try a.alloc(?[*c]const u8, cap);
     @memset(conn_chunk_cstr, null);
-    park_token = try a.alloc(u16, cap);
+    park_token = try a.alloc(u64, cap);
     @memset(park_token, 0);
 
     try http2_mod.initCapacity(cap);
@@ -2079,48 +2079,40 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
     }
     stageLargeResponse(id, pos, body_bytes.ptr, body_bytes.len);
 }
-/// Claim a parked slot from a reaction's packed magic. Returns null when the
-/// connection was closed, the handler already settled, or the token is stale.
+/// Claim a parked slot from reaction func_data ([slot_i32, token_i64]).
+/// Returns null when the connection was closed, the handler already settled,
+/// or the token is stale.
 //
-// Identity is a GLOBAL 15-bit token, not (slot | truncated slot_gen).
-// Rationale: QuickJS stores C-function magic in int16_t, so the old encoding
-// had only 6 bits for the generation (slot 9 + gen 6). A client that opens and
-// closes 64 connections recycles a slot's counter, after which a late promise
-// reaction passed the check and completeParked() wrote the OLD response onto
-// the NEW peer's socket. A global counter can only collide after 2^15 parks,
-// and handler_parked is re-checked on the slot actually found.
-var park_seq: u16 = 0; // 15-bit, 0 reserved for "no token"
-var park_token: []u16 = &.{};
-// Reverse index: token -> slot + 1 (0 = empty). 15-bit token space is 64 KiB of
-// static storage and turns claimParkedSlot's 512-entry scan into one load per
-// async completion.
-var parked_slot_by_token: [0x8000]u16 = @splat(0);
+// Identity is a monotonic 52-bit token stored directly in park_token[id] and
+// carried alongside the slot id via JS_NewCFunctionData. 52 bits round-trips
+// losslessly through QuickJS i64/f64 and eliminates 15-bit wraparound.
+const PARK_TOKEN_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+var park_seq: u64 = 0; // 52-bit, 0 reserved for "no token"
+var park_token: []u64 = &.{};
 
-/// Invalidate a slot's park token in both directions.
+/// Invalidate a slot's park token.
 fn clearParkToken(id: usize) void {
-    const token = park_token[id];
-    if (token != 0) {
-        parked_slot_by_token[token] = 0;
-        park_token[id] = 0;
-    }
+    park_token[id] = 0;
 }
 
-fn claimParkedSlot(magic: c_int) ?usize {
-    const token: u16 = @intCast(@as(c_uint, @bitCast(magic)) & 0x7FFF);
-    if (token == 0) return null;
-    const packed_slot = parked_slot_by_token[token];
-    if (packed_slot == 0) return null;
-    const id: usize = packed_slot - 1;
-    std.debug.assert(id < max_conn);
+fn claimParkedSlot(ctx: ?*c.Context, func_data: [*c]c.Value) ?usize {
+    var raw_id: i32 = -1;
+    if (c.toInt32(ctx, &raw_id, func_data[0]) != 0) return null;
+    if (raw_id < 0) return null;
+    const id: usize = @intCast(raw_id);
+    if (id >= max_conn) return null;
+    var raw_tok: i64 = 0;
+    if (c.toInt64(ctx, &raw_tok, func_data[1]) != 0) return null;
+    if (raw_tok <= 0) return null;
+    const token: u64 = @intCast(raw_tok);
     if (park_token[id] != token) return null;
     if (!cflags[id].handler_parked) return null;
-    parked_slot_by_token[token] = 0;
     park_token[id] = 0; // one-shot: a duplicated reaction cannot re-claim
     return id;
 }
 
-fn completeParked(magic: c_int, argc: c_int, argv: [*c]c.Value, rejected: bool) c.Value {
-    const id = claimParkedSlot(magic) orelse return c.JS_UNDEFINED;
+fn completeParked(ctx: ?*c.Context, func_data: [*c]c.Value, argc: c_int, argv: [*c]c.Value, rejected: bool) c.Value {
+    const id = claimParkedSlot(ctx, func_data) orelse return c.JS_UNDEFINED;
     cflags[id].handler_parked = false;
     park_token[id] = 0;
     parked_since_ms[id] = 0;
@@ -2154,35 +2146,41 @@ fn completeParked(magic: c_int, argc: c_int, argv: [*c]c.Value, rejected: bool) 
 }
 
 fn handlerFulfilledCb(
-    _: ?*c.Context,
+    ctx: ?*c.Context,
     _: c.Value,
     argc: c_int,
     argv: [*c]c.Value,
-    magic: c_int,
+    _: c_int,
+    func_data: [*c]c.Value,
 ) callconv(.c) c.Value {
-    return completeParked(magic, argc, argv, false);
+    return completeParked(ctx, func_data, argc, argv, false);
 }
 
 fn handlerRejectedCb(
-    _: ?*c.Context,
+    ctx: ?*c.Context,
     _: c.Value,
     argc: c_int,
     argv: [*c]c.Value,
-    magic: c_int,
+    _: c_int,
+    func_data: [*c]c.Value,
 ) callconv(.c) c.Value {
-    return completeParked(magic, argc, argv, true);
+    return completeParked(ctx, func_data, argc, argv, true);
 }
 
-/// Attach onFulfilled/onRejected to a pending handler promise. Zero
-/// allocations on the Zig side: the park token travels in the C-function
-/// magic (int16), continuations live in the slot columns.
+/// Attach onFulfilled/onRejected to a pending handler promise. The slot id
+/// and 52-bit monotonic park token ride in C-function data values.
 fn parkHandler(id: usize, ctx: ?*c.Context, promise: c.Value) bool {
-    park_seq = (park_seq +% 1) & 0x7FFF;
+    park_seq = (park_seq +% 1) & PARK_TOKEN_MASK;
     if (park_seq == 0) park_seq = 1; // 0 = "no token"
-    const token: u16 = park_seq;
-    const magic: i32 = @intCast(token);
-    const ok_fn = c.newCFunctionMagic(ctx, &handlerFulfilledCb, "", 1, c.JS_CFUNC_generic_magic, magic);
-    const err_fn = c.newCFunctionMagic(ctx, &handlerRejectedCb, "", 1, c.JS_CFUNC_generic_magic, magic);
+    const token: u64 = park_seq;
+    var cb_data = [2]c.Value{
+        c.newInt32(ctx, @intCast(id)),
+        c.newInt64(ctx, @intCast(token)),
+    };
+    defer c.freeValue(ctx, cb_data[0]);
+    defer c.freeValue(ctx, cb_data[1]);
+    const ok_fn = c.newCFunctionData(ctx, &handlerFulfilledCb, 1, 0, 2, &cb_data);
+    const err_fn = c.newCFunctionData(ctx, &handlerRejectedCb, 1, 0, 2, &cb_data);
     defer c.freeValue(ctx, ok_fn);
     defer c.freeValue(ctx, err_fn);
     if (c.isException(ok_fn) != 0 or c.isException(err_fn) != 0) {
@@ -2207,7 +2205,6 @@ fn parkHandler(id: usize, ctx: ?*c.Context, promise: c.Value) bool {
     cflags[id].handler_parked = true;
     clearParkToken(id);
     park_token[id] = token;
-    parked_slot_by_token[token] = @intCast(id + 1);
     parked_since_ms[id] = nowMs();
     return true;
 }
@@ -2417,7 +2414,6 @@ pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []c
 
     if (c.isFunction(ctx, handler) == 0 and c.isObject(handler) != 0) {
         if (parsed.url.len > 4096) {
-            if (hdrs) |h| h.release();
             buildResponse(id, 414, "URI Too Long");
             return;
         }
@@ -2483,12 +2479,10 @@ pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []c
                 params_val = p_obj;
             } else {
                 c.freeValue(ctx, route_fn);
-                if (hdrs) |h| h.release();
                 buildResponse(id, 404, "Not Found");
                 return;
             }
         } else {
-            if (hdrs) |h| h.release();
             if (method_mismatch) {
                 buildResponse(id, 405, "Method Not Allowed");
             } else {
@@ -2559,6 +2553,16 @@ fn wsSocket(id: usize, ctx: ?*c.Context) ?c.Value {
     return obj;
 }
 
+fn freeOrReportCallbackResult(ctx: ?*c.Context, val: c.Value) void {
+    if (c.isException(val) != 0) {
+        const exc = c.getException(ctx);
+        printException(ctx, exc);
+        c.freeValue(ctx, exc);
+        return;
+    }
+    c.freeValue(ctx, val);
+}
+
 fn wsNotify(id: usize, which: ?c.Value, argc: u32) void {
     const ctx = handler_ctx orelse return;
     const cb = which orelse return;
@@ -2566,10 +2570,10 @@ fn wsNotify(id: usize, which: ?c.Value, argc: u32) void {
     const sock = wsSocket(id, ctx) orelse return;
     if (argc == 1) {
         var argv = [_]c.Value{sock};
-        _ = c.call(ctx, cb, c.JS_UNDEFINED, 1, &argv);
+        freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 1, &argv));
     } else if (argc == 2) {
         var argv = [_]c.Value{ sock, sock };
-        _ = c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv);
+        freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv));
     }
 }
 
@@ -2596,9 +2600,13 @@ fn wsNotifyMessage(id: usize, msg: []const u8, binary: bool) void {
         u8ArrayFromBytes(ctx, msg)
     else
         c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
+    if (c.isException(data_val) != 0) {
+        freeOrReportCallbackResult(ctx, data_val);
+        return;
+    }
     defer c.freeValue(ctx, data_val);
     var argv = [_]c.Value{ sock, data_val };
-    _ = c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv);
+    freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv));
 }
 
 /// Single reservation chokepoint for every WS writer. Reserves the frame's

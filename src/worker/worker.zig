@@ -36,6 +36,33 @@ const Slot = struct {
     js_obj: ?qjs.Value = null, // dup'd Worker instance (for onmessage lookup)
 };
 var slots: [MAX_WORKERS]Slot = @splat(.{});
+var slot_gens: [MAX_WORKERS]u32 = @splat(1);
+
+const WorkerHandle = struct {
+    slot: u16,
+    gen: u32,
+};
+
+fn bumpSlotGen(slot: u16) void {
+    slot_gens[slot] +%= 1;
+    if (slot_gens[slot] == 0) slot_gens[slot] = 1;
+}
+
+fn encodeWorkerOpaque(slot: u16, gen: u32) *anyopaque {
+    const packed_val: usize = (@as(usize, gen) << 8) | @as(usize, slot);
+    return @ptrFromInt(packed_val + 1);
+}
+
+fn decodeWorkerOpaque(ptr: ?*anyopaque) ?WorkerHandle {
+    const p = ptr orelse return null;
+    const raw: usize = @intFromPtr(p);
+    if (raw == 0) return null;
+    const v = raw - 1;
+    const slot = v & 0xFF;
+    const gen: u32 = @truncate(v >> 8);
+    if (slot >= MAX_WORKERS or gen == 0) return null;
+    return .{ .slot = @intCast(slot), .gen = gen };
+}
 
 // ── Worker-thread thread-locals (one worker per thread, set by workerMain) ──
 
@@ -94,18 +121,12 @@ pub fn setup(ctx: ?*qjs.Context) void {
     serialize.setup(ctx);
 }
 
-fn slotFromOpaque(ptr: ?*anyopaque) ?u16 {
-    const p = ptr orelse return null;
-    const v: usize = @intFromPtr(p);
-    if (v == 0 or v > MAX_WORKERS) return null;
-    return @intCast(v - 1);
-}
-
 fn workerFinalizer(rt: ?*qjs.Runtime, val: qjs.Value) callconv(.c) void {
     _ = rt;
     // No ctx in a finalizer: use the non-ctx getOpaque variant.
-    const slot = slotFromOpaque(qjs.getOpaque(val, worker_class_id)) orelse return;
-    terminateSlot(slot);
+    const h = decodeWorkerOpaque(qjs.getOpaque(val, worker_class_id)) orelse return;
+    if (slot_gens[h.slot] != h.gen) return;
+    terminateSlot(h.slot);
 }
 
 // ── Parent-side JS bindings ──
@@ -194,7 +215,7 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
     ensureArmed();
 
     const obj = qjs.newObjectClass(ctx, worker_class_id);
-    qjs.setOpaque(obj, @ptrFromInt(slot + 1));
+    qjs.setOpaque(obj, encodeWorkerOpaque(slot, slot_gens[slot]));
     // FIX: transfer the newObjectClass ref to the slot and hand the caller a
     // dup. The old code dup'd twice and never released the base ref, so the
     // Worker object could never reach refcount 0 and workerFinalizer (the GC
@@ -203,19 +224,20 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
     return qjs.dupValue(ctx, obj);
 }
 
-fn slotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?u16 {
-    return slotFromOpaque(qjs.getOpaque2(ctx, this_val, worker_class_id));
+fn handleFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?WorkerHandle {
+    return decodeWorkerOpaque(qjs.getOpaque2(ctx, this_val, worker_class_id));
 }
 
 fn jsPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
-    const slot = slotFromThis(ctx, this_val) orelse {
+    const h = handleFromThis(ctx, this_val) orelse {
         _ = qjs.throwTypeError(ctx, "postMessage called on invalid Worker");
         return qjs.JS_EXCEPTION;
     };
-    if (slots[slot].state != .alive) {
+    if (slot_gens[h.slot] != h.gen or slots[h.slot].state != .alive) {
         _ = qjs.throwInternalError(ctx, "postMessage on terminated Worker");
         return qjs.JS_EXCEPTION;
     }
+    const slot = h.slot;
     if (argc < 1) {
         _ = qjs.throwTypeError(ctx, "postMessage requires an argument");
         return qjs.JS_EXCEPTION;
@@ -241,8 +263,9 @@ fn jsPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
 fn jsTerminate(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
     _ = argc;
     _ = argv;
-    const slot = slotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
-    terminateSlot(slot);
+    const h = handleFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+    if (slot_gens[h.slot] != h.gen) return qjs.JS_UNDEFINED;
+    terminateSlot(h.slot);
     return qjs.JS_UNDEFINED;
 }
 
@@ -256,6 +279,7 @@ fn allocSlot() ?u16 {
 }
 
 fn freeSlot(slot: u16) void {
+    bumpSlotGen(slot);
     slots[slot] = .{};
 }
 
@@ -266,6 +290,7 @@ fn freeSlot(slot: u16) void {
 fn terminateSlot(slot: u16) void {
     if (slot >= MAX_WORKERS or slots[slot].state != .alive) return;
     slots[slot].state = .free;
+    bumpSlotGen(slot);
     if (slots[slot].port) |*port| {
         port.closeSend();
     }
@@ -349,12 +374,19 @@ pub fn deinit() void {
 }
 
 fn resolveWorkerPath(path: []const u8) ![:0]u8 {
-    // access() handles absolute and relative paths alike; the process
-    // never chdirs, so returning the path as-given is stable.
-    if (fileExists(path)) return gpa.dupeSentinel(u8, path, 0);
+    // Canonicalize to an absolute path immediately so a subsequent
+    // process.chdir() cannot redirect the worker thread to another file.
+    var abs_buf: [perm.max_path]u8 = undefined;
+    if (fileExists(path)) {
+        const abs = perm.canonicalizeInput(path, &abs_buf) catch return error.FileNotFound;
+        return gpa.dupeSentinel(u8, abs, 0);
+    }
     const with_js = try std.fmt.allocPrint(gpa, "{s}.js", .{path});
     defer gpa.free(with_js);
-    if (fileExists(with_js)) return gpa.dupeSentinel(u8, with_js, 0);
+    if (fileExists(with_js)) {
+        const abs = perm.canonicalizeInput(with_js, &abs_buf) catch return error.FileNotFound;
+        return gpa.dupeSentinel(u8, abs, 0);
+    }
     return error.FileNotFound;
 }
 
