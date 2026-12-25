@@ -1265,18 +1265,22 @@ fn setUrlField(ctx: ?*c.Context, this_val: c.Value, field: UrlField, raw_unclean
     if (!ok) return;
 
     const block = parseUrlAbsolute(buf.items) catch return;
+    replaceUrlBlock(ctx, this_val, old, block);
+}
+
+fn replaceUrlBlock(ctx: ?*c.Context, this_val: c.Value, old: *UrlData, new_block: *UrlBlock) void {
     const sp_obj = c.getPropertyStr(ctx, this_val, "searchParams");
     defer c.freeValue(ctx, sp_obj);
-    if (c.getOpaque2(ctx, sp_obj, sp_class_id) != null) {
-        block.sp.block = block;
-        block.retain();
-        c.setOpaque(sp_obj, &block.sp);
-        old.block.release();
-        old.block.release();
-    } else {
-        old.block.release();
+    if (c.getOpaque2(ctx, sp_obj, sp_class_id)) |sp_ptr| {
+        if (sp_ptr == @as(*anyopaque, @ptrCast(&old.block.sp))) {
+            new_block.sp.block = new_block;
+            new_block.retain();
+            c.setOpaque(sp_obj, &new_block.sp);
+            old.block.release();
+        }
     }
-    c.setOpaque(this_val, &block.url);
+    c.setOpaque(this_val, &new_block.url);
+    old.block.release();
 }
 
 fn getHref(ctx: ?*c.Context, this_val: c.Value) callconv(.c) c.Value {
@@ -1333,18 +1337,7 @@ fn setHref(ctx: ?*c.Context, this_val: c.Value, val: c.Value) callconv(.c) c.Val
     defer gpa.free(cleaned);
     const old = extractUrlData(ctx, this_val) orelse return c.throwTypeError(ctx, "Illegal invocation");
     const block = parseUrlAbsolute(cleaned) catch return c.throwTypeError(ctx, "Invalid URL");
-    const sp_obj = c.getPropertyStr(ctx, this_val, "searchParams");
-    defer c.freeValue(ctx, sp_obj);
-    if (c.getOpaque2(ctx, sp_obj, sp_class_id) != null) {
-        block.sp.block = block;
-        block.retain();
-        c.setOpaque(sp_obj, &block.sp);
-        old.block.release();
-        old.block.release();
-    } else {
-        old.block.release();
-    }
-    c.setOpaque(this_val, &block.url);
+    replaceUrlBlock(ctx, this_val, old, block);
     return c.JS_UNDEFINED;
 }
 fn setProtocol(ctx: ?*c.Context, this_val: c.Value, val: c.Value) callconv(.c) c.Value {
@@ -1489,7 +1482,7 @@ fn createUrlJsObject(ctx: ?*c.Context, data: *UrlData) c.Value {
     data.block.sp.block = data.block;
     data.block.retain();
     const sp_obj = createSPJsObject(ctx, &data.block.sp);
-    _ = c.definePropertyValueStr(ctx, obj, "searchParams", sp_obj, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "searchParams", sp_obj, c.PROP_ENUMERABLE);
     return obj;
 }
 

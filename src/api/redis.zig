@@ -25,6 +25,7 @@ const Pipeline = struct {
 
     fn destroy(self: *Pipeline) void {
         self.buf.deinit(gpa);
+        self.pool.release();
         gpa.destroy(self);
     }
 };
@@ -123,10 +124,10 @@ pub fn deinit() void {
     }
 }
 
-fn redisFinalizer(_: ?*c.Runtime, val: c.Value) callconv(.c) void {
+fn redisFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
     const ptr = c.getOpaque(val, redis_class_id) orelse return;
     const pool: *redis_client.Pool = @ptrCast(@alignCast(ptr));
-    pool.destroy();
+    pool.destroyFromFinalizer(rt);
 }
 
 fn pipelineFinalizer(_: ?*c.Runtime, val: c.Value) callconv(.c) void {
@@ -464,6 +465,7 @@ fn jsPipeline(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) cal
         .pipe => return c.throwTypeError(ctx, "cannot nest pipelines"),
     };
     const pipe = gpa.create(Pipeline) catch return c.throwOutOfMemory(ctx);
+    pool.retain();
     pipe.* = .{ .pool = pool };
     const obj = c.newObjectClass(ctx, pipeline_class_id);
     if (c.isException(obj) != 0) {
