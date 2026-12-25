@@ -1,4 +1,4 @@
-.PHONY: build install uninstall fixtures fmt test ci fuzz fuzz-one fuzz-canary cov doctor bench-http
+.PHONY: build install uninstall fixtures fmt test ci fuzz fuzz-one fuzz-canary cov doctor bench-http bench-suite
 
 # Extra flags forwarded to `zig build`, e.g.:
 #   make ci ZIGFLAGS="-Dtarget=x86_64-linux-musl -Dffi=false"
@@ -88,7 +88,7 @@ cov:
 	zig build fuzz:build -Doptimize=ReleaseSafe $(ZIGFLAGS)
 	$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz smoke
 	@for s in 123 124 125 126 127; do \
-		for t in ws_frame http_request semver tls_pem tls_engine utf8 http2_stream permissions limits cron env_file formdata url pg_dsn compression router binary_native text_utils resp2 ts_strip jwt kv queue embed pubsub; do \
+		for t in ws_frame http_request semver tls_pem tls_engine dns_wire utf8 http2_stream permissions limits cron env_file formdata url pg_dsn compression router binary_native text_utils resp2 ts_strip jwt kv queue embed pubsub; do \
 			$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz $$t $$s --events-max=200000 || exit 1; \
 		done; \
 		$(KCOV) --include-path=./src kcov-output ./zig-out/bin/fuzz json_native $$s --events-max=20000 || exit 1; \
@@ -103,6 +103,10 @@ cov:
 # Writes bench/httpbench/results/report.html. Needs oha, hyperfine, deno, bun.
 bench-http: build
 	./bench/httpbench/run.sh $(BENCH_ARGS)
+
+bench-suite: build
+	zig build bench:build -Doptimize=ReleaseFast $(ZIGFLAGS)
+	sh bench/suite/run.sh
 
 # Diagnoses both toolchain traps:
 #   1. cc + macOS 26/27 CLT SDK  -> "unknown architecture arm64e.x1"

@@ -1,4 +1,4 @@
-//! Shared non-blocking BoringSSL engine (TigerStyle DOD).
+//! Shared non-blocking BoringSSL engine (DOD).
 //!
 //! Zero hot-path heap allocations for I/O buffers: all ciphertext and
 //! decrypted plaintext staging lives in a caller-owned `iobuf: [IOBUF_LEN]u8`

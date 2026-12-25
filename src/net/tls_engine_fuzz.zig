@@ -5,7 +5,7 @@ const tls_engine = @import("tls_engine.zig");
 const tls_server = @import("tls_server.zig");
 const tls_client = @import("tls_client.zig");
 
-// Deterministic TigerStyle fuzzer for the BoringSSL engine, server, and client.
+// Deterministic fuzzer for the BoringSSL engine, server, and client.
 // Exercises malformed wire records, fragmented framing, mid-handshake shutdown,
 // wire bit-flips, and PEM/DER init paths under DebugAllocator leak detection.
 

@@ -421,4 +421,17 @@ pub fn build(b: *std.Build) void {
     const install_tests = b.addInstallArtifact(exe_tests, .{ .dest_sub_path = "ff-test" });
     const test_build_step = b.step("test:build", "Build the test binary (no run, for kcov)");
     test_build_step.dependOn(&install_tests.step);
+
+    // ── Native micro-benchmark binary (src/bench_native.zig) ──
+    const bench_exe = b.addExecutable(.{
+        .name = "ff-bench",
+        .root_module = runtimeModule(b, "src/bench_native.zig", target, optimize, libs),
+    });
+    const install_bench = b.addInstallArtifact(bench_exe, .{});
+    const bench_build_step = b.step("bench:build", "Build native benchmark binary");
+    bench_build_step.dependOn(&install_bench.step);
+
+    const bench_run = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run native benchmarks");
+    bench_step.dependOn(&bench_run.step);
 }
