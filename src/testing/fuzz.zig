@@ -99,3 +99,13 @@ pub fn limitRam() void {
     const gib: usize = 1024 * 1024 * 1024;
     std.posix.setrlimit(std.posix.rlimit_resource.AS, .{ .cur = 20 * gib, .max = 20 * gib }) catch {};
 }
+
+test "parseSeed accepts decimal and 40-char git SHA hex" {
+    try std.testing.expectEqual(@as(u64, 12345), try parseSeed("12345"));
+    try std.testing.expectEqual(
+        @as(u64, 0x89abcdef01234567),
+        try parseSeed("0123456789abcdef0123456789abcdef01234567"),
+    );
+    try std.testing.expectError(error.InvalidCharacter, parseSeed("zzzz456789abcdef0123456789abcdef01234567"));
+    try std.testing.expectError(error.InvalidCharacter, parseSeed("not-a-seed"));
+}

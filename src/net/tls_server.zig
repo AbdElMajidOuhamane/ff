@@ -421,3 +421,13 @@ fn pemBlockExceedsCap(pem: []const u8, label: []const u8, start: usize, cap: usi
     }
     return false;
 }
+
+test "pemBlockExceedsCap skips non-matching PEM blocks" {
+    const pem = "-----BEGIN COMMENT-----\nAQID\n-----END COMMENT-----\n" ++
+        "-----BEGIN CERTIFICATE-----\nAQIDBAUG\n-----END CERTIFICATE-----\n";
+    try std.testing.expect(pemBlockExceedsCap(pem, "CERTIFICATE", 0, 2));
+    try std.testing.expect(!pemBlockExceedsCap(pem, "CERTIFICATE", 0, 64));
+    try std.testing.expect(!pemBlockExceedsCap(pem, "MISSING", 0, 1));
+    var ctx: Ctx = .{};
+    flush(&ctx);
+}

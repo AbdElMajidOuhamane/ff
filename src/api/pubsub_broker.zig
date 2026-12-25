@@ -561,4 +561,9 @@ test "PubSubBroker error paths, limits, unsubscribeTopic, and empty payloads" {
 
     for (eps) |ep| broker.unregisterEndpoint(ep);
     broker.verifyInvariants();
+
+    const ep_sub = try broker.registerEndpoint();
+    _ = try broker.subscribe(ep_sub, "cleanup", 0, false);
+    broker.unregisterEndpoint(ep_sub);
+    broker.verifyInvariants();
 }

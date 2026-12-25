@@ -812,3 +812,19 @@ test "stripTypesInPlace handles templates in types, arrow type return, newline t
     try std.testing.expect(std.mem.indexOf(u8, &src, "implements") == null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "class C") != null);
 }
+
+test "stripTypesInPlace skips strings, comments, and templates inside annotations and generics" {
+    var src = (
+        \\type S = "a" | /* c */ `t` // eol
+        \\function g<T extends "x" /* c1 */ // c2
+        \\  | `y`>(a: Map<string /* k */, number>): (x: number) => void {
+        \\  return () => {};
+        \\}
+        \\interface J { a: "v"; /* inner */ // line
+        \\  b: `w`; }
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "function g") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "return () => {};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "interface") == null);
+}

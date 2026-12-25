@@ -41,6 +41,9 @@ const Fuzzers = .{
     .resilience = @import("api/resilience_fuzz.zig"),
     .s3 = @import("api/s3_fuzz.zig"),
     .web_store = @import("api/web_store_fuzz.zig"),
+    .proxy = @import("net/proxy_fuzz.zig"),
+    .imprint = @import("commands/imprint_fuzz.zig"),
+    .sandbox = @import("security/sandbox_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.
