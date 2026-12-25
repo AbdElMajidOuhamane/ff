@@ -889,7 +889,7 @@ const Tree = struct {
             try self.visiting.append(gpa, try gpa.dupe(u8, name));
             // Re-fetch entry every iteration: inserts may realloc the map.
             var i: usize = 0;
-            while (true) {
+            for (0..4096) |_| {
                 const e = self.chosen.getPtr(name) orelse return error.MissingPackage;
                 if (i >= e.deps.items.len) break;
                 const dd = e.deps.items[i];

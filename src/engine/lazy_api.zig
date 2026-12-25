@@ -34,6 +34,8 @@ const queue_api = @import("../api/queue.zig");
 const embed_api = @import("../api/embed.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 const dns_api = @import("../api/dns.zig");
+const toml_native = @import("../api/toml_native.zig");
+const csv_native = @import("../api/csv_native.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -42,7 +44,7 @@ const dns_api = @import("../api/dns.zig");
 // runs `setup(ctx)` once, and returns the real data property. Subsequent
 // accesses have zero overhead.
 
-pub const ApiId = enum(u5) {
+pub const ApiId = enum(u6) {
     sqlite,
     sql,
     ffi,
@@ -74,6 +76,8 @@ pub const ApiId = enum(u5) {
     queue,
     pubsub,
     dns,
+    toml,
+    csv,
 };
 
 const Entry = struct {
@@ -147,16 +151,18 @@ const ENTRIES = [_]Entry{
     .{ .name = "pubsub", .api = .pubsub, .needs_loop = true },
     .{ .name = "BroadcastChannel", .api = .pubsub, .needs_loop = true },
     .{ .name = "dns", .api = .dns, .needs_loop = true },
+    .{ .name = "TOML", .api = .toml, .needs_loop = false },
+    .{ .name = "CSV", .api = .csv, .needs_loop = false },
 };
 
 comptime {
-    // Bitmask fits in u32.
-    assert(@typeInfo(ApiId).@"enum".field_names.len <= 32);
+    // Bitmask fits in u64.
+    assert(@typeInfo(ApiId).@"enum".field_names.len <= 64);
     // Magic index fits in c_int.
     assert(ENTRIES.len <= 128);
 }
 
-var initialized_mask: u32 = 0;
+var initialized_mask: u64 = 0;
 var g_ensure_loop: ?*const fn () void = null;
 var g_setup_fn: ?*const fn (?*qjs.Context, ApiId) void = null;
 
@@ -167,12 +173,12 @@ pub fn reset() void {
 }
 
 pub fn isInitialized(api: ApiId) bool {
-    const bit: u32 = @as(u32, 1) << @backingInt(api);
+    const bit: u64 = @as(u64, 1) << @backingInt(api);
     return (initialized_mask & bit) != 0;
 }
 
 fn markInitialized(api: ApiId) void {
-    const bit: u32 = @as(u32, 1) << @backingInt(api);
+    const bit: u64 = @as(u64, 1) << @backingInt(api);
     initialized_mask |= bit;
 }
 
@@ -213,6 +219,8 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .queue => queue_api.setup(ctx.?),
         .pubsub => pubsub_api.setup(ctx.?),
         .dns => dns_api.setup(ctx.?),
+        .toml => toml_native.setup(ctx.?),
+        .csv => csv_native.setup(ctx.?),
     }
 }
 
@@ -264,7 +272,8 @@ fn lazyGetter(
     magic: c_int,
 ) callconv(.c) qjs.Value {
     assert(ctx != null);
-    assert(magic >= 0 and magic < ENTRIES.len);
+    assert(magic >= 0);
+    assert(magic < ENTRIES.len);
     const entry = ENTRIES[@intCast(magic)];
 
     const global = qjs.getGlobalObject(ctx);
@@ -290,7 +299,8 @@ fn lazySetter(
     magic: c_int,
 ) callconv(.c) qjs.Value {
     assert(ctx != null);
-    assert(magic >= 0 and magic < ENTRIES.len);
+    assert(magic >= 0);
+    assert(magic < ENTRIES.len);
     const entry = ENTRIES[@intCast(magic)];
 
     const atom = qjs.newAtom(ctx, entry.name.ptr);
@@ -355,7 +365,7 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     defer qjs.freeValue(ctx, global);
     installAllWith(ctx, global, testEnsureLoop, testSetupStub);
 
-    try std.testing.expectEqual(@as(u32, 0), initialized_mask);
+    try std.testing.expectEqual(@as(u64, 0), initialized_mask);
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
 
     // 1. Access URL (needs_loop = false): initializes .url only, not .sqlite or .ffi.
