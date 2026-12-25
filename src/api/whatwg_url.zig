@@ -596,6 +596,40 @@ pub const ParsedUrl = struct {
         alloc.free(self.query);
         alloc.free(self.fragment);
     }
+
+    pub fn formatHref(self: *const ParsedUrl, alloc: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, self.scheme);
+        try out.append(alloc, ':');
+        if (self.has_authority) {
+            try out.appendSlice(alloc, "//");
+            if (self.username.len > 0 or self.password.len > 0) {
+                try out.appendSlice(alloc, self.username);
+                if (self.password.len > 0) {
+                    try out.append(alloc, ':');
+                    try out.appendSlice(alloc, self.password);
+                }
+                try out.append(alloc, '@');
+            }
+            try out.appendSlice(alloc, self.host);
+            if (self.port) |p| {
+                var pbuf: [8]u8 = undefined;
+                const pstr = std.fmt.bufPrint(&pbuf, ":{d}", .{p}) catch unreachable;
+                try out.appendSlice(alloc, pstr);
+            }
+        }
+        try out.appendSlice(alloc, self.path);
+        if (self.has_query) {
+            try out.append(alloc, '?');
+            try out.appendSlice(alloc, self.query);
+        }
+        if (self.has_fragment) {
+            try out.append(alloc, '#');
+            try out.appendSlice(alloc, self.fragment);
+        }
+        return try out.toOwnedSlice(alloc);
+    }
 };
 
 fn splitScheme(input: []const u8) ?struct { scheme: []const u8, rest: []const u8 } {
@@ -629,6 +663,10 @@ fn parseAuthority(
         userinfo = auth[0..at];
         hostport = auth[at + 1 ..];
     }
+    var user_owned = false;
+    var pass_owned = false;
+    errdefer if (user_owned) alloc.free(out_user.*);
+    errdefer if (pass_owned) alloc.free(out_pass.*);
     if (userinfo.len > 0) {
         var u_list: std.ArrayList(u8) = .empty;
         errdefer u_list.deinit(alloc);
@@ -641,10 +679,14 @@ fn parseAuthority(
             try percentEncodeAppend(alloc, &u_list, userinfo, .userinfo);
         }
         out_user.* = try u_list.toOwnedSlice(alloc);
+        user_owned = true;
         out_pass.* = try p_list.toOwnedSlice(alloc);
+        pass_owned = true;
     } else {
         out_user.* = try alloc.dupe(u8, "");
+        user_owned = true;
         out_pass.* = try alloc.dupe(u8, "");
+        pass_owned = true;
     }
 
     var host_raw = hostport;
@@ -779,9 +821,12 @@ fn encodeQueryAndFragment(
     var f_list: std.ArrayList(u8) = .empty;
     errdefer f_list.deinit(alloc);
     if (has_f) try percentEncodeAppend(alloc, &f_list, f, .fragment);
+    const query = try q_list.toOwnedSlice(alloc);
+    errdefer alloc.free(query);
+    const fragment = try f_list.toOwnedSlice(alloc);
     return .{
-        .query = try q_list.toOwnedSlice(alloc),
-        .fragment = try f_list.toOwnedSlice(alloc),
+        .query = query,
+        .fragment = fragment,
     };
 }
 
@@ -1094,17 +1139,29 @@ fn parseRelativeWithBase(alloc: std.mem.Allocator, input: []const u8, base: *con
         var f_list: std.ArrayList(u8) = .empty;
         errdefer f_list.deinit(alloc);
         if (input.len > 0) try percentEncodeAppend(alloc, &f_list, input[1..], .fragment);
+        const scheme = try alloc.dupe(u8, base.scheme);
+        errdefer alloc.free(scheme);
+        const username = try alloc.dupe(u8, base.username);
+        errdefer alloc.free(username);
+        const password = try alloc.dupe(u8, base.password);
+        errdefer alloc.free(password);
+        const host = try alloc.dupe(u8, base.host);
+        errdefer alloc.free(host);
+        const path = try alloc.dupe(u8, base.path);
+        errdefer alloc.free(path);
+        const query = try alloc.dupe(u8, base.query);
+        errdefer alloc.free(query);
         return .{
-            .scheme = try alloc.dupe(u8, base.scheme),
-            .username = try alloc.dupe(u8, base.username),
-            .password = try alloc.dupe(u8, base.password),
+            .scheme = scheme,
+            .username = username,
+            .password = password,
             .has_authority = base.has_authority,
-            .host = try alloc.dupe(u8, base.host),
+            .host = host,
             .port = base.port,
             .opaque_path = base.opaque_path,
-            .path = try alloc.dupe(u8, base.path),
+            .path = path,
             .has_query = base.has_query,
-            .query = try alloc.dupe(u8, base.query),
+            .query = query,
             .has_fragment = input.len > 0,
             .fragment = try f_list.toOwnedSlice(alloc),
         };
@@ -1377,4 +1434,35 @@ test "whatwg_url FailingAllocator OOM cleanup" {
         _ = parse(aa, "//u:p@h:80/a?q=1#f", "http://base/x") catch {};
         _ = parse(aa, "#frag", "http://base/x") catch {};
     }
+
+    // Direct allocator sweep (no arena) to cover errdefer cleanup paths and formatHref.
+    const urls = [_]struct { input: []const u8, base: ?[]const u8 }{
+        .{ .input = "http://user:pass@example.com:8080/p?q=1&r=2#frag", .base = null },
+        .{ .input = "http://example.com", .base = null },
+        .{ .input = "#onlyfrag", .base = "http://example.com/base/path" },
+        .{ .input = "custom://u:p@host/p?a=1#b", .base = null },
+        .{ .input = "file:///tmp/a?q=1#h", .base = null },
+    };
+    for (urls) |tc| {
+        var ok = try parse(std.testing.allocator, tc.input, tc.base);
+        defer ok.deinit(std.testing.allocator);
+        const href = try ok.formatHref(std.testing.allocator);
+        defer std.testing.allocator.free(href);
+        try std.testing.expect(href.len > 0);
+
+        for (0..24) |fail_idx| {
+            var fa_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+            const fa = fa_state.allocator();
+            if (parse(fa, tc.input, tc.base)) |u_ok| {
+                var u = u_ok;
+                defer u.deinit(fa);
+                if (u.formatHref(fa)) |h| fa.free(h) else |_| {}
+            } else |_| {}
+        }
+    }
+    var subdelim = try parse(std.testing.allocator, "http://example.com/a?x=$%&+,#f", null);
+    defer subdelim.deinit(std.testing.allocator);
+    const sub_href = try subdelim.formatHref(std.testing.allocator);
+    defer std.testing.allocator.free(sub_href);
+    try std.testing.expect(std.mem.indexOf(u8, sub_href, "$%&+,") != null);
 }

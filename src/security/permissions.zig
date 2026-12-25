@@ -308,6 +308,10 @@ pub const Config = struct {
         return self.ffi;
     }
 
+    pub fn isRunScoped(self: *const Config) bool {
+        return self.run == .scoped;
+    }
+
     /// Cold path. All returned memory is owned by `alloc` (use an arena).
     pub fn parse(alloc: std.mem.Allocator, args: []const []const u8) !Config {
         var read_list: std.ArrayList(PathScope) = .empty;
@@ -1469,6 +1473,32 @@ test "Config.isAllowed and Config.revoke across all categories" {
     try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("2130706433", 8080));
     try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("0x7f000001", 8080));
     try std.testing.expectEqual(Decision.denied, net_cfg.checkNet("0:0:0:0:0:0:0:1", 8080));
+
+    // Additional coverage: global(), refreshCwd(), relative canonicalizeInput,
+    // deny_net IP matching, legacy 2/3-part IPv4, non-v4-mapped IPv6, and localhost lookup.
+    _ = global();
+    refreshCwd();
+    const rel_canon = try canonicalizeInput("./Makefile", &cbuf);
+    try std.testing.expect(std.mem.endsWith(u8, rel_canon, "/Makefile"));
+
+    const priv_cfg = try Config.parse(arena.allocator(), &.{ "--allow-net", "--deny-private-net", "--deny-net=203.0.113.10,2001:db8::1" });
+    try std.testing.expectEqual(Decision.denied, priv_cfg.checkResolvedIp(try std.Io.net.IpAddress.parse("203.0.113.10", 443)));
+    try std.testing.expectEqual(Decision.denied, priv_cfg.checkResolvedIp(try std.Io.net.IpAddress.parse("2001:db8::1", 443)));
+    try std.testing.expectEqual(Decision.allowed, priv_cfg.checkResolvedIp(try std.Io.net.IpAddress.parse("93.184.216.34", 443)));
+    // Check legacy 2-part and 3-part IPv4 forms against deny-net / deny-private-net.
+    _ = priv_cfg.checkNet("127.1", 80);
+    _ = priv_cfg.checkNet("127.0.1", 80);
+    try std.testing.expectEqual(Decision.denied, priv_cfg.checkResolvedIp(try std.Io.net.IpAddress.parse("fc00::1", 80)));
+    try std.testing.expectEqual(Decision.allowed, priv_cfg.checkNet("2001:db8::2", 80));
+    try std.testing.expectEqual(Decision.denied, priv_cfg.checkHostNotPrivate("localhost", 80));
+    try std.testing.expectError(error.PermissionDenied, priv_cfg.resolveAndCheckHost("localhost", 80));
+    const allow_all_net = try Config.parse(arena.allocator(), &.{"--allow-net"});
+    _ = allow_all_net.resolveAndCheckHost("localhost", 80) catch {};
+    try std.testing.expectEqual(Decision.denied, priv_cfg.checkHostNotPrivate("nonexistent.invalid", 80));
+    const deny_only_cfg = try Config.parse(arena.allocator(), &.{ "--allow-net", "--deny-net=1.2.3.4" });
+    try std.testing.expectEqual(Decision.allowed, deny_only_cfg.checkHostNotPrivate("nonexistent.invalid", 80));
+    const no_net_cfg = Config{};
+    try std.testing.expectEqual(Decision.denied, no_net_cfg.checkNet("example.com", 80));
     try std.testing.expect(isPrivateIpv4(.{ 192, 0, 2, 1 }));
     try std.testing.expect(isPrivateIpv4(.{ 198, 51, 100, 1 }));
     try std.testing.expect(isPrivateIpv4(.{ 203, 0, 113, 1 }));

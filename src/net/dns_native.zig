@@ -16,6 +16,7 @@ const xev = @import("xev");
 const c = @import("../c.zig").c;
 const engine = @import("../engine/engine.zig");
 const dns_wire = @import("dns_wire.zig");
+const perm = @import("../security/permissions.zig");
 
 pub const MAX_QUERIES: usize = 64;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
@@ -207,6 +208,32 @@ fn releaseSlot(slot: u16) void {
     checkPoolInvariants();
 }
 
+fn ipAddrEql(a: std.Io.net.IpAddress, b: std.Io.net.IpAddress) bool {
+    if (a.getPort() != b.getPort()) return false;
+    return switch (a) {
+        .ip4 => |x| switch (b) {
+            .ip4 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
+            .ip6 => false,
+        },
+        .ip6 => |x| switch (b) {
+            .ip4 => false,
+            .ip6 => |y| std.mem.eql(u8, &x.bytes, &y.bytes),
+        },
+    };
+}
+
+fn isServerPermitted(addr: std.Io.net.IpAddress) bool {
+    var ip_buf: [64]u8 = undefined;
+    const ip_str = switch (addr) {
+        .ip4 => |a| dns_wire.formatIp4(a.bytes, ip_buf[0..16]),
+        .ip6 => |a| dns_wire.formatIp6(a.bytes, &ip_buf),
+    };
+    const policy = perm.global();
+    if (policy.checkNet(ip_str, addr.getPort()) != .allowed) return false;
+    if (policy.needsIpValidation() and policy.checkResolvedIp(addr) != .allowed) return false;
+    return true;
+}
+
 fn maybeFinalize(slot: u16) void {
     std.debug.assert(slot < MAX_QUERIES);
     const f = flags[slot];
@@ -214,38 +241,50 @@ fn maybeFinalize(slot: u16) void {
 
     if (extra_flags[slot].failover_pending and !f.settled) {
         extra_flags[slot].failover_pending = false;
-        if (engine.getEventLoop()) |l| {
-            const qid = nextQueryId();
-            query_ids[slot] = qid;
-            std.mem.writeInt(u16, tx_bufs[slot][2..4], qid, .big);
-            servers[slot] = cached_ns[ns_idxs[slot]];
-            flags[slot] = .{};
-            stray_counts[slot] = 0;
-            tx_offs[slot] = 0;
-            rx_lens[slot] = 0;
-            tcp_wants[slot] = 0;
-            gens[slot] +%= 1;
-            if (gens[slot] == 0) gens[slot] = 1;
-            io_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
-            timer_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
-            close_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
-
-            flags[slot].timer_armed = true;
-            timers[slot].run(&l.loop, &timer_comps[slot], timeout_ms_arr[slot], SlotCtx, &timer_ctx[slot], timerCb);
-            if (extra_flags[slot].force_tcp) {
-                startTcp(slot, l) catch |err| {
-                    settleError(slot, "ENETERR", @errorName(err));
-                    beginClose(slot);
-                };
-            } else {
-                startUdp(slot, l) catch |err| {
-                    settleError(slot, "ENETERR", @errorName(err));
-                    beginClose(slot);
-                };
+        var chosen: ?std.Io.net.IpAddress = null;
+        while (ns_idxs[slot] < cached_ns_len) : (ns_idxs[slot] += 1) {
+            const cand = cached_ns[ns_idxs[slot]];
+            if (isServerPermitted(cand)) {
+                chosen = cand;
+                break;
             }
-            return;
         }
-        settleError(slot, "ENETERR", "event loop unavailable");
+        if (chosen) |next_ns| {
+            if (engine.getEventLoop()) |l| {
+                const qid = nextQueryId();
+                query_ids[slot] = qid;
+                std.mem.writeInt(u16, tx_bufs[slot][2..4], qid, .big);
+                servers[slot] = next_ns;
+                flags[slot] = .{};
+                stray_counts[slot] = 0;
+                tx_offs[slot] = 0;
+                rx_lens[slot] = 0;
+                tcp_wants[slot] = 0;
+                gens[slot] +%= 1;
+                if (gens[slot] == 0) gens[slot] = 1;
+                io_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
+                timer_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
+                close_ctx[slot] = .{ .slot = slot, .gen = gens[slot] };
+
+                flags[slot].timer_armed = true;
+                timers[slot].run(&l.loop, &timer_comps[slot], timeout_ms_arr[slot], SlotCtx, &timer_ctx[slot], timerCb);
+                if (extra_flags[slot].force_tcp) {
+                    startTcp(slot, l) catch |err| {
+                        settleError(slot, "ENETERR", @errorName(err));
+                        beginClose(slot);
+                    };
+                } else {
+                    startUdp(slot, l) catch |err| {
+                        settleError(slot, "ENETERR", @errorName(err));
+                        beginClose(slot);
+                    };
+                }
+                return;
+            }
+            settleError(slot, "ENETERR", "event loop unavailable");
+        } else {
+            settleError(slot, "ETIMEOUT", "DNS query timed out");
+        }
     }
 
     if (g_ctx) |ctx| {
@@ -433,7 +472,6 @@ fn udpReadCb(
 ) xev.CallbackAction {
     _ = comp;
     _ = udp_s;
-    _ = addr;
     _ = sock;
     _ = buf;
     const sc = ud orelse return .disarm;
@@ -451,6 +489,25 @@ fn udpReadCb(
         beginClose(slot);
         return .disarm;
     };
+    if (!ipAddrEql(addr, servers[slot])) {
+        if (stray_counts[slot] < 4) {
+            stray_counts[slot] += 1;
+            flags[slot].io_armed = true;
+            udp_socks[slot].read(
+                l,
+                &io_comps[slot],
+                &udp_states[slot],
+                .{ .slice = &rx_bufs[slot] },
+                SlotCtx,
+                &io_ctx[slot],
+                udpReadCb,
+            );
+            return .disarm;
+        }
+        settleError(slot, "EBADRESP", "DNS response from unexpected source");
+        beginClose(slot);
+        return .disarm;
+    }
     handleDnsPacket(slot, l, rx_bufs[slot][0..n], true);
     return .disarm;
 }
@@ -603,14 +660,22 @@ fn handleDnsPacket(slot: u16, l: *xev.Loop, pkt: []const u8, from_udp: bool) voi
     std.debug.assert(slot < MAX_QUERIES);
     var recs: [dns_wire.MAX_RECORDS]dns_wire.Record = undefined;
     var str_pool: [4096]u8 = undefined;
+    var qname_buf: [dns_wire.MAX_NAME_LEN + 1]u8 = undefined;
+    const expected_qname: ?[]const u8 = blk: {
+        if (tx_lens[slot] < 14) break :blk null;
+        const qpkt = tx_bufs[slot][2..tx_lens[slot]];
+        const qn = dns_wire.decodeName(qpkt, 12, &qname_buf) catch break :blk null;
+        break :blk qn.name;
+    };
     const parsed = dns_wire.parseResponse(
         pkt,
         query_ids[slot],
         qtypes[slot],
+        expected_qname,
         &recs,
         &str_pool,
     ) catch |err| {
-        if (from_udp and err == error.IdMismatch and stray_counts[slot] < 4) {
+        if (from_udp and (err == error.IdMismatch or err == error.QuestionMismatch) and stray_counts[slot] < 4) {
             stray_counts[slot] += 1;
             flags[slot].io_armed = true;
             udp_socks[slot].read(

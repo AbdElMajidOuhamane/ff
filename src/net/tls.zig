@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const http = std.http;
 const proxy_mod = @import("proxy.zig");
+const safe_open = @import("../security/safe_open.zig");
 // ============================================================
 // Outbound TLS transport — DOD / SoA connection slot pool.
 //
@@ -83,6 +84,7 @@ var client_initialized = false;
 /// Optional client CA file (PEM) loaded into the shared HTTP client's CA
 /// bundle at init(). Set by start.zig (--cert) or via FF_CA_FILE/FF_CERT env.
 pub var ca_file: ?[]const u8 = null;
+var ca_pem_bytes: ?[]u8 = null;
 
 // ---- Proxy configuration ----
 // initProxies() populates http_client.http_proxy / https_proxy from the
@@ -132,12 +134,15 @@ pub fn init() void {
         applyCaFile(&http_client, path);
         if (direct_initialized) applyCaFile(&direct_client, path);
     }
+    if (ca_pem_bytes) |pem| {
+        applyCaPemBytes(&http_client, pem);
+        if (direct_initialized) applyCaPemBytes(&direct_client, pem);
+    }
     client_initialized = true;
 }
 
 /// Register a CA PEM file path and load it into any already-initialized HTTP
-/// clients. Safe to call both before `init()` (CLI `--ca`) and after `init()`
-/// (JS `http.serve({ tls: { cert } })`).
+/// clients. Safe to call both before `init()` (CLI `--ca`) and after `init()`.
 pub fn addCaFile(path: []const u8) void {
     if (ca_file == null) {
         ca_file = std.heap.page_allocator.dupe(u8, path) catch null;
@@ -145,6 +150,17 @@ pub fn addCaFile(path: []const u8) void {
     if (client_initialized) {
         applyCaFile(&http_client, path);
         if (direct_initialized) applyCaFile(&direct_client, path);
+    }
+}
+
+/// Register already-validated PEM CA bytes so later outbound TLS init never
+/// re-opens a saved caller path after chdir or permission revocation.
+pub fn addCaPem(pem: []const u8) void {
+    if (ca_pem_bytes) |old| std.heap.page_allocator.free(old);
+    ca_pem_bytes = std.heap.page_allocator.dupe(u8, pem) catch null;
+    if (client_initialized) {
+        applyCaPemBytes(&http_client, pem);
+        if (direct_initialized) applyCaPemBytes(&direct_client, pem);
     }
 }
 
@@ -162,11 +178,32 @@ const SubjectAdapter = struct {
     }
 };
 
-/// Load a PEM CA bundle into one client. `path` is borrowed (argv/env
-/// memory); the cert data is copied into the client's bundle.
-/// Parameter is `target`, not `client`: Zig forbids shadowing the
-/// container-level `pub fn client()`.
-fn applyCaFile(target: *http.Client, path: []const u8) void {
+const MAX_CA_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+fn addCertsFromPemBytes(cb: *CertBundle, alloc: std.mem.Allocator, pem_bytes: []const u8, now_sec: i64) !void {
+    const b64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const begin_marker = "-----BEGIN CERTIFICATE-----";
+    const end_marker = "-----END CERTIFICATE-----";
+
+    var start_index: usize = 0;
+    for (0..pem_bytes.len + 1) |_| {
+        const begin_pos = std.mem.findPos(u8, pem_bytes, start_index, begin_marker) orelse break;
+        const cert_start = begin_pos + begin_marker.len;
+        const cert_end = std.mem.findPos(u8, pem_bytes, cert_start, end_marker) orelse
+            return error.MissingEndCertificateMarker;
+        start_index = cert_end + end_marker.len;
+        const encoded_cert = std.mem.trim(u8, pem_bytes[cert_start..cert_end], " \t\r\n");
+        const upper_len = b64.calcSizeUpperBound(encoded_cert.len);
+        try cb.bytes.ensureUnusedCapacity(alloc, upper_len);
+        const decoded_start = std.math.cast(u32, cb.bytes.items.len) orelse
+            return error.CertificateAuthorityBundleTooBig;
+        const dest_buf = cb.bytes.allocatedSlice()[decoded_start..];
+        cb.bytes.items.len += try b64.decode(dest_buf, encoded_cert);
+        try cb.parseCert(alloc, decoded_start, now_sec);
+    }
+}
+
+fn applyCaPemBytes(target: *http.Client, pem: []const u8) void {
     target.ca_bundle_lock.lock(target.io) catch return;
     defer target.ca_bundle_lock.unlock(target.io);
     // Populate system roots and set `target.now` BEFORE adding custom certs;
@@ -182,42 +219,36 @@ fn applyCaFile(target: *http.Client, path: []const u8) void {
 
     // Parse into a temporary bundle first so we can evict any colliding
     // Subject (e.g. a stale `CN=localhost` in macOS System.keychain) before
-    // calling addCertsFromFile on `target.ca_bundle` (whose parseCert keeps
-    // the first cert per Subject and silently drops later duplicates).
+    // inserting into `target.ca_bundle` (whose parseCert keeps the first cert
+    // per Subject and silently drops later duplicates).
     var tmp: CertBundle = .empty;
     defer tmp.deinit(target.allocator);
-    {
-        var file = std.Io.Dir.cwd().openFile(target.io, path, .{}) catch {
-            std.debug.print("[tls] CA file: could not open '{s}'\n", .{path});
-            return;
-        };
-        defer file.close(target.io);
-        var file_reader = file.reader(target.io, &.{});
-        tmp.addCertsFromFile(
-            target.allocator,
-            &file_reader,
-            now.toSeconds(),
-        ) catch |e| {
-            std.debug.print("[tls] CA file: load failed ({s})\n", .{@errorName(e)});
-            return;
-        };
-    }
+    addCertsFromPemBytes(&tmp, target.allocator, pem, now.toSeconds()) catch |e| {
+        std.debug.print("[tls] CA file: load failed ({s})\n", .{@errorName(e)});
+        return;
+    };
     var it = tmp.map.keyIterator();
     while (it.next()) |k| {
         const subj = tmp.bytes.items[k.start..k.end];
         _ = target.ca_bundle.map.removeAdapted(subj, SubjectAdapter{ .cb = &target.ca_bundle });
     }
 
-    var file = std.Io.Dir.cwd().openFile(target.io, path, .{}) catch return;
-    defer file.close(target.io);
-    var file_reader = file.reader(target.io, &.{});
-    target.ca_bundle.addCertsFromFile(
-        target.allocator,
-        &file_reader,
-        now.toSeconds(),
-    ) catch |e| {
+    addCertsFromPemBytes(&target.ca_bundle, target.allocator, pem, now.toSeconds()) catch |e| {
         std.debug.print("[tls] CA file: load failed ({s})\n", .{@errorName(e)});
     };
+}
+
+/// Load a PEM CA bundle into one client using a single pinned read so the
+/// subject-eviction pass and bundle insert always operate on identical bytes.
+/// Parameter is `target`, not `client`: Zig forbids shadowing the
+/// container-level `pub fn client()`.
+fn applyCaFile(target: *http.Client, path: []const u8) void {
+    const pem = safe_open.readFilePinned(target.allocator, path, MAX_CA_FILE_BYTES) catch {
+        std.debug.print("[tls] CA file: could not open '{s}'\n", .{path});
+        return;
+    };
+    defer target.allocator.free(pem);
+    applyCaPemBytes(target, pem);
 }
 
 fn initProxies() void {

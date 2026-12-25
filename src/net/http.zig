@@ -10,6 +10,7 @@ const fetch_api = @import("../api/fetch.zig");
 const process_api = @import("../api/process.zig");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 pub const server_running = &http_native.server_running;
 
@@ -63,8 +64,7 @@ fn dupeJsString(ctx: ?*c.Context, val: c.Value) ?[]u8 {
 /// Caller frees the result unless it is the same pointer as `owned`.
 fn resolvePem(owned: []u8) ?[]u8 {
     if (std.mem.startsWith(u8, owned, "-----BEGIN ")) return owned;
-    const io = tls.client().io;
-    return std.Io.Dir.cwd().readFileAlloc(io, owned, std.heap.page_allocator, .limited(512 * 1024)) catch {
+    return safe_open.readFilePinned(std.heap.page_allocator, owned, 512 * 1024) catch {
         std.debug.print("[https] could not read TLS file '{s}'\n", .{owned});
         return null;
     };
@@ -143,7 +143,7 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
     // fetch/wss client trust it (same as --cert). Process-lifetime by design.
     // (Skipped for inline PEM content.)
     if (cert_pem.ptr != cert_str.ptr) {
-        tls.addCaFile(cert_str);
+        tls.addCaPem(cert_pem);
     }
 
     http_native.enableTls();

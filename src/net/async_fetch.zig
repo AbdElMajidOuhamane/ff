@@ -8,6 +8,7 @@ const headers_mod = @import("../types/headers.zig");
 const builtin = @import("builtin");
 const microtasks = @import("../event/microtasks.zig");
 const perm = @import("../security/permissions.zig");
+const whatwg_url = @import("../api/whatwg_url.zig");
 
 var job_counter: counting.CountingAllocator = .{ .base = std.heap.smp_allocator };
 const gpa = if (builtin.mode == .debug)
@@ -416,39 +417,16 @@ pub fn abortSlot(ctx: ?*c.Context, s: usize, gen: u16, reason: c.Value) void {
     freeResolvers(s);
 }
 fn resolveRedirectInto(out: []u8, current_url: []const u8, loc: []const u8) ?[]const u8 {
-    const scheme_sep = std.mem.indexOf(u8, current_url, "://") orelse return null;
-    const auth_start = scheme_sep + 3;
-    const auth_end = std.mem.indexOfScalarPos(u8, current_url, auth_start, '/') orelse current_url.len;
-    if (std.mem.startsWith(u8, loc, "http://") or std.mem.startsWith(u8, loc, "https://")) {
-        if (loc.len > out.len) return null;
-        @memcpy(out[0..loc.len], loc);
-        return out[0..loc.len];
-    }
-    if (std.mem.startsWith(u8, loc, "//")) {
-        const n = scheme_sep + 1;
-        if (n + loc.len > out.len) return null;
-        @memcpy(out[n..][0..loc.len], loc);
-        return out[0 .. n + loc.len];
-    }
-    if (loc.len > 0 and loc[0] == '/') {
-        if (auth_end + loc.len > out.len) return null;
-        @memcpy(out[0..auth_end], current_url[0..auth_end]);
-        @memcpy(out[auth_end..][0..loc.len], loc);
-        return out[0 .. auth_end + loc.len];
-    }
-    const path = current_url[auth_end..];
-    const q = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
-    const dir_end = std.mem.lastIndexOfScalar(u8, path[0..q], '/') orelse 0;
-    if (auth_end + dir_end + 1 + loc.len > out.len) return null;
-    // FIX: join at auth_end, not auth_start. Writing the directory at
-    // auth_start overwrote the authority ("http://a.com/x/y" + "z" became
-    // "http:///x/z"), so every relative Location failed as an invalid URL.
-    var n: usize = auth_end;
-    @memcpy(out[0..auth_end], current_url[0..auth_end]);
-    @memcpy(out[n..][0 .. dir_end + 1], path[0 .. dir_end + 1]);
-    n += dir_end + 1;
-    @memcpy(out[n..][0..loc.len], loc);
-    return out[0..n];
+    var parsed = whatwg_url.parse(std.heap.smp_allocator, loc, current_url) catch return null;
+    defer parsed.deinit(std.heap.smp_allocator);
+    if (!std.ascii.eqlIgnoreCase(parsed.scheme, "http") and
+        !std.ascii.eqlIgnoreCase(parsed.scheme, "https")) return null;
+    if (parsed.host.len == 0) return null;
+    const href = parsed.formatHref(std.heap.smp_allocator) catch return null;
+    defer std.heap.smp_allocator.free(href);
+    if (href.len > out.len) return null;
+    @memcpy(out[0..href.len], href);
+    return out[0..href.len];
 }
 
 /// Headers that carry caller credentials. Stripped once a redirect leaves the
@@ -606,7 +584,7 @@ fn runJob(slot_id: u16) void {
         var tunnel_conn: ?*http.Client.Connection = null;
         if (protocol == .tls) {
             if (tls.httpsProxyFor(hop_host.bytes, hop_port)) |proxy| {
-                tunnel_conn = tls_tunnel.connect(req_client, proxy, hop_host, hop_port) catch |err| {
+                tunnel_conn = tls_tunnel.connect(req_client, proxy, hop_host, hop_port, validated_addr) catch |err| {
                     if (builtin.mode == .debug) std.debug.print("[fetch] tunnel failed: {s} url={s}\n", .{ @errorName(err), current_url });
                     failSlot(s, "Network error");
                     return;
@@ -631,6 +609,9 @@ fn runJob(slot_id: u16) void {
                     failSlot(s, "Network error");
                     return;
                 };
+            } else if (std.Io.net.IpAddress.parse(hop_host.bytes, 0)) |_| {} else |_| {
+                failSlot(s, "PermissionDenied: plain HTTP proxy disallowed for hostname when IP validation is enabled");
+                return;
             }
         }
         var req = req_client.request(current_method, current_uri, .{
@@ -1120,4 +1101,28 @@ fn completeJob(ctx: ?*c.Context, s: usize) void {
     results[s] = null;
     errs[s] = null;
     releaseSlot(s);
+}
+
+test "resolveRedirectInto handles pathless bases, protocol-relative, relative, and backslash authority" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/x",
+        resolveRedirectInto(&buf, "http://127.0.0.1:8080", "x").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/x",
+        resolveRedirectInto(&buf, "http://127.0.0.1:8080?a=1", "x").?,
+    );
+    try std.testing.expectEqualStrings(
+        "https://other.com/c",
+        resolveRedirectInto(&buf, "https://example.com/a/b", "//other.com/c").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://example.com/a/c",
+        resolveRedirectInto(&buf, "http://example.com/a/b", "c").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://allowed.com/@127.0.0.1/",
+        resolveRedirectInto(&buf, "http://example.com/", "http://allowed.com\\@127.0.0.1/").?,
+    );
 }
