@@ -7,6 +7,7 @@
 //! Allocation happens only when JS values are created at settlement time.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const xev = @import("xev");
 const c = @import("../c.zig").c;
 const engine = @import("../engine/engine.zig");
@@ -23,6 +24,13 @@ const Flags = packed struct(u8) {
     recv_drained: bool = false,
     _pad: u3 = 0,
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Flags) == 1);
+    std.debug.assert(MAX_SOCKS > 0);
+    std.debug.assert(MAX_SEND_OPS > 0);
+    std.debug.assert(MAX_DATAGRAM == 65507);
+}
 
 /// Identity of an in-flight operation: which socket slot it belongs to and
 /// which incarnation of that slot (generation). Late or crossed callbacks
@@ -85,6 +93,20 @@ pub const SockAddr = struct {
     }
 };
 
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!pool_ready) return;
+    std.debug.assert(free_len <= MAX_SOCKS);
+    var seen: [MAX_SOCKS]bool = @splat(false);
+    for (free_list[0..free_len]) |slot| {
+        std.debug.assert(slot < MAX_SOCKS);
+        std.debug.assert(!seen[slot]);
+        std.debug.assert(!flags[slot].open);
+        std.debug.assert(!flags[slot].closing);
+        seen[slot] = true;
+    }
+}
+
 /// One-time slot-pool init. Idempotent; builds the free list exactly once
 /// so exhausting the pool can never silently re-issue live slots.
 pub fn init() void {
@@ -96,6 +118,7 @@ pub fn init() void {
         free_list[free_len] = @intCast(i);
         free_len += 1;
     }
+    checkPoolInvariants();
 }
 
 // ── slot lifecycle ──────────────────────────────────────────────
@@ -112,10 +135,12 @@ pub fn open(inet6: bool) !u16 {
     socks[slot] = xev.UDP.init(addr) catch {
         free_list[free_len] = slot;
         free_len += 1;
+        checkPoolInvariants();
         return error.SystemResources;
     };
     flags[slot] = .{ .open = true };
     peers[slot] = null;
+    checkPoolInvariants();
     return slot;
 }
 
@@ -213,6 +238,7 @@ fn maybeFinalize(slot: u16) void {
         free_list[free_len] = slot;
         free_len += 1;
     }
+    checkPoolInvariants();
 }
 
 fn closeCb(

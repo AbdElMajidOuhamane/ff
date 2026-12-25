@@ -28,6 +28,7 @@ var fds: [MAX_CONN]std.posix.fd_t = undefined;
 var tls_active: [MAX_CONN]bool = @splat(false);
 var free_list: [MAX_CONN]u16 = undefined;
 var free_count: usize = MAX_CONN;
+var pool_inited: bool = false;
 // Async-fetch buildout: workers call attach/detach from their own threads,
 // so the free-list head is guarded by a tiny spinlock (std.atomic.Mutex).
 var pool_lock: std.atomic.Mutex = .unlocked;
@@ -38,15 +39,30 @@ fn poolUnlock() void {
     pool_lock.unlock();
 }
 // ---- O(1) slot allocator ----
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!pool_inited) return;
+    std.debug.assert(free_count <= MAX_CONN);
+    var seen: [MAX_CONN]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_CONN);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_CONN) |i| free_list[i] = @intCast(MAX_CONN - 1 - i);
     free_count = MAX_CONN;
+    pool_inited = true;
+    checkPoolInvariants();
 }
 fn acquireSlot() ?usize {
     if (free_count == 0) return null;
     free_count -= 1;
     const s: usize = free_list[free_count];
     states[s] = .connecting;
+    checkPoolInvariants();
     return s;
 }
 fn releaseSlot(s: usize) void {
@@ -55,6 +71,7 @@ fn releaseSlot(s: usize) void {
     tls_active[s] = false;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 // ============================================================
 // TLS-capable HTTP client (std-backed, shared singleton)

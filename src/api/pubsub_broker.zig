@@ -311,7 +311,8 @@ pub const PubSubBroker = struct {
             if (!matched) continue;
 
             const ep_idx = s.endpoint;
-            assert(ep_idx < MAX_ENDPOINTS and self.endpoints[ep_idx].active);
+            assert(ep_idx < MAX_ENDPOINTS);
+            assert(self.endpoints[ep_idx].active);
             const ep = &self.endpoints[ep_idx];
 
             if (ep.count >= MAX_PENDING_PER_ENDPOINT) {
@@ -416,8 +417,10 @@ pub const PubSubBroker = struct {
             if (!s.active) continue;
             count_subs += 1;
             assert(s.sub_id != 0);
-            assert(s.topic_len > 0 and s.topic_len <= MAX_TOPIC_BYTES);
-            assert(s.endpoint < MAX_ENDPOINTS and self.endpoints[s.endpoint].active);
+            assert(s.topic_len > 0);
+            assert(s.topic_len <= MAX_TOPIC_BYTES);
+            assert(s.endpoint < MAX_ENDPOINTS);
+            assert(self.endpoints[s.endpoint].active);
             assert(s.is_pattern == hasWildcard(s.topicSlice()));
         }
         assert(count_subs == self.sub_count);

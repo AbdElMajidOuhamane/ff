@@ -36,11 +36,15 @@ comptime {
     assert(MAX_CONSUMERS_PER_QUEUE > 0);
     assert(MAX_CONCURRENCY > 0);
     assert(MAX_LIST_LIMIT > 0);
-    assert(MIN_POLL_INTERVAL_MS <= DEFAULT_POLL_INTERVAL_MS and DEFAULT_POLL_INTERVAL_MS <= MAX_POLL_INTERVAL_MS);
+    assert(MIN_POLL_INTERVAL_MS <= DEFAULT_POLL_INTERVAL_MS);
+    assert(DEFAULT_POLL_INTERVAL_MS <= MAX_POLL_INTERVAL_MS);
     assert(DEFAULT_MAX_RETRIES <= MAX_RETRIES_HARD);
-    assert(DEFAULT_BASE_BACKOFF_MS >= 1 and DEFAULT_BASE_BACKOFF_MS <= MAX_BASE_BACKOFF_MS);
-    assert(DEFAULT_MAX_BACKOFF_MS >= DEFAULT_BASE_BACKOFF_MS and DEFAULT_MAX_BACKOFF_MS <= MAX_MAX_BACKOFF_MS);
-    assert(MIN_VISIBILITY_TIMEOUT_MS <= DEFAULT_VISIBILITY_TIMEOUT_MS and DEFAULT_VISIBILITY_TIMEOUT_MS <= MAX_VISIBILITY_TIMEOUT_MS);
+    assert(DEFAULT_BASE_BACKOFF_MS >= 1);
+    assert(DEFAULT_BASE_BACKOFF_MS <= MAX_BASE_BACKOFF_MS);
+    assert(DEFAULT_MAX_BACKOFF_MS >= DEFAULT_BASE_BACKOFF_MS);
+    assert(DEFAULT_MAX_BACKOFF_MS <= MAX_MAX_BACKOFF_MS);
+    assert(MIN_VISIBILITY_TIMEOUT_MS <= DEFAULT_VISIBILITY_TIMEOUT_MS);
+    assert(DEFAULT_VISIBILITY_TIMEOUT_MS <= MAX_VISIBILITY_TIMEOUT_MS);
 }
 
 // ── Pure Exponential Backoff ─────────────────────────────────────────────
@@ -58,7 +62,8 @@ pub fn computeBackoffMs(attempts: u32, base_ms: u64, max_ms: u64) u64 {
         const prod = std.math.mul(u64, base_ms, mult) catch max_ms;
         break :blk @min(prod, max_ms);
     };
-    assert(out >= base_ms and out <= max_ms);
+    assert(out >= base_ms);
+    assert(out <= max_ms);
     return out;
 }
 
@@ -388,7 +393,7 @@ pub const QueueStore = struct {
         try bindOwnedText(sel, 1, name);
         if (sqlite_c.sqlite3_bind_int64(sel, 2, now_ms) != sqlite_c.SQLITE_OK) return error.BindFailed;
 
-        while (true) {
+        for (0..1_000_000) |_| {
             const rc = sqlite_c.sqlite3_step(sel);
             if (rc == sqlite_c.SQLITE_ROW) {
                 const id = sqlite_c.sqlite3_column_int64(sel, 0);
@@ -400,7 +405,7 @@ pub const QueueStore = struct {
             } else {
                 return error.StepFailed;
             }
-        }
+        } else return error.StepFailed;
 
         var reclaimed: u32 = 0;
         for (expired.items) |item| {
@@ -637,7 +642,7 @@ pub const QueueStore = struct {
         if (name) |n| try bindOwnedText(stmt, 1, n);
 
         var st = QueueStats{};
-        while (true) {
+        for (0..64) |_| {
             const rc = sqlite_c.sqlite3_step(stmt);
             if (rc == sqlite_c.SQLITE_ROW) {
                 const s = colTextSlice(stmt, 0);
@@ -656,7 +661,7 @@ pub const QueueStore = struct {
             } else {
                 return error.StepFailed;
             }
-        }
+        } else return error.StepFailed;
         return st;
     }
 
@@ -690,7 +695,7 @@ pub const QueueStore = struct {
             list.deinit(allocator);
         }
 
-        while (true) {
+        for (0..1_000_000) |_| {
             const rc = sqlite_c.sqlite3_step(stmt);
             if (rc == sqlite_c.SQLITE_ROW) {
                 try list.append(allocator, try rowToJobRecord(allocator, stmt));
@@ -699,7 +704,7 @@ pub const QueueStore = struct {
             } else {
                 return error.StepFailed;
             }
-        }
+        } else return error.StepFailed;
         return try list.toOwnedSlice(allocator);
     }
 

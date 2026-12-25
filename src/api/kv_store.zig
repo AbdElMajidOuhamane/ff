@@ -22,9 +22,12 @@ pub const MAX_RECORD_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB
 pub const COMPACT_MIN_DEAD_BYTES: u64 = 64 * 1024;
 
 comptime {
-    assert(MAX_KEY_BYTES > 0 and MAX_KEY_BYTES <= std.math.maxInt(u16));
-    assert(MAX_VALUE_BYTES > 0 and MAX_VALUE_BYTES < MAX_RECORD_BYTES);
-    assert(MAX_BATCH_OPS > 0 and MAX_BATCH_OPS <= std.math.maxInt(u16));
+    assert(MAX_KEY_BYTES > 0);
+    assert(MAX_KEY_BYTES <= std.math.maxInt(u16));
+    assert(MAX_VALUE_BYTES > 0);
+    assert(MAX_VALUE_BYTES < MAX_RECORD_BYTES);
+    assert(MAX_BATCH_OPS > 0);
+    assert(MAX_BATCH_OPS <= std.math.maxInt(u16));
     assert(MAX_LIST_LIMIT > 0);
     assert(MAX_ENTRIES_DEFAULT <= MAX_ENTRIES_HARD);
     assert(FILE_HEADER_SIZE == 32);
@@ -424,30 +427,33 @@ const FileBackend = struct {
     }
 
     fn syncFd(fd: std.posix.fd_t) !void {
-        while (true) {
+        for (0..64) |_| {
             const rc = std.c.fsync(fd);
             if (rc == 0) return;
             if (std.posix.errno(rc) == .INTR) continue;
             return error.IoFailed;
         }
+        return error.IoFailed;
     }
 
     fn truncateFd(fd: std.posix.fd_t, size: u64) !void {
-        while (true) {
+        for (0..64) |_| {
             const rc = std.c.ftruncate(fd, @intCast(size));
             if (rc == 0) return;
             if (std.posix.errno(rc) == .INTR) continue;
             return error.IoFailed;
         }
+        return error.IoFailed;
     }
 
     fn openRetry(path: [*:0]const u8, flags: std.c.O, mode: std.c.mode_t) !std.posix.fd_t {
-        while (true) {
+        for (0..64) |_| {
             const rc = std.c.open(path, flags, mode);
             if (rc >= 0) return rc;
             if (std.posix.errno(rc) == .INTR) continue;
             return error.OpenFailed;
         }
+        return error.OpenFailed;
     }
 
     fn replaceViaTemp(self: *FileBackend, data: []const u8, sync_mode: SyncMode) !void {
@@ -664,7 +670,8 @@ pub const KvStore = struct {
         version: u64,
         expires_at_ms: i64,
     ) !void {
-        assert(key.len > 0 and key.len <= MAX_KEY_BYTES);
+        assert(key.len > 0);
+        assert(key.len <= MAX_KEY_BYTES);
         assert(value.len <= MAX_VALUE_BYTES);
 
         if (self.findSlot(key)) |existing_idx| {

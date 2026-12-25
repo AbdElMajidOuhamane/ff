@@ -507,7 +507,8 @@ fn parseLiteral(p: *Parser, comptime lit: []const u8, val: c.Value) ?c.Value {
 /// Returns either a zero-copy slice into `p.input` (when no escapes) or
 /// a slice into `p.str_buf.items` (when unescaped).
 fn parseStringSlice(p: *Parser) ?[]const u8 {
-    assert(p.pos < p.input.len and p.input[p.pos] == '"');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '"');
     p.pos += 1;
     const start = p.pos;
 
@@ -782,7 +783,8 @@ fn parseNumber(p: *Parser) ?c.Value {
 }
 
 fn parseArray(p: *Parser) ?c.Value {
-    assert(p.pos < p.input.len and p.input[p.pos] == '[');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '[');
     if (p.depth >= MAX_DEPTH) {
         _ = c.throwRangeError(p.ctx, "JSON.parse: maximum nesting depth exceeded");
         return null;
@@ -802,7 +804,7 @@ fn parseArray(p: *Parser) ?c.Value {
     }
 
     var idx: u32 = 0;
-    while (true) {
+    while (idx <= MAX_CONTAINER_LEN) {
         if (idx >= MAX_CONTAINER_LEN) {
             c.freeValue(p.ctx, arr);
             _ = c.throwRangeError(p.ctx, "JSON.parse: array exceeds maximum length");
@@ -835,10 +837,12 @@ fn parseArray(p: *Parser) ?c.Value {
         }
         p.pos += 1;
     }
+    unreachable;
 }
 
 fn parseObject(p: *Parser) ?c.Value {
-    assert(p.pos < p.input.len and p.input[p.pos] == '{');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '{');
     if (p.depth >= MAX_DEPTH) {
         _ = c.throwRangeError(p.ctx, "JSON.parse: maximum nesting depth exceeded");
         return null;
@@ -857,7 +861,7 @@ fn parseObject(p: *Parser) ?c.Value {
     }
 
     var count: u32 = 0;
-    while (true) {
+    while (count <= MAX_CONTAINER_LEN) {
         if (count >= MAX_CONTAINER_LEN) {
             c.freeValue(p.ctx, obj);
             _ = c.throwRangeError(p.ctx, "JSON.parse: object exceeds maximum property count");
@@ -920,6 +924,7 @@ fn parseObject(p: *Parser) ?c.Value {
         }
         p.pos += 1;
     }
+    unreachable;
 }
 
 // ── JS Global `JSON.stringify` / `JSON.parse` Integration ───────────────────

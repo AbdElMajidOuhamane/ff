@@ -80,11 +80,21 @@ comptime {
 var g_bio_method_lock: std.atomic.Mutex = .unlocked;
 var g_bio_method: ?*bssl.BIO_METHOD = null;
 
+fn checkInvariants(eng: *const Engine) void {
+    std.debug.assert(eng.enc_in_r <= eng.enc_in_w);
+    std.debug.assert(eng.enc_in_w <= ENC_IN_CAP);
+    std.debug.assert(eng.enc_out_r <= eng.enc_out_w);
+    std.debug.assert(eng.enc_out_w <= ENC_OUT_CAP);
+    std.debug.assert(eng.dec_in_r <= eng.dec_in_w);
+    std.debug.assert(eng.dec_in_w <= DEC_IN_CAP);
+}
+
 fn bioWrite(bio: ?*bssl.BIO, data: ?[*]const u8, len: c_int) callconv(.c) c_int {
     const b = bio orelse return -1;
     shim.ff_bio_clear_retry_flags(b);
     const raw = bssl.BIO_get_data(b) orelse return -1;
     const eng: *Engine = @ptrCast(@alignCast(raw));
+    checkInvariants(eng);
     if (len <= 0) return 0;
     const src = data orelse return -1;
     const ulen: usize = @intCast(len);
@@ -97,6 +107,7 @@ fn bioWrite(bio: ?*bssl.BIO, data: ?[*]const u8, len: c_int) callconv(.c) c_int 
     const dst = encOutMut(eng)[eng.enc_out_w..];
     @memcpy(dst[0..n], src[0..n]);
     eng.enc_out_w += @intCast(n);
+    checkInvariants(eng);
     return @intCast(n);
 }
 
@@ -105,6 +116,7 @@ fn bioRead(bio: ?*bssl.BIO, data: ?[*]u8, len: c_int) callconv(.c) c_int {
     shim.ff_bio_clear_retry_flags(b);
     const raw = bssl.BIO_get_data(b) orelse return -1;
     const eng: *Engine = @ptrCast(@alignCast(raw));
+    checkInvariants(eng);
     if (len <= 0) return 0;
     const dst = data orelse return -1;
     const avail = eng.enc_in_w - eng.enc_in_r;
@@ -121,6 +133,7 @@ fn bioRead(bio: ?*bssl.BIO, data: ?[*]u8, len: c_int) callconv(.c) c_int {
         eng.enc_in_r = 0;
         eng.enc_in_w = 0;
     }
+    checkInvariants(eng);
     return @intCast(n);
 }
 
@@ -259,6 +272,8 @@ fn recordFailure(eng: *Engine, ssl: *bssl.SSL, ssl_err: c_int) void {
 /// Advance the BoringSSL handshake and drain decrypted application data into `dec_in`.
 pub fn drive(eng: *Engine) void {
     if (!available) return;
+    checkInvariants(eng);
+    defer checkInvariants(eng);
     const ssl = eng.ssl orelse return;
     if (eng.flags.closed) return;
 
@@ -276,7 +291,8 @@ pub fn drive(eng: *Engine) void {
         }
     }
 
-    while (eng.dec_in_w < DEC_IN_CAP) {
+    var reads: u32 = 0;
+    while (eng.dec_in_w < DEC_IN_CAP and reads < 64) : (reads += 1) {
         const space = DEC_IN_CAP - eng.dec_in_w;
         const dst = decInMut(eng)[eng.dec_in_w..];
         const n = bssl.SSL_read(ssl, @ptrCast(dst), @intCast(space));
@@ -299,12 +315,17 @@ pub fn drive(eng: *Engine) void {
 
 pub fn curState(eng: *const Engine) c_uint {
     if (!available) return 0;
+    checkInvariants(eng);
     var st: c_uint = 0;
     if (eng.dec_in_w > eng.dec_in_r) st |= ST_RECVAPP;
     if (eng.enc_out_w > eng.enc_out_r) st |= ST_SENDREC;
     // Drain decrypted plaintext and staged ciphertext before reporting ST_CLOSED
     // so data followed by close_notify in the same flight is never dropped.
-    if (st != 0) return st;
+    if (st != 0) {
+        if ((st & ST_RECVAPP) != 0) std.debug.assert(eng.dec_in_w > eng.dec_in_r);
+        if ((st & ST_SENDREC) != 0) std.debug.assert(eng.enc_out_w > eng.enc_out_r);
+        return st;
+    }
     if (eng.flags.closed or eng.ssl == null) return ST_CLOSED;
     if (eng.flags.handshake_done) st |= ST_SENDAPP;
     if (eng.enc_in_w < ENC_IN_CAP) st |= ST_RECVREC;
@@ -314,6 +335,8 @@ pub fn curState(eng: *const Engine) c_uint {
 /// Ciphertext landing buffer the kernel may write directly into.
 pub fn recvRecSpace(eng: *Engine) []u8 {
     if (!available or eng.iobuf == null or eng.flags.closed) return &[_]u8{};
+    checkInvariants(eng);
+    defer checkInvariants(eng);
     if (eng.enc_in_w == ENC_IN_CAP and eng.enc_in_r > 0) {
         const rem = eng.enc_in_w - eng.enc_in_r;
         const base = encInMut(eng);
@@ -327,6 +350,7 @@ pub fn recvRecSpace(eng: *Engine) []u8 {
 
 pub fn recvRecAck(eng: *Engine, len: usize) void {
     if (!available or eng.iobuf == null) return;
+    checkInvariants(eng);
     std.debug.assert(eng.enc_in_w + len <= ENC_IN_CAP);
     eng.enc_in_w += @intCast(len);
     drive(eng);
@@ -341,6 +365,7 @@ pub fn sendRecReady(eng: *const Engine) []const u8 {
 
 pub fn sendRecAck(eng: *Engine, len: usize) void {
     if (!available or eng.iobuf == null) return;
+    checkInvariants(eng);
     std.debug.assert(eng.enc_out_r + len <= eng.enc_out_w);
     eng.enc_out_r += @intCast(len);
     if (eng.enc_out_r == eng.enc_out_w) {
@@ -349,6 +374,7 @@ pub fn sendRecAck(eng: *Engine, len: usize) void {
         // Unblock any WANT_WRITE condition once outbound ciphertext drains.
         drive(eng);
     }
+    checkInvariants(eng);
 }
 
 /// Decrypted bytes available to the application.
@@ -360,6 +386,7 @@ pub fn recvAppReady(eng: *const Engine) []const u8 {
 
 pub fn recvAppAck(eng: *Engine, len: usize) void {
     if (!available or eng.iobuf == null) return;
+    checkInvariants(eng);
     std.debug.assert(eng.dec_in_r + len <= eng.dec_in_w);
     eng.dec_in_r += @intCast(len);
     if (eng.dec_in_r == eng.dec_in_w) {
@@ -368,11 +395,14 @@ pub fn recvAppAck(eng: *Engine, len: usize) void {
         // Room freed in dec_in: drain any buffered TLS records.
         drive(eng);
     }
+    checkInvariants(eng);
 }
 
 /// Encrypt as much plaintext `src` as fits in `enc_out`; returns fed count.
 pub fn sendAppFeed(eng: *Engine, src: []const u8) usize {
     if (!available or eng.flags.closed or !eng.flags.handshake_done or src.len == 0) return 0;
+    checkInvariants(eng);
+    defer checkInvariants(eng);
     const ssl = eng.ssl orelse return 0;
     const max_chunk = @min(src.len, @as(usize, std.math.maxInt(c_int)));
     const n = bssl.SSL_write(ssl, @ptrCast(src.ptr), @intCast(max_chunk));

@@ -153,7 +153,7 @@ fn appendFormEncoded(out: *std.ArrayList(u8), raw: []const u8) void {
 fn compareUtf16CodeUnits(a: []const u8, b: []const u8) std.math.Order {
     var ia = std.unicode.Utf8View.initUnchecked(a).iterator();
     var ib = std.unicode.Utf8View.initUnchecked(b).iterator();
-    while (true) {
+    for (0..@max(a.len, b.len) + 1) |_| {
         const ca = ia.nextCodepoint();
         const cb = ib.nextCodepoint();
         if (ca == null and cb == null) return .eq;
@@ -174,6 +174,7 @@ fn compareUtf16CodeUnits(a: []const u8, b: []const u8) std.math.Order {
         if (la < lb) return .lt;
         if (la > lb) return .gt;
     }
+    return .eq;
 }
 
 // ============================================================
@@ -253,7 +254,7 @@ pub const URLSearchParamsData = struct {
         if (strip_leading_q and str.len > 0 and str[0] == '?') str = str[1..];
         if (str.len == 0) return;
         var rest = str;
-        while (true) {
+        for (0..str.len + 1) |_| {
             const amp = std.mem.indexOfScalar(u8, rest, '&');
             const pair_str = if (amp) |a| rest[0..a] else rest;
             if (pair_str.len > 0) {

@@ -11,6 +11,7 @@
 //!   - Generation-checked xev cancel/close draining so `loop.active` never leaks.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const xev = @import("xev");
 const c = @import("../c.zig").c;
 const engine = @import("../engine/engine.zig");
@@ -56,7 +57,8 @@ comptime {
     std.debug.assert(@sizeOf(Flags) == 1);
     std.debug.assert(@sizeOf(ExtraFlags) == 1);
     std.debug.assert(@sizeOf(SlotCtx) == 4);
-    std.debug.assert(MAX_QUERIES > 0 and MAX_QUERIES <= 256);
+    std.debug.assert(MAX_QUERIES > 0);
+    std.debug.assert(MAX_QUERIES <= 256);
 }
 
 // ── Query slot pool (dense SoA) ──────────────────────────────────────
@@ -148,11 +150,46 @@ pub fn defaultServer() std.Io.net.IpAddress {
     return std.Io.net.IpAddress.parseIp4("1.1.1.1", 53) catch unreachable;
 }
 
+/// Verify pool conservation (`active + free_len == MAX_QUERIES`) and no duplicate
+/// or corrupt free-list entries. Active in Debug and ReleaseSafe builds.
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!pool_ready) return;
+    std.debug.assert(free_len <= MAX_QUERIES);
+    var active: usize = 0;
+    for (0..MAX_QUERIES) |i| {
+        if (states[i] != .free) active += 1;
+        std.debug.assert(gens[i] != 0);
+    }
+    std.debug.assert(active + free_len == MAX_QUERIES);
+    var seen: [MAX_QUERIES]bool = @splat(false);
+    for (free_list[0..free_len]) |s| {
+        std.debug.assert(s < MAX_QUERIES);
+        std.debug.assert(states[s] == .free);
+        std.debug.assert(!seen[s]);
+        seen[s] = true;
+    }
+}
+
+pub fn acquireSlotForTest() ?u16 {
+    return acquireSlot();
+}
+
+pub fn releaseSlotForTest(slot: u16) void {
+    releaseSlot(slot);
+}
+
 fn acquireSlot() ?u16 {
     init();
+    checkPoolInvariants();
     if (free_len == 0) return null;
     free_len -= 1;
-    return free_list[free_len];
+    const slot = free_list[free_len];
+    std.debug.assert(slot < MAX_QUERIES);
+    std.debug.assert(states[slot] == .free);
+    states[slot] = .udp_send;
+    checkPoolInvariants();
+    return slot;
 }
 
 fn releaseSlot(slot: u16) void {
@@ -164,8 +201,10 @@ fn releaseSlot(slot: u16) void {
     stray_counts[slot] = 0;
     gens[slot] +%= 1;
     if (gens[slot] == 0) gens[slot] = 1;
+    std.debug.assert(free_len < MAX_QUERIES);
     free_list[free_len] = slot;
     free_len += 1;
+    checkPoolInvariants();
 }
 
 fn maybeFinalize(slot: u16) void {

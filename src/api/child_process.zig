@@ -144,7 +144,7 @@ fn armSigchld() void {
 
 fn drainSignalPipe() void {
     var buf: [64]u8 = undefined;
-    while (true) {
+    for (0..1024) |_| {
         const n = std.c.read(sig_pipe[0], &buf, buf.len);
         if (n <= 0) return;
     }

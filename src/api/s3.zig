@@ -55,7 +55,8 @@ fn hmacSha256(key: []const u8, msg: []const u8) [32]u8 {
 
 pub fn deriveSigningKey(secret_key: []const u8, date_stamp: []const u8, region: []const u8, service: []const u8) [32]u8 {
     assert(date_stamp.len == 8);
-    assert(region.len > 0 and service.len > 0);
+    assert(region.len > 0);
+    assert(service.len > 0);
     var kbuf: [256]u8 = undefined;
     const prefix = if (secret_key.len + 4 <= kbuf.len) blk: {
         @memcpy(kbuf[0..4], "AWS4");
@@ -111,7 +112,8 @@ pub fn signSigV4(
     session_token: []const u8,
     unix_sec: i64,
 ) !SigV4Result {
-    assert(host.len > 0 and canonical_uri.len > 0);
+    assert(host.len > 0);
+    assert(canonical_uri.len > 0);
     var res: SigV4Result = undefined;
     _ = formatIsoTimestamp(unix_sec, &res.amz_date);
     const date_stamp = res.amz_date[0..8];
@@ -303,7 +305,8 @@ fn buildObjectUri(cfg: *const S3Config, key: []const u8) ![]u8 {
         try std.fmt.allocPrint(gpa, "/{s}", .{cfg.bucket})
     else
         try std.fmt.allocPrint(gpa, "/{s}/{s}", .{ cfg.bucket, clean });
-    assert(uri.len >= 2 and uri[0] == '/');
+    assert(uri.len >= 2);
+    assert(uri[0] == '/');
     return uri;
 }
 

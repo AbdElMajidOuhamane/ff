@@ -25,7 +25,8 @@ comptime {
     assert(TRAILER_V1_SIZE == 24);
     assert(TRAILER_V2_SIZE == 32);
     assert(MAX_EMBED_FILES > 0);
-    assert(MAX_EMBED_PATH_BYTES > 0 and MAX_EMBED_PATH_BYTES <= 4096);
+    assert(MAX_EMBED_PATH_BYTES > 0);
+    assert(MAX_EMBED_PATH_BYTES <= 4096);
     assert(MAX_EMBED_FILE_BYTES <= MAX_EMBED_TOTAL_BYTES);
     assert(MAX_EMBED_ROOTS > 0);
 }

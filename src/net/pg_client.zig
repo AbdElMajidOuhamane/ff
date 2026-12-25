@@ -1014,7 +1014,7 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
     }
 
     // 1) Decrypted backend messages → rbuf → the ordinary PG parser.
-    while (true) {
+    for (0..4096) |_| {
         const app = tls_client.recvAppReady(st);
         if (app.len == 0) break;
         if (conn.rbuf.items.len + app.len > RBUF_CAP_MAX) {
@@ -1028,6 +1028,9 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         tls_client.recvAppAck(st, app.len);
         processBuffer(conn, l);
         if (conn.state == .dead) return;
+    } else {
+        failConn(conn, "tls drain limit");
+        return;
     }
 
     // 2) Handshake finished: only now may the StartupMessage be queued, so no
@@ -1917,7 +1920,7 @@ fn parseArrayInner(
     const arr = c.newArray(ctx);
     if (c.isException(arr) != 0) return arr;
     var idx: u32 = 0;
-    while (true) {
+    for (0..s.len + 1) |_| {
         while (pos.* < s.len and s[pos.*] == ' ') pos.* += 1;
         if (pos.* >= s.len) {
             c.freeValue(ctx, arr);
@@ -1979,6 +1982,9 @@ fn parseArrayInner(
             pos.* += 1;
             continue;
         }
+    } else {
+        c.freeValue(ctx, arr);
+        return c.newStringLen(ctx, s.ptr, s.len);
     }
     return arr;
 }

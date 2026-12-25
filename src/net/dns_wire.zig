@@ -182,8 +182,12 @@ pub fn decodeName(packet: []const u8, start_off: usize, out: *[MAX_NAME_LEN + 1]
     var jumped = false;
     var after_first_ptr: usize = 0;
     var min_ptr_target: usize = packet.len;
+    var steps: usize = 0;
+    const max_steps = MAX_NAME_LEN + MAX_PTR_JUMPS + 2;
 
-    while (true) {
+    while (steps < max_steps) : (steps += 1) {
+        std.debug.assert(off <= packet.len);
+        std.debug.assert(out_len <= MAX_NAME_LEN);
         if (off >= packet.len) return error.TruncatedPacket;
         const len_byte = packet[off];
         const tag = len_byte & 0xC0;
@@ -225,6 +229,7 @@ pub fn decodeName(packet: []const u8, start_off: usize, out: *[MAX_NAME_LEN + 1]
         out_len += lbl_len;
         off += lbl_len;
     }
+    return error.BadCompression;
 }
 
 fn copyToPool(pool: []u8, pool_off: *usize, src: []const u8) WireError![]const u8 {

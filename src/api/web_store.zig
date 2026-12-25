@@ -208,7 +208,8 @@ const CacheState = struct {
         entry.next = self.head;
         if (self.head) |h| h.prev = entry else self.tail = entry;
         self.head = entry;
-        std.debug.assert(self.head == entry and self.tail != null);
+        std.debug.assert(self.head == entry);
+        std.debug.assert(self.tail != null);
     }
 
     fn removeEntry(self: *CacheState, rt: ?*c.Runtime, entry: *CacheEntry) void {
@@ -444,7 +445,8 @@ const RateLimiterState = struct {
     }
 
     pub fn checkKey(self: *RateLimiterState, alloc: std.mem.Allocator, key: []const u8, now: i64) error{OutOfMemory}!RateLimitResult {
-        std.debug.assert(self.max_requests > 0 and self.window_ms > 0);
+        std.debug.assert(self.max_requests > 0);
+        std.debug.assert(self.window_ms > 0);
         if (self.map.getPtr(key)) |entry| {
             var allowed = true;
             if (now >= entry.reset_ms) {

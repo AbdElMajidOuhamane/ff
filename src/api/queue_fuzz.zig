@@ -205,7 +205,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                 } else {
                     const b = queue_store.computeBackoffMs(@max(1, mj.attempts), BASE_BACKOFF, MAX_BACKOFF);
                     const next_run = now_ms + @as(i64, @intCast(b));
-                    assert(res == .retry_at and res.retry_at == next_run);
+                    assert(res == .retry_at);
+                    assert(res.retry_at == next_run);
                     mj.status = .pending;
                     mj.run_at = next_run;
                     mj.lease_until = 0;
@@ -271,7 +272,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                 const base = rand.intRangeAtMost(u64, 1, 5000);
                 const max_b = base + rand.intRangeAtMost(u64, 0, 100_000);
                 const out = queue_store.computeBackoffMs(att, base, max_b);
-                assert(out >= base and out <= max_b);
+                assert(out >= base);
+                assert(out <= max_b);
             },
         }
     }

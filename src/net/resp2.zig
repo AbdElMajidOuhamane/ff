@@ -14,8 +14,10 @@ pub const MAX_DB: u8 = 15;
 pub const DEFAULT_PORT: u16 = 6379;
 
 comptime {
-    assert(MAX_DEPTH >= 1 and MAX_DEPTH <= 64);
-    assert(MAX_ARRAY_LEN > 0 and MAX_BULK_LEN > 0);
+    assert(MAX_DEPTH >= 1);
+    assert(MAX_DEPTH <= 64);
+    assert(MAX_ARRAY_LEN > 0);
+    assert(MAX_BULK_LEN > 0);
     assert(MAX_HOST_LEN <= 255);
 }
 

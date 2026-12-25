@@ -32,6 +32,7 @@
 //! "invalid state in submission queue".
 
 const std = @import("std");
+const builtin = @import("builtin");
 const xev = @import("xev");
 const c = @import("../c.zig").c;
 const h2 = @import("nghttp2_c.zig");
@@ -225,13 +226,28 @@ pub const Session = struct {
             .p = &self.streams[i],
         };
     }
+    pub fn checkInvariants(self: *const Session) void {
+        if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+        for (0..MAX_STREAMS) |i| {
+            if (!self.stream_flags[i].in_use) continue;
+            std.debug.assert(self.stream_ids[i] > 0);
+            for (i + 1..MAX_STREAMS) |j| {
+                if (self.stream_flags[j].in_use) {
+                    std.debug.assert(self.stream_ids[i] != self.stream_ids[j]);
+                }
+            }
+        }
+    }
+
     fn allocStream(self: *Session, stream_id: i32) ?Slot {
+        if (stream_id <= 0) return null;
         if (self.slotOf(stream_id)) |i| return self.slotAt(i);
         for (0..MAX_STREAMS) |i| {
             if (!self.stream_flags[i].in_use) {
                 self.stream_flags[i] = .{ .in_use = true };
                 self.stream_ids[i] = stream_id;
                 self.streams[i].resetPayload();
+                self.checkInvariants();
                 return self.slotAt(i);
             }
         }
@@ -252,6 +268,7 @@ pub const Session = struct {
         self.streams[i].resetPayload();
         self.stream_flags[i] = .{};
         self.stream_ids[i] = 0;
+        self.checkInvariants();
     }
     fn deinit(self: *Session) void {
         for (0..MAX_STREAMS) |i| self.streams[i].destroy();

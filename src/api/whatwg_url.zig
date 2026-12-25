@@ -689,7 +689,7 @@ fn normalizeSpecialPathAndEncode(
     if (rest.len > 0 and isSlash(rest[0], special)) {
         rest = rest[1..];
     }
-    while (true) {
+    for (0..rest.len + 1) |_| {
         var next_slash: ?usize = null;
         for (rest, 0..) |b, i| {
             if (isSlash(b, special)) {

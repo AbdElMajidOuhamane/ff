@@ -77,10 +77,18 @@ comptime {
     assert(ws.WS_MSG_SIZE <= std.math.maxInt(u16));
     assert(DEFAULT_MAX_CONN == 512);
     assert(MAX_CONN_CAP < POOL_NONE);
-    assert(MAX_WRITE_BUFS > 0 and MAX_WRITE_BUFS % 64 == 0 and MAX_WRITE_BUFS < POOL_NONE);
-    assert(MAX_BODY_BUFS > 0 and MAX_BODY_BUFS % 64 == 0 and MAX_BODY_BUFS < POOL_NONE);
-    assert(MAX_WS_PARTIAL > 0 and MAX_WS_PARTIAL % 64 == 0 and MAX_WS_PARTIAL < POOL_NONE);
-    assert(MAX_TLS_CONN > 0 and MAX_TLS_CONN % 64 == 0 and MAX_TLS_CONN < POOL_NONE);
+    assert(MAX_WRITE_BUFS > 0);
+    assert(MAX_WRITE_BUFS % 64 == 0);
+    assert(MAX_WRITE_BUFS < POOL_NONE);
+    assert(MAX_BODY_BUFS > 0);
+    assert(MAX_BODY_BUFS % 64 == 0);
+    assert(MAX_BODY_BUFS < POOL_NONE);
+    assert(MAX_WS_PARTIAL > 0);
+    assert(MAX_WS_PARTIAL % 64 == 0);
+    assert(MAX_WS_PARTIAL < POOL_NONE);
+    assert(MAX_TLS_CONN > 0);
+    assert(MAX_TLS_CONN % 64 == 0);
+    assert(MAX_TLS_CONN < POOL_NONE);
 }
 const assert = std.debug.assert;
 
@@ -93,6 +101,25 @@ fn StaticSlotPool(comptime N: usize) type {
         inited: bool = false,
         in_use: [N / 64]u64 = @splat(0),
 
+        fn checkInvariants(self: *const Self) void {
+            if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+            if (!self.inited) return;
+            assert(self.count <= N);
+            var in_use_bits: usize = 0;
+            for (self.in_use) |word| in_use_bits += @popCount(word);
+            assert(in_use_bits + self.count == N);
+            var seen: [N / 64]u64 = @splat(0);
+            for (self.free[0..self.count]) |slot| {
+                assert(slot < N);
+                assert(!self.isInUse(slot));
+                const s: usize = slot;
+                const w = s >> 6;
+                const bit: u64 = @as(u64, 1) << @intCast(s & 63);
+                assert((seen[w] & bit) == 0);
+                seen[w] |= bit;
+            }
+        }
+
         fn init(self: *Self) void {
             if (self.inited) return;
             for (0..N) |i| {
@@ -101,6 +128,7 @@ fn StaticSlotPool(comptime N: usize) type {
             self.count = N;
             self.in_use = @splat(0);
             self.inited = true;
+            self.checkInvariants();
         }
 
         fn isInUse(self: *const Self, slot: u16) bool {
@@ -122,6 +150,7 @@ fn StaticSlotPool(comptime N: usize) type {
             assert(!self.isInUse(slot));
             const s: usize = slot;
             self.in_use[s >> 6] |= (@as(u64, 1) << @intCast(s & 63));
+            self.checkInvariants();
             return slot;
         }
 
@@ -134,6 +163,7 @@ fn StaticSlotPool(comptime N: usize) type {
             self.in_use[s >> 6] &= ~(@as(u64, 1) << @intCast(s & 63));
             self.free[self.count] = slot;
             self.count += 1;
+            self.checkInvariants();
         }
     };
 }
@@ -285,11 +315,12 @@ var body_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 
 fn bodySpillReserve(delta: usize) bool {
     var cur = body_spill_bytes.load(.monotonic);
-    while (true) {
+    for (0..65536) |_| {
         if (cur > BODY_SPILL_GLOBAL_MAX or delta > BODY_SPILL_GLOBAL_MAX - cur) return false;
         if (body_spill_bytes.cmpxchgStrong(cur, cur + delta, .acq_rel, .acquire) == null) return true;
         cur = body_spill_bytes.load(.acquire);
     }
+    return false;
 }
 
 fn bodySpillRelease(n: usize) void {
@@ -421,7 +452,8 @@ var tables_cap: usize = 0;
 /// One-time startup SoA table allocation for `cap` concurrent connections.
 /// Zero allocations ever happen on the request hot path.
 pub fn ensureTables(cap: usize) !void {
-    assert(cap >= 1 and cap <= MAX_CONN_CAP);
+    assert(cap >= 1);
+    assert(cap <= MAX_CONN_CAP);
     if (tables_arena_ready and tables_cap == cap) {
         max_conn = cap;
         return;
@@ -1007,11 +1039,12 @@ fn rejectWith(id: usize, l: *xev.Loop, status: u16, body: []const u8) void {
 
 fn reqSpillReserve(delta: usize) bool {
     var cur = req_spill_bytes.load(.monotonic);
-    while (true) {
+    for (0..65536) |_| {
         if (cur > REQ_SPILL_GLOBAL_MAX or delta > REQ_SPILL_GLOBAL_MAX - cur) return false;
         if (req_spill_bytes.cmpxchgStrong(cur, cur + delta, .acq_rel, .acquire) == null) return true;
         cur = req_spill_bytes.load(.acquire);
     }
+    return false;
 }
 
 fn reqSpillRelease(n: usize) void {
@@ -2272,7 +2305,7 @@ fn matchPathPattern(pattern: []const u8, path: []const u8, out_params: *[16]Para
     var u_iter = std.mem.splitScalar(u8, path, '/');
     var n_params: usize = 0;
 
-    while (true) {
+    for (0..pattern.len + 1) |_| {
         const p_seg = p_iter.next();
         const u_seg = u_iter.next();
 
@@ -2292,6 +2325,7 @@ fn matchPathPattern(pattern: []const u8, path: []const u8, out_params: *[16]Para
             return null;
         }
     }
+    return null;
 }
 
 pub fn callHandler(id: usize, parsed: *const ParsedRequest, body: []const u8) void {
@@ -3312,7 +3346,7 @@ fn processPlaintext(id: usize, l: *xev.Loop) void {
         // B1 FIX: iterate instead of recursing (was: tail-call
         // processPlaintext per consumed frame — stack grew ~16KB per
         // frame in a burst; now bounded flat).
-        while (true) {
+        for (0..4096) |_| {
             const used = http2_mod.onRecv(id, read_bufs[id][0..buf_lens[id]], l);
             if (used == http2_mod.FATAL) {
                 closeConn(id);
@@ -3329,6 +3363,9 @@ fn processPlaintext(id: usize, l: *xev.Loop) void {
             // Progress made: re-feed immediately. Otherwise (incomplete
             // frame, nothing consumed) fall through and wait for more bytes.
             if (used == 0) break;
+        } else {
+            closeConn(id);
+            return;
         }
         states[id] = .reading;
         // NOTE: never tlsPump() here. pumpWrite (via onRecv's flushNow

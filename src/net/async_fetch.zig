@@ -124,9 +124,21 @@ fn ringUnlock() void {
     ring_lock.unlock();
 }
 
+fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    std.debug.assert(free_count <= MAX_FETCH);
+    var seen: [MAX_FETCH]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_FETCH);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_FETCH) |i| free_list[i] = @intCast(MAX_FETCH - 1 - i);
     free_count = MAX_FETCH;
+    checkPoolInvariants();
 }
 fn acquireSlot() ?usize {
     if (free_count == 0) return null;
@@ -136,6 +148,7 @@ fn acquireSlot() ?usize {
     aborted[s].store(false, .release);
     active_fds[s].store(-1, .release);
     states[s].store(JOB_BUSY, .release);
+    checkPoolInvariants();
     return s;
 }
 fn releaseSlot(s: usize) void {
@@ -154,6 +167,7 @@ fn releaseSlot(s: usize) void {
     if (free_count >= MAX_FETCH) return;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 fn freeResolvers(s: usize) void {
     if (g_ctx) |ctx| {
@@ -508,7 +522,7 @@ fn runJob(slot_id: u16) void {
     defer if (filtered_used_heap) filtered_view.deinit(gpa);
     var cross_origin_hdrs: ?[]http.Header = null;
 
-    hop: while (true) {
+    hop: for (0..7) |_| {
         if (aborted[s].load(.acquire)) {
             failSlot(s, "The operation was aborted");
             return;
@@ -897,7 +911,7 @@ fn runJob(slot_id: u16) void {
                 var heap_acc: std.ArrayList(u8) = .empty;
                 var heap_used = false;
                 defer if (heap_used) heap_acc.deinit(gpa);
-                while (true) {
+                for (0..MAX_RESPONSE_BODY + 1) |_| {
                     const n = reader.readSliceShort(chunk[0..]) catch |err| acc_b: {
                         if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s} after {d} bytes\n", .{ @errorName(err), total });
                         break :acc_b 0;
@@ -930,6 +944,9 @@ fn runJob(slot_id: u16) void {
                         };
                         total += n;
                     }
+                } else {
+                    failSlot(s, "ResponseTooLarge: body exceeds limit");
+                    return;
                 }
                 if (total > 0) {
                     if (heap_used) {

@@ -82,7 +82,8 @@ pub fn verifySignature(alg: Alg, secret: []const u8, signing_input: []const u8, 
 }
 
 pub fn signRaw(alloc: std.mem.Allocator, alg: Alg, header_json: []const u8, payload_json: []const u8, secret: []const u8) ![]u8 {
-    assert(header_json.len > 0 and payload_json.len > 0);
+    assert(header_json.len > 0);
+    assert(payload_json.len > 0);
     const h_len = b64_enc.calcSize(header_json.len);
     const p_len = b64_enc.calcSize(payload_json.len);
     const s_len = b64_enc.calcSize(alg.macLen());
@@ -97,7 +98,8 @@ pub fn signRaw(alloc: std.mem.Allocator, alg: Alg, header_json: []const u8, payl
     const mac = computeHmac(alg, secret, out[0 .. h_len + 1 + p_len], &mac_buf);
     out[h_len + 1 + p_len] = '.';
     _ = b64_enc.encode(out[h_len + 1 + p_len + 1 ..][0..s_len], mac);
-    assert(out.len == total and total <= MAX_JWT_BYTES);
+    assert(out.len == total);
+    assert(total <= MAX_JWT_BYTES);
     return out;
 }
 

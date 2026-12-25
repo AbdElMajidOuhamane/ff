@@ -176,7 +176,8 @@ fn matchGlobInner(pat: []const u8, str: []const u8) bool {
 }
 
 fn matchCharClass(pat: []const u8, ch: u8) ?usize {
-    assert(pat.len > 0 and pat[0] == '[');
+    assert(pat.len > 0);
+    assert(pat[0] == '[');
     var i: usize = 1;
     if (i >= pat.len) return null;
     const negate = (pat[i] == '!' or pat[i] == '^');

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const c = @import("../c.zig").c;
 const rs = @import("readable_stream.zig");
@@ -116,6 +117,20 @@ pub fn init() void {
         wt_native_ctx[i] = null;
     }
     wt_free_count = MAX_WRITABLES;
+    checkPoolInvariants();
+}
+
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!initialized) return;
+    assert(wt_free_count <= MAX_WRITABLES);
+    var seen: [MAX_WRITABLES]bool = @splat(false);
+    for (wt_free[0..wt_free_count]) |slot| {
+        assert(slot < MAX_WRITABLES);
+        assert(!seen[slot]);
+        assert(wt_state[slot] == .free);
+        seen[slot] = true;
+    }
 }
 
 fn allocSlot() ?u16 {
@@ -138,6 +153,7 @@ fn allocSlot() ?u16 {
     wt_native_write[idx] = null;
     wt_native_close[i_fix(idx)] = null;
     wt_native_ctx[idx] = null;
+    checkPoolInvariants();
     return idx;
 }
 
@@ -176,6 +192,7 @@ fn releaseSlot(rt: ?*c.Runtime, idx: u16) void {
         wt_free[wt_free_count] = idx;
         wt_free_count += 1;
     }
+    checkPoolInvariants();
 }
 
 pub fn getWritableSlot(ctx: ?*c.Context, val: c.Value) ?u16 {

@@ -63,7 +63,10 @@ pub fn pemNextBlock(pem: []const u8, label: []const u8, cursor: *usize, out: []u
     const begin_head = "-----BEGIN ";
     const end_head = "-----END ";
     var i = cursor.*;
-    while (true) {
+    var iters: usize = 0;
+    const max_iters = pem.len + 1;
+    while (iters < max_iters) : (iters += 1) {
+        const prev_i = i;
         const b = std.mem.indexOfPos(u8, pem, i, begin_head) orelse return null;
         i = b + begin_head.len;
         const lbl_end = std.mem.indexOfScalarPos(u8, pem, i, '-') orelse return null;
@@ -81,7 +84,9 @@ pub fn pemNextBlock(pem: []const u8, label: []const u8, cursor: *usize, out: []u
             return der;
         }
         i = e_marker;
+        std.debug.assert(i > prev_i);
     }
+    return null;
 }
 
 pub fn base64Der(body: []const u8, out: []u8) ?[]u8 {
@@ -382,7 +387,10 @@ fn pemBlockExceedsCap(pem: []const u8, label: []const u8, start: usize, cap: usi
     const begin_head = "-----BEGIN ";
     const end_head = "-----END ";
     var i = start;
-    while (true) {
+    var iters: usize = 0;
+    const max_iters = pem.len + 1;
+    while (iters < max_iters) : (iters += 1) {
+        const prev_i = i;
         const b = std.mem.indexOfPos(u8, pem, i, begin_head) orelse return false;
         i = b + begin_head.len;
         const lbl_end = std.mem.indexOfScalarPos(u8, pem, i, '-') orelse return false;
@@ -409,5 +417,7 @@ fn pemBlockExceedsCap(pem: []const u8, label: []const u8, start: usize, cap: usi
             return decoded_len > cap;
         }
         i = e_marker;
+        std.debug.assert(i > prev_i);
     }
+    return false;
 }

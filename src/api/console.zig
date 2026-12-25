@@ -14,7 +14,7 @@ var log_truncated_noticed: std.atomic.Value(bool) = .{ .raw = false };
 pub fn takeLogBudget(requested: usize, limit: usize, written: *std.atomic.Value(usize)) usize {
     if (limit == 0) return requested;
     var cur = written.load(.acquire);
-    while (true) {
+    for (0..65536) |_| {
         if (cur >= limit) return 0;
         const allowed = @min(requested, limit - cur);
         if (written.cmpxchgWeak(cur, cur + allowed, .acq_rel, .acquire)) |actual| {
@@ -23,6 +23,7 @@ pub fn takeLogBudget(requested: usize, limit: usize, written: *std.atomic.Value(
         }
         return allowed;
     }
+    return 0;
 }
 
 fn appendChunk(buf: []u8, len: *usize, s: []const u8) void {

@@ -154,6 +154,9 @@ test {
 
 test {
     _ = @import("api/json_native.zig");
+    _ = @import("api/toml_native.zig");
+    _ = @import("api/csv_native.zig");
+    _ = @import("safety_tests.zig");
 }
 
 test {

@@ -228,7 +228,8 @@ pub const Pool = struct {
     destroyed: bool = false,
 
     pub fn create(cfg: Config) !*Pool {
-        assert(cfg.max_conns >= 1 and cfg.max_conns <= MAX_POOL_CONNS);
+        assert(cfg.max_conns >= 1);
+        assert(cfg.max_conns <= MAX_POOL_CONNS);
         const p = try gpa.create(Pool);
         p.* = .{ .config = cfg };
         return p;
@@ -691,7 +692,7 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         return;
     }
 
-    while (true) {
+    for (0..4096) |_| {
         const app = tls_client.recvAppReady(st);
         if (app.len == 0) break;
         if (conn.rbuf.items.len + app.len > RBUF_CAP_MAX) {
@@ -705,6 +706,9 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         tls_client.recvAppAck(st, app.len);
         processBuffer(conn, l);
         if (conn.state == .dead) return;
+    } else {
+        failConn(conn, "tls drain limit");
+        return;
     }
 
     if (conn.state == .tls_handshake and tls_client.handshakeDone(st)) {

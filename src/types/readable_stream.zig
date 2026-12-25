@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("../c.zig").c;
 const interrupt = @import("../engine/interrupt.zig");
 const ws = @import("writable_stream.zig");
@@ -103,6 +104,20 @@ pub fn init() void {
         st_http_conn[i] = null;
     }
     st_free_count = MAX_STREAMS;
+    checkPoolInvariants();
+}
+
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!initialized) return;
+    std.debug.assert(st_free_count <= MAX_STREAMS);
+    var seen: [MAX_STREAMS]bool = @splat(false);
+    for (st_free[0..st_free_count]) |slot| {
+        std.debug.assert(slot < MAX_STREAMS);
+        std.debug.assert(!seen[slot]);
+        std.debug.assert(st_state[slot] == .free);
+        seen[slot] = true;
+    }
 }
 
 pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
@@ -124,6 +139,7 @@ pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
     st_http_conn[idx] = null;
     st_source[idx] = src_type;
     _ = ctx;
+    checkPoolInvariants();
     return idx;
 }
 
@@ -298,6 +314,7 @@ fn streamFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
             st_gen[idx] +%= 1;
             st_free[st_free_count] = idx;
             st_free_count += 1;
+            checkPoolInvariants();
         }
     }
 }

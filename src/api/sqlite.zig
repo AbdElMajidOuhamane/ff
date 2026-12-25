@@ -371,13 +371,15 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         };
     }
 
-    while (true) {
+    for (0..10_000_000) |_| {
         const rc = sqlite_c.sqlite3_step(stmt);
         if (rc == sqlite_c.SQLITE_DONE) break;
         if (rc == sqlite_c.SQLITE_ROW) continue;
         if (rc == SQLITE_SCHEMA) db.evictStmt(stmt);
         throwSqliteErr(ctx, db.handle);
         return c.JS_EXCEPTION;
+    } else {
+        return c.throwRangeError(ctx, "sqlite: step limit exceeded");
     }
 
     return c.JS_UNDEFINED;
@@ -467,7 +469,7 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const arr = c.newArray(ctx);
     var idx: u32 = 0;
 
-    while (true) {
+    for (0..10_000_000) |_| {
         const rc = sqlite_c.sqlite3_step(stmt);
         if (rc == sqlite_c.SQLITE_DONE) break;
         if (rc != sqlite_c.SQLITE_ROW) {
@@ -481,6 +483,9 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         };
         _ = c.setPropertyUint32(ctx, arr, idx, row_obj);
         idx += 1;
+    } else {
+        c.freeValue(ctx, arr);
+        return c.throwRangeError(ctx, "sqlite: step limit exceeded");
     }
 
     return arr;

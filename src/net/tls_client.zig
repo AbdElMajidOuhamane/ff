@@ -457,7 +457,7 @@ test "loopback TLS 1.3 handshake, large transfer, 1-byte framing, and shutdown" 
                 flush(cli);
             }
             pumpPair(&srv, cli, chunk_size);
-            while (true) {
+            for (0..1024) |_| {
                 const app = tls_server.recvAppReady(&srv);
                 if (app.len == 0) break;
                 @memcpy(recv_buf[recvd..][0..app.len], app);

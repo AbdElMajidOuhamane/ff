@@ -151,15 +151,28 @@ fn poolUnlock() void {
     pool_lock.unlock(lockIo());
 }
 
+fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    std.debug.assert(free_count <= MAX_WS);
+    var seen: [MAX_WS]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_WS);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_WS) |i| free_list[i] = @intCast(MAX_WS - 1 - i);
     free_count = MAX_WS;
+    checkPoolInvariants();
 }
 
 fn acquireSlot() ?usize {
     if (free_count == 0) return null;
     free_count -= 1;
     const s: usize = free_list[free_count];
+    checkPoolInvariants();
     return s;
 }
 
@@ -188,6 +201,7 @@ fn releaseSlot(s: usize) void {
     if (free_count >= MAX_WS) return;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 
 pub fn init(ctx: ?*c.Context) void { // CHANGED: takes ctx
@@ -531,7 +545,7 @@ fn sharedWorkerMain() void {
     var wake: [64]u8 = undefined;
     while (true) {
         // Drain wake pipe (bytes coalesce; the columns hold the work).
-        while (true) {
+        for (0..1024) |_| {
             const n = std.c.read(cmd_pipe[0], &wake, wake.len);
             if (n <= 0) break;
         }
