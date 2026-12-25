@@ -542,6 +542,9 @@ test "PubSubBroker error paths, limits, unsubscribeTopic, and empty payloads" {
     try std.testing.expectEqual(@as(u32, MAX_SUBSCRIPTIONS), broker.unsubscribeTopic(eps[0], "bulk"));
 
     _ = try broker.subscribe(eps[1], "empty", 0, false);
+    const sid_unsub = try broker.subscribe(eps[1], "temp.*", 0, true);
+    try std.testing.expect(broker.unsubscribe(eps[1], sid_unsub));
+    try std.testing.expect(!broker.unsubscribe(eps[1], sid_unsub));
     const empty_res = try broker.publish("empty", .null_val, "", 0);
     try std.testing.expectEqual(@as(u32, 1), empty_res.delivered);
     try std.testing.expect(broker.hasPending(eps[1]));

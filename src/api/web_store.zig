@@ -432,7 +432,7 @@ pub const RateLimitResult = struct {
     reset_ms: i64,
 };
 
-const RateLimiterState = struct {
+pub const RateLimiterState = struct {
     map: std.StringHashMapUnmanaged(WindowEntry) = .{},
     max_requests: u32 = 60,
     window_ms: i64 = 60_000,

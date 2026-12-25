@@ -1086,3 +1086,110 @@ test "TOML.parse rejects invalid syntax and handles __proto__ safely" {
     try std.testing.expect(c.isException(proto_val) == 0);
     c.freeValue(ctx, proto_val);
 }
+
+test "QuickJS TOML.parse, TOML.stringify, escapes, numbers, dates, and error paths" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  const doc = TOML.parse(
+        \\    'esc = "\\b\\t\\n\\f\\r\\"\\\\\\u0041\\U0001F600"\n' +
+        \\    'ml = """\r\nline1 ""x""\r\n\\   \r\n  end"""\n' +
+        \\    'lit = \'\'\'\r\nraw \'\'q\'\' end\'\'\'\n' +
+        \\    'cmt = 42 # inline comment\r\n' +
+        \\    'lhex = "\\u00e9"\n' +
+        \\    '\'lit.key\' = 7\n' +
+        \\    'empty = {}\n' +
+        \\    'oct = 0o755\n' +
+        \\    'bin = 0b1010_0101\n' +
+        \\    'f_inf = inf\n' +
+        \\    'f_ninf = -inf\n' +
+        \\    'f_nan = nan\n' +
+        \\    'dt = 1979-05-27 07:32:00Z\n' +
+        \\    '"quoted.key" = 99\n' +
+        \\    'arr = [1, [2, 3], { k = "v" }]\n' +
+        \\    '[a."b.c"]\n' +
+        \\    'v = false\n' +
+        \\    '[[aot]]\n' +
+        \\    '[aot.sub]\n' +
+        \\    'x = 1\n'
+        \\  );
+        \\  if (doc.esc.length < 8 || !doc.esc.includes('A')) return false;
+        \\  if (!doc.ml.includes('""x""') || !doc.ml.endsWith('end')) return false;
+        \\  if (!doc.lit.includes("''q''")) return false;
+        \\  if (doc.oct !== 493 || doc.bin !== 165) return false;
+        \\  if (doc.f_inf !== Infinity || doc.f_ninf !== -Infinity || !Number.isNaN(doc.f_nan)) return false;
+        \\  if (doc.dt !== '1979-05-27 07:32:00Z') return false;
+        \\  if (doc['quoted.key'] !== 99 || doc.a['b.c'].v !== false) return false;
+        \\  if (doc.cmt !== 42 || doc['lit.key'] !== 7 || doc.aot[0].sub.x !== 1) return false;
+        \\
+        \\  // Stringify edge cases
+        \\  const s = TOML.stringify({
+        \\    plain: 'hello\n\t"\\',
+        \\    ctrl: '\x01\b\f\r',
+        \\    'need quote': 123,
+        \\    f: 1.25,
+        \\    b: true,
+        \\    inf: Infinity,
+        \\    nan: NaN,
+        \\    arr: [1, 2, 3],
+        \\    nested: { x: 1 },
+        \\    list: [{ a: 1 }, { a: 2 }],
+        \\  });
+        \\  if (!s.includes('"need quote" = 123') || !s.includes('[[list]]')) return false;
+        \\
+        \\  // Error paths
+        \\  let errs = 0;
+        \\  const bads = [
+        \\    'k = "\\x"',
+        \\    'k = "\\u12"',
+        \\    'k = "\\uZZZZ"',
+        \\    'k = "\\uD800"',
+        \\    'k = "nl\n"',
+        \\    'k = "\x01"',
+        \\    "k = 'nl\n'",
+        \\    "k = '\x01'",
+        \\    "k = 'unterminated",
+        \\    'k = """bad \\ x"""',
+        \\    'k = _123',
+        \\    'k = 0xZZ',
+        \\    'k = 1.2.3',
+        \\    'k = 999999999999999999999999999999',
+        \\    'k = [1, 2',
+        \\    'k = [1 2]',
+        \\    'k = { a = 1',
+        \\    'k = { a = 1 b = 2 }',
+        \\    'k = { a 1 }',
+        \\    'k = 1_',
+        \\    'a = 1\n[a]\nb = 2',
+        \\    'x = 1\n[[x]]\ny = 2',
+        \\    'arr = []\n[arr.sub]\nx = 1',
+        \\    '[]\na = 1',
+        \\    '[a\nb = 1',
+        \\    'bad key = 1',
+        \\    'a = 1 extra',
+        \\    '= 1',
+        \\    'k =',
+        \\  ];
+        \\  for (const b of bads) {
+        \\    try { TOML.parse(b); } catch (_) { errs++; }
+        \\  }
+        \\  try { TOML.parse(); } catch (_) { errs++; }
+        \\  try { TOML.parse(123); } catch (_) { errs++; }
+        \\  try { TOML.stringify(); } catch (_) { errs++; }
+        \\  try { TOML.stringify([]); } catch (_) { errs++; }
+        \\  const cyc = {};
+        \\  cyc.self = cyc;
+        \\  try { TOML.stringify(cyc); } catch (_) { errs++; }
+        \\  return errs === bads.length + 5;
+        \\})();
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    try std.testing.expect(c.toBool(ctx, res) == 1);
+}

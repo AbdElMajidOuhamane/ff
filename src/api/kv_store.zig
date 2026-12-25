@@ -1677,3 +1677,33 @@ test "kv_store: clock-aware WAL recovery prunes expired keys before max_entries"
     // Double deinit must be safe.
     reopened.deinit();
 }
+
+test "kv_store: WAL replay of delete, batch, and SimDisk compact" {
+    var disk = SimDisk.init(std.testing.allocator);
+    defer disk.deinit();
+
+    {
+        var store = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 16 }, 100);
+        defer store.deinit();
+        _ = try store.setAt("k1", "v1", .string, 0, 100);
+        _ = try store.setAt("k2", "v2", .string, 0, 100);
+        try std.testing.expect(try store.deleteAt("k1", 105));
+        const br = try store.batchAt(&.{
+            .{ .set = .{ .key = "k3", .value = "v3", .tag = .string } },
+            .{ .delete = .{ .key = "k2" } },
+            .{ .incr = .{ .key = "cnt", .delta = 7 } },
+        }, 110);
+        try std.testing.expect(br.ok);
+    }
+
+    {
+        var reopened = try KvStore.openSimAt(std.testing.allocator, &disk, .{ .max_entries = 16 }, 120);
+        defer reopened.deinit();
+        try std.testing.expect((try reopened.getAt("k1", 120)) == null);
+        try std.testing.expect((try reopened.getAt("k2", 120)) == null);
+        try std.testing.expectEqualStrings("v3", (try reopened.getAt("k3", 120)).?.value);
+        try std.testing.expectEqual(@as(i64, 7), std.mem.readInt(i64, (try reopened.getAt("cnt", 120)).?.value[0..8], .little));
+        _ = try reopened.compactAt(125);
+        try std.testing.expectEqualStrings("v3", (try reopened.getAt("k3", 125)).?.value);
+    }
+}

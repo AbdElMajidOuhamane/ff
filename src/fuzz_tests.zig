@@ -38,6 +38,9 @@ const Fuzzers = .{
     .queue = @import("api/queue_fuzz.zig"),
     .embed = @import("api/embed_fuzz.zig"),
     .pubsub = @import("api/pubsub_fuzz.zig"),
+    .resilience = @import("api/resilience_fuzz.zig"),
+    .s3 = @import("api/s3_fuzz.zig"),
+    .web_store = @import("api/web_store_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.

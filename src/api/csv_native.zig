@@ -775,3 +775,94 @@ test "CSV rejects unterminated quote" {
     try std.testing.expect(c.isException(bad) != 0);
     c.freeValue(ctx, c.getException(ctx));
 }
+
+test "QuickJS CSV.parse, CSV.stringify, CSV.Parser, and error paths" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  // 1. Basic & options parsing
+        \\  const rows1 = CSV.parse("a,b\n1,2\r\n\n3,4");
+        \\  if (rows1.length !== 3 || rows1[1][1] !== '2') return false;
+        \\
+        \\  const rows2 = CSV.parse("# comment\n a ;\"b;c\"; d \n", {
+        \\    delimiter: ';',
+        \\    comment: '#',
+        \\    trim: true,
+        \\    skipEmptyLines: true,
+        \\  });
+        \\  if (rows2.length !== 1 || rows2[0][0] !== 'a' || rows2[0][1] !== 'b;c' || rows2[0][2] !== 'd') return false;
+        \\
+        \\  const rowsNoSkip = CSV.parse("a,b\n\nc,d", { skipEmptyLines: false });
+        \\  if (rowsNoSkip.length !== 3) return false;
+        \\
+        \\  // 2. Custom headers & ragged rows
+        \\  const objs = CSV.parse("x\n1,2,3\n4", { headers: ['k1', 'k2'] });
+        \\  if (objs.length !== 3 || objs[1].k1 !== '1' || objs[1].k2 !== '2' || objs[2].k2 !== undefined) return false;
+        \\
+        \\  // 3. Uint8Array input & UTF-8 BOM
+        \\  const u8 = new Uint8Array([0xEF, 0xBB, 0xBF, 97, 44, 98, 10, 49, 44, 50]);
+        \\  const u8rows = CSV.parse(u8, { headers: true });
+        \\  if (u8rows.length !== 1 || u8rows[0].a !== '1' || u8rows[0].b !== '2') return false;
+        \\
+        \\  // 4. Streaming CSV.Parser with split BOM & split quotes
+        \\  const p = new CSV.Parser({ headers: true, delimiter: ',' });
+        \\  const out = [];
+        \\  const chunks = ["\uFEFFh1,h2\r", "\n\"v\"\"", "1\",", "2\n3,", "4"];
+        \\  for (const ch of chunks) out.push(...p.push(ch));
+        \\  out.push(...p.finish());
+        \\  if (out.length !== 2 || out[0].h1 !== 'v"1' || out[0].h2 !== '2' || out[1].h2 !== '4') return false;
+        \\
+        \\  // Partial BOM (< 3 bytes) and partial BOM followed by regular byte
+        \\  const pBom = new CSV.Parser();
+        \\  const bomOut = [...pBom.push(new Uint8Array([0xEF, 0xBB])), ...pBom.finish()];
+        \\  if (bomOut.length !== 1) return false;
+        \\  const pBom2 = new CSV.Parser();
+        \\  const bomOut2 = [...pBom2.push(new Uint8Array([0xEF, 0xBB, 0x41, 44, 66])), ...pBom2.finish()];
+        \\  if (bomOut2.length !== 1 || bomOut2[0][1] !== 'B') return false;
+        \\
+        \\  // Custom quote & bare CR line endings
+        \\  const sq = CSV.parse("'a,b',c\rd,e\r", { quote: "'" });
+        \\  if (sq.length !== 2 || sq[0][0] !== 'a,b' || sq[1][1] !== 'e') return false;
+        \\
+        \\  // 5. CSV.stringify arrays & objects
+        \\  const sArr = CSV.stringify([['a,b', 'c"d', null, 42], ['x\ny', 'z\rz']]);
+        \\  if (!sArr.includes('"a,b"') || !sArr.includes('"c""d"') || !sArr.includes('42')) return false;
+        \\  const sObj = CSV.stringify([{ k1: 'v1', k2: 'v;2' }, { k1: 'v3', k2: undefined }], {
+        \\    headers: true,
+        \\    delimiter: ';',
+        \\  });
+        \\  if (!sObj.startsWith('k1;k2\r\n') || !sObj.includes('"v;2"')) return false;
+        \\  const sCustom = CSV.stringify([{ a: 1, b: 2 }], { headers: ['b', 'a'] });
+        \\  if (!sCustom.startsWith('b,a\r\n2,1')) return false;
+        \\
+        \\  // 6. Error paths
+        \\  let errs = 0;
+        \\  try { CSV.parse(); } catch (_) { errs++; }
+        \\  try { CSV.parse(123); } catch (_) { errs++; }
+        \\  try { CSV.parse("a,b", 123); } catch (_) { errs++; }
+        \\  try { CSV.parse("a,b", { delimiter: '::' }); } catch (_) { errs++; }
+        \\  try { CSV.parse("a,b", { quote: '""' }); } catch (_) { errs++; }
+        \\  try { CSV.parse('"a"x,b'); } catch (_) { errs++; }
+        \\  try { CSV.stringify(); } catch (_) { errs++; }
+        \\  try { CSV.stringify({}); } catch (_) { errs++; }
+        \\  try { new CSV.Parser({ delimiter: 'ab' }); } catch (_) { errs++; }
+        \\  try { CSV.Parser.prototype.push.call({}, 'a'); } catch (_) { errs++; }
+        \\  try { CSV.Parser.prototype.finish.call({}); } catch (_) { errs++; }
+        \\  const pBad = new CSV.Parser();
+        \\  try { pBad.push(); } catch (_) { errs++; }
+        \\  try { pBad.push('"unclosed'); pBad.finish(); } catch (_) { errs++; }
+        \\  const pBad2 = new CSV.Parser();
+        \\  try { pBad2.push('"a"b'); } catch (_) { errs++; }
+        \\  return errs === 14;
+        \\})();
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    try std.testing.expect(c.toBool(ctx, res) == 1);
+}
