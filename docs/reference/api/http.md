@@ -56,7 +56,9 @@ resolved against the launch cwd, symlink-checked, and not moved by
 
 The `FF_CERT` / `FF_KEY` env vars used by `ff start` are read by the CLI and do
 **not** need `--allow-read`. Only paths passed to `http.serve({ tls })` are
-runtime reads.
+runtime reads. Those files are read through `safe_open` (`O_NOFOLLOW` descriptor
+pinning), and the validated cert PEM bytes are cached in memory (`addCaPem`) so
+later outbound TLS initialization never re-opens the caller path.
 
 Full model: [Permissions](/docs/explanation/permissions).
 
@@ -129,7 +131,7 @@ const server = http.serve(
 | `signal` | `AbortSignal` | none | Aborting the signal triggers `server.close()` |
 | `tls` | `{ cert, key }` | none | PEM certificate + private key. Inline PEM (`-----BEGIN `) or file path (each file read up to 512 KB; decoded DER caps: 32 KB chain / 4 certs, 8 KB key). Serves HTTPS/WSS/HTTP/2 **only** (replaces plain HTTP/WS on that listener) |
 | `websocket.open` | `(socket) => void` | none | Fires when a client completes the upgrade |
-| `websocket.message` | `(socket, data) => void` | none | Fires once per complete message (fragments are assembled first); `data` is a string (text) or `Uint8Array` (binary) |
+| `websocket.message` | `(socket, data) => void` | none | Fires once per complete message (fragments are assembled first); `data` is a string (text) or `Uint8Array` (binary). Returned values are freed and thrown exceptions are printed/cleared on every callback |
 | `websocket.close` | `(socket) => void` | none | Fires when a client disconnects |
 
 ## Graceful shutdown: `server.close()` and signals

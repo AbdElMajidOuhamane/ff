@@ -50,7 +50,7 @@ new URL("//cdn.x.dev/a.js", "https://x.dev").href; // "https://cdn.x.dev/a.js"
 | `hash` | yes | Includes leading `#` |
 | `username` | yes | Before `@` |
 | `password` | yes | After `@` |
-| `searchParams` | **no** (read-only own data property) | Live `URLSearchParams` view — mutations sync back to `url.search` / `url.href` |
+| `searchParams` | **no** (non-writable, non-configurable own property) | Live `URLSearchParams` view — mutations sync back to `url.search` / `url.href`; cannot be deleted or replaced |
 
 Setting a component updates the whole URL:
 

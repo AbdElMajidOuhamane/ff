@@ -31,14 +31,20 @@ codebase makes the rest of the documentation predictable.
 │            encoding_tables, text_utils, fetch,   │
 │            websocket, websocket_client, udp,     │
 │            cron, child_process, sqlite, sql,     │
-│            redis, s3, jwt, schema, web_store,    │
-│            logger, router, web_events,           │
-│            compression, binary_native,           │
-│            json_native, ffi, permissions         │
+│            redis, kv, kv_store, queue,           │
+│            queue_store, pubsub, pubsub_broker,   │
+│            dns, embed, embed_bundle, toml_native,│
+│            csv_native, resilience, s3, jwt,      │
+│            schema, web_store, logger, router,    │
+│            web_events, compression,              │
+│            binary_native, json_native, ffi,      │
+│            permissions                           │
 │   net/     http, http_native (512-slot default,  │
 │            up to 65534), http2_server, pg_client,│
 │            redis_client, resp2, async_fetch,     │
-│            tcp_api, udp_native, ws_*, tls*, proxy│
+│            dns_native, dns_wire, tcp_api,        │
+│            udp_native, ws_*, tls*, proxy         │
+│   security/ permissions, deny, safe_open, sandbox│
 │   event/   loop, timers, microtasks              │
 │   types/   Headers, Request, Response, Blob/File,│
 │            FormData, ReadableStream,             │
@@ -64,7 +70,7 @@ codebase makes the rest of the documentation predictable.
 | `src/api/` | Every JS global (`cron`, `stdio`, `fs`, `process`, `ffi`, …) | Looking up a global's behaviour |
 | `src/crypto/` | Dedicated `crypto.bcrypt` worker pool (`bcrypt_pool.zig`) | Password hashing pool and job slots |
 | `src/net/` | HTTP server, HTTP/2, fetch, TCP, UDP, Postgres, TLS, WebSocket | Networking limits or protocol details |
-| `src/security/` | Permission policy + Linux sandbox (`permissions.zig`, `deny.zig`, `sandbox.zig`) | `--allow-*` / `--deny-*` / `--deny-private-net`, `permissions.revoke`, or `--simple-sandbox` (Landlock + seccomp-bpf) |
+| `src/security/` | Permission policy, pinned file I/O, and Linux sandbox (`permissions.zig`, `deny.zig`, `safe_open.zig`, `sandbox.zig`) | `--allow-*` / `--deny-*` / `--deny-private-net`, `permissions.revoke`, `O_NOFOLLOW` descriptor-pinned file reads/writes, or `--simple-sandbox` (Landlock ABI v1–v3 + seccomp-bpf) |
 | `src/event/` | Loop, timers, microtasks | Ordering or liveness questions |
 | `src/types/` | `Headers`, `Request`, `Response`, `Blob`, `File`, `FormData`, `ReadableStream`, `WritableStream` | Fetch/stream API semantics |
 | `src/worker/` | Workers + structured clone | Worker limits |
@@ -109,6 +115,14 @@ the full inventory.
 - **Worker messages** — one small allocation plus a `memcpy` per message.
 - **Postgres arenas** — per-job arena with a 32 KB retain cap plus a job
   freelist, so a warm query path allocates nothing.
+- **Generation-tagged native handles** — `Timeout`, `Worker`, and `Child` pack
+  `(generation, slot)` directly into their native QuickJS opaque pointers (zero
+  heap allocation, tamper-proof from JS); `Queue` consumers and
+  `AbortSignal.timeout` self-timers likewise carry monotonic `u32` generations so
+  stale handles or callbacks never target recycled slots.
+- **52-bit HTTP async park tokens** — parked async handlers carry a monotonic
+  52-bit token alongside the slot ID via `JS_NewCFunctionData`, eliminating
+  15-bit wraparound collisions and saving 64 KiB of static BSS.
 
 "Allocation-free" above means the fast path: a 0-arity handler (`() => ...`)
 with a request head <= 4 KB and a response <= 64 KB makes no Zig heap call.
@@ -119,11 +133,11 @@ spill to the heap, and every HTTP/2 connection allocates a `Session`.
 
 ## Lazy Global API Registry
 
-To keep cold starts fast even with 27 built-in subsystems, `src/engine/lazy_api.zig` registers 54 globals on `globalThis` as lightweight, self-replacing getter/setter accessors backed by a single shared C callback (`magic` index into a `comptime` table):
+To keep cold starts fast even with 34 built-in subsystems, `src/engine/lazy_api.zig` registers 63 globals on `globalThis` as lightweight, self-replacing getter/setter accessors backed by a single shared C callback (`magic` index into a `comptime` table):
 
 - **Zero eager setup** — unused APIs allocate no prototypes, C function tables, or sockets at boot.
 - **Deferred event loop** — entries mark `needs_loop: bool`; purely synchronous scripts never even initialize `libxev`.
-- **Self-replacing** — first property read deletes the lazy accessor for that `ApiId`, runs `setup(ctx)` once, sets a bit in a `u32` `initialized_mask`, and installs the real data property so subsequent accesses have zero indirection.
+- **Self-replacing** — first property read deletes the lazy accessor for that `ApiId`, runs `setup(ctx)` once, sets a bit in a `u64` `initialized_mask`, and installs the real data property so subsequent accesses have zero indirection.
 - **Mock-friendly** — assigning to an uninitialized global (e.g. `globalThis.fetch = mock`) triggers `lazySetter`, replacing the accessor without booting the native subsystem.
 
 ## Zero-Dep TypeScript Stripping

@@ -61,3 +61,5 @@ if (!res.allowed) {
 limiter.reset(clientIp); // clear a single key
 limiter.clear();         // clear all keys
 ```
+
+When `maxKeys` is saturated with active entries, `RateLimiter` fails closed (`allowed: false`) instead of evicting active rate-limited keys.

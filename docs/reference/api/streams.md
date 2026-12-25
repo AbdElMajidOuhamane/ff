@@ -143,7 +143,7 @@ const out = readable.pipeThrough(upper);
 
 - `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"` (`"zstd"` throws `TypeError`).
 - `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
-- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression also caps buffered input at `64 MiB`.
+- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression enforces the `64 MiB` output cap **incrementally while streaming** (aborting decompression bombs immediately without unbounded allocation) and caps buffered input at `64 MiB`.
 - `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid or truncated compressed data rejects on `close()` with `TypeError: DecompressionStream: invalid compressed data`, while trailing bytes written after a complete compressed stream reject `write()` with `TypeError: DecompressionStream: trailing data after end of compressed stream`.
 
 ## HTTP & `Response` integration

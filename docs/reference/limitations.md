@@ -16,7 +16,7 @@ designing are:
 
 | Constraint | Detail |
 |---|---|
-| Policy lifetime | Initial policy parsed at startup; can be narrowed one-way at runtime via `permissions.revoke(...)`, never expanded; read atomically by workers |
+| Policy lifetime | Initial policy parsed at startup; can be narrowed one-way at runtime via `permissions.revoke(...)` (including live deletion from `process.env`), never expanded; read atomically by workers |
 | Scope roots | Resolved against the launch cwd and fixed; `process.chdir()` does not move them |
 | Path scopes | Canonicalized and symlink-resolved; OS `PATH_MAX` (4096 B Linux, 1024 B macOS); no globs or extensions |
 | Network scopes | Host/port match with no DNS (supports `*` and `*.domain` wildcards; `localhost` ≠ `127.0.0.1`); `http.serve` defaults to `0.0.0.0` unless `hostname` is passed |
@@ -24,10 +24,10 @@ designing are:
 | Run scopes | Basename or absolute path; `exec` / `execSync` also need `/bin/sh` |
 | FFI | Bare `--allow-ffi` only; gates every `ffi` entry point except startup snapshot `ffi.allowed`; trust-equivalent to full access |
 | Module loading | `import` and `new Worker(path)` do not need `read`; loaded code runs with the process policy |
-| Isolation | Permission flags alone are an in-process policy layer (a symlink swapped between check and syscall can escape a path scope); on Linux, `--simple-sandbox` adds kernel-level Landlock LSM v1 + seccomp-bpf confinement (`io_uring_setup`/`io_uring_register`/`execve`/`ptrace`/`mount`/`bpf`/module syscalls blocked while `io_uring_enter` stays allowed), failing closed on non-Linux OSes |
+| Isolation | `fs.readFile`/`writeFile`, `Response.file`, TLS cert/key, CA bundles, and Postgres `sslrootcert` use `safe_open` `O_NOFOLLOW` descriptor pinning, and `fs.*Async`/`new Worker` canonicalize at submission. Residual symlink-swap TOCTOU remains on directory ops and third-party DB opens. On Linux, `--simple-sandbox` adds Landlock LSM ABI v1–v3 (failing closed below v3 when write restrictions are active) + a 25-syscall seccomp-bpf denylist (`io_uring_enter` allowed), failing closed on non-Linux OSes |
 | Granularity | Process-global (dynamically updatable via `permissions.revoke`); no per-request or per-user scopes |
 | Deny flags | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` override matching `--allow-*` / `--allow-all` grants (scope required; no `--deny-env` / `--deny-run` / `--deny-ffi`) |
-| SSRF guard | `--deny-private-net` enforces post-DNS blocking of loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres `sql`, `Redis`, and `S3Client` |
+| SSRF guard | `--deny-private-net` enforces post-DNS blocking of loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, `dns`, Postgres `sql`, `Redis`, and `S3Client`; pins proxy `CONNECT` targets to validated IPs and fails closed on proxied plain-HTTP hostnames |
 
 `run` and `ffi` execute arbitrary code with the process's authority. Use
 permissions to reduce mistakes in code you mostly trust, not as the only
@@ -55,7 +55,7 @@ boundary for hostile code.
 | Response body | 10 MB hard cap (64 KB HTTP/1.1 stage buffer spills to the heap; 64 MB process-wide spill budget; up to 256 KB retained per slot) | Beyond 10 MB → `500`; spill budget exhausted → `503` for `Response`/`ArrayBuffer` bodies and `500` for plain `{status, body}` objects; `Response.file(path)` reads up to 50 MB (still subject to the 10 MB cap when sent over `http.serve`) |
 | Response headers | 2048 bytes (HTTP/1.1 status line + user headers); HTTP/2: 128 total Nv slots per response including `:status` and `content-length` (so <= 126 user headers; name <= 64 B, value <= 4096 B) | Extra headers beyond the cap, and HTTP/2 pairs over 64 B name / 4096 B value, are dropped silently |
 | Read/idle deadline | 30s without progress | A connection that receives no bytes for 30s while waiting for headers/body is closed; the deadline restarts on every read, so a trickling client is never expired. The same 30s is the keep-alive idle timeout. Sockets stalled mid-write are not timed out. |
-| Hung handler | 30s | Connection fails with `504` |
+| Hung handler | 30s | Connection fails with `504`; async parked handlers use 52-bit monotonic tokens (no 15-bit wraparound) |
 | Graceful drain | `SHUTDOWN_DRAIN_MS = 5000` ms | Remaining active sockets force-closed after 5s on `server.close()` |
 | Framing strictness | Duplicate/ambiguous Content-Length, Transfer-Encoding, obs-fold, or BWS | Terminated with `400 Bad Request` |
 | Response status | 100..999 | Values outside 100..999 fall back to default (`200`, or `302` in `Response.redirect`) |
@@ -76,11 +76,11 @@ boundary for hostile code.
 | I/O timeout | 30s | Slow servers fail |
 | Redirects | Followed, max 5 hops | Rejects with `"Too many redirects"`; every hop is re-checked against `--allow-net` |
 | Cross-origin credentials | Stripped on cross-origin redirect | `authorization`, `cookie`, `proxy-authorization`, `www-authenticate`, `x-api-key`, `x-auth-token` dropped when changing origin |
-| Header validation | RFC 7230 character validation | Invalid header names or values containing CR/LF/NUL/CTLs throw `TypeError` |
-| Abort / `signal` | `AbortSignal` supported (`init.signal` / `req.signal`) | `timeout` and `redirect` init keys are ignored (`AbortSignal.timeout(ms)` uses 1 slot in the 128-timer table) |
+| Header validation | RFC 7230 character validation + managed request header stripping | Invalid names/values throw `TypeError`; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, and `Proxy-Connection` are stripped from caller-supplied request headers |
+| Abort / `signal` | `AbortSignal` supported (`init.signal` / `req.signal`) | `timeout` and `redirect` init keys are ignored (`AbortSignal.timeout(ms)` uses 1 generation-checked slot in the 128-timer table) |
 | TLS hostnames | DNS SAN verification only | IP-literal TLS hosts (`https://127.0.0.1:...`) fail closed; connect using DNS hostnames |
 | Protocol | HTTP/1.1 | No HTTP/2 client |
-| Proxy | HTTP proxies via env vars (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`); `NO_PROXY` bypass | No SOCKS support; `https://` targets do not support `https://` proxy URLs (TLS-to-proxy; plain `http://` targets do); env is read once at launch |
+| Proxy | HTTP proxies via env vars (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`); `NO_PROXY` bypass | No SOCKS support; under `--deny-private-net`/`--deny-net`, `CONNECT` pins to the validated IP and plain HTTP proxies fail closed for hostnames; env is read once at launch |
 
 ## WebSocket
 
@@ -121,13 +121,13 @@ boundary for hostile code.
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Live timers | 128 (shared across `setTimeout`, `setInterval`, `AbortSignal.timeout`, and `ff.cron`) | `TypeError: too many timers (max 128)` |
+| Live timers | 128 (shared across `setTimeout`, `setInterval`, `AbortSignal.timeout`, and `ff.cron`) | `TypeError: too many timers (max 128)`; `Timeout` handles are generation-tagged so stale handles cannot affect recycled slots |
 | Extra timer args | 8 after `ms` | Beyond 8 throws `TypeError: setTimeout accepts at most 8 callback arguments` (also accepts `{ signal }` or `AbortSignal` as 3rd arg) |
 | Cron jobs (`ff.cron`) | 32 jobs (`MAX_CRON`), no cancel/unref | `TypeError: Max cron jobs (32) exceeded`; `@every` supports `ms`/`s`/`m`; 5-field cron rejects expressions with no match in 366 days |
-| Workers | 8 | `too many workers (max 8)` |
+| Workers | 8 | `too many workers (max 8)`; `Worker` handles are generation-tagged in native opaque pointers and module paths canonicalize at submission |
 | Worker scope | `console`, numeric timers, `queueMicrotask`, `postMessage`, `structuredClone`, `crypto` (`randomUUID`, `getRandomValues`, `subtle`; `crypto.bcrypt` throws), `btoa`, `atob`, `performance` (`performance.now()`), `workerData`, `self` | No `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, `TextEncoder`, `URL`, `Blob`, `process`, `ffi`, `tcp`, `udp`, `ff`, or nested workers; 10 MiB script cap |
 | Worker heap / stack | `min(32 MB, --max-heap)` default (configurable via `--worker-heap`), `--max-stack` JS stack (`>= max(8 MB, 2 * --max-stack)` OS thread stack) | — |
-| Worker message | 4 MB per message | Larger `postMessage` payloads are rejected |
+| Worker message | 4 MB per message | Larger `postMessage` payloads are rejected; serialized error revival is allowlisted to built-in `Error` constructors |
 | `process.nextTick` | Missing | Use `queueMicrotask` |
 
 > [!NOTE]
@@ -177,14 +177,14 @@ queueMicrotask(fn);
 | Statement cache | 64 prepared statements per `Database` handle (FIFO eviction; auto-evicts on `SQLITE_SCHEMA`) | Raw `Statement` objects are not exposed to JS |
 | Parameters | Positional `?` only | Named `:x` / `$x` are not supported; 32-bit signed ints bind as `INTEGER`, larger JS numbers bind as `REAL` (`double`), `BigInt` binds as `NULL` |
 | Integer precision | ±2⁵³ | Beyond → precision loss in JS |
-| Open permissions | `read` + `write` on the file, `write` on the parent | WAL/-shm siblings need the parent; `:memory:` is exempt |
+| Open permissions | `read` + `write` on the file, `write` on the parent | WAL/-shm siblings need the parent; `:memory:` is exempt from path checks but authorizer still blocks `ATTACH`/`DETACH`/`VACUUM INTO`/`load_extension`/`PRAGMA temp_store_directory|data_store_directory|temp_store` |
 
 ## Postgres
 
 | Area | Limit | When hit |
 |------|-------|----------|
 | Pool | 10 connections | Extra queries queue |
-| TLS (`sslmode`) | `verify-full` and `disable` supported via BoringSSL | `sslmode=verify-full` requires `sslrootcert` pointing to valid PEM CA bundle; libpq modes (`require`, `prefer`, `verify-ca`) rejected |
+| TLS (`sslmode`) | `verify-full` and `disable` supported via BoringSSL | `sslmode=verify-full` requires `sslrootcert` (read via `safe_open`); libpq modes (`require`, `prefer`, `verify-ca`) rejected; SCRAM PBKDF2 capped at `600,000` iterations with client-nonce prefix validation |
 | Connection/socket timeouts | None | Slow queries wait indefinitely |
 | `rowCount` | Returned rows only | INSERT/UPDATE row counts are not reported |
 | COPY | Not supported | — |
@@ -211,13 +211,21 @@ queueMicrotask(fn);
 | Platform | POSIX only (macOS/Linux) | Windows throws |
 | stdin, streams, events | Missing | Use `wait()` + captured `stdout` / `stderr` |
 | ff exit | Children are not killed | Call `kill()` yourself |
-| `exec` shell | `exec` / `execSync` always run `/bin/sh -c` | `/bin/sh` must be in `--allow-run`; permitting it permits any command string |
+| `exec` shell | `exec` / `execSync` always run `/bin/sh -c` | `/bin/sh` must be in `--allow-run`; under scoped `--allow-run`, `cwd` and `env` are validated (blocking dangerous loader/toolchain keys) and `Child` handles are generation-tagged natively |
 
 ## Web APIs and helpers
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| `CompressionStream` / `DecompressionStream` | `64 MiB` output; decompression buffers at most `64 MiB` of input | `RangeError: … exceeds 64 MiB limit`; streaming decompression emits only once a complete compressed stream is buffered |
+| `CompressionStream` / `DecompressionStream` | `64 MiB` output (enforced incrementally while streaming); decompression buffers at most `64 MiB` of input | `RangeError: … exceeds 64 MiB limit` immediately on overflow |
+| `URL.searchParams` | Non-configurable, non-writable own property | Cannot be deleted/reassigned; stays safely bound across `url.href` mutations |
+| `RateLimiter` | `maxKeys` default `16,384` (max `65,536`) | Fails closed under active saturation rather than evicting active rate-limited keys |
+| `TOML` | Depth `64`; input/output `16 MiB`; `100,000` keys/array items; `32` dotted key parts | Throws on overflow; `"__proto__"` keys/tables never pollute `Object.prototype` |
+| `CSV` | `10,000` fields/row; `4 MiB`/field; `64 MiB` output | Throws on overflow |
+| `KV` | Key `1..1024` B; value `1 MiB`; batch `256` ops; list `10,000`; `maxEntries` `65,536` (max `1,048,576`); WAL record `4 MiB` | Throws on overflow |
+| `Queue` | Name `1..128` B; payload `1 MiB`; idempotency key `1..128` B; error `1024` B; `100` retries; `32` consumers; concurrency `16` | Generation-tagged consumer stop/callbacks |
+| `dns` | `64` concurrent queries; `5000` ms default timeout | Validates reply source IP/port + question section; honors `--deny-private-net` |
+| `S3Client` presign | `expiresIn` `1..604,800` s (default `3600`); key `<= 1024` B | RFC 2104 streaming HMAC handles secret keys > 252 B |
 | Compression formats | `CompressionStream`: `gzip`, `deflate`, `deflate-raw`. `DecompressionStream`: those plus `zstd` | Unknown formats, or `zstd` compression, throw `TypeError` |
 | `Router` | `4096` nodes/router, `32` params/route, `64` segments/pattern, `65535` bytes/segment | `RangeError: Router capacity exceeded` |
 | `URLPattern` | Pathname-pattern matching only (string or `{ pathname }`); same radix matcher as `Router` | No full WHATWG URLPattern features (hostname/search/hash patterns, regex groups) |

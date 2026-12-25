@@ -30,7 +30,7 @@ const token = jwt.sign(
 
 ## `jwt.verify(token, secret, options?)`
 
-Verifies the signature (`string` or `Uint8Array` secret), `exp` / `nbf` timestamps (with optional `clockTolerance` in seconds), and optional `alg`, `issuer`, `audience`, and `subject` claims. Throws an `Error` if invalid or expired; returns the decoded payload object on success.
+Verifies the signature (`string` or `Uint8Array` secret), `exp` / `nbf` timestamps (with optional finite `clockTolerance` in seconds), and optional `alg`, `issuer`, `audience`, and `subject` claims. Non-finite numbers (`NaN`, `±Infinity`) for `expiresIn`, `notBefore`, or `clockTolerance` throw errors. Throws an `Error` if invalid or expired; returns the decoded payload object on success.
 
 ```js
 try {

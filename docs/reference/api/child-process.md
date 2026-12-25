@@ -77,10 +77,15 @@ restrict which programs run, use `spawn` with an explicit executable and
 arguments instead of `exec`.
 
 > **Security caveat:** a child is a separate OS process. It is **not** bound by
-> the parent's `--allow-read` / `--allow-write` / `--allow-net` scopes and can
-> access anything the OS user can. Its `cwd` and `env` options are likewise not
-> permission-gated. `run` and `ffi` are trust-equivalent to full access; use
-> them only for code and programs you would trust with the whole process.
+> the parent's `--allow-read` / `--allow-write` / `--allow-net` scopes once
+> launched. Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` validate
+> `options.cwd` against `--allow-read`, filter inherited parent env to `PATH` +
+> `--allow-env` keys when `--allow-env` is scoped, and block explicit `env` keys
+> failing `--allow-env` or matching the dangerous loader/toolchain blocklist
+> (`PATH`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`, `PYTHON*`, `PERL5*`,
+> `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`,
+> `JDK_JAVA_OPTIONS`, `OPENSSL_CONF`, `SSH_ASKPASS`, `XDG_CONFIG_HOME`, etc.).
+> Treat allowed executables as high-privilege (trust-equivalent to full access).
 
 Full model: [Permissions](/docs/explanation/permissions).
 
@@ -131,7 +136,7 @@ For `spawn`, the returned object exposes the captured results:
 | `child.signalCode` | `"SIGTERM"`… when signal-killed, else `null` |
 | `child.truncated` | `true` when `maxBuffer` overflowed — the child was sent `SIGTERM` and capturing stopped |
 
-`spawn` results land on the object at the same moment `wait()` resolves:
+`spawn` results land on the object at the same moment `wait()` resolves. `Child` handles carry their slot generation inside the native opaque pointer (no JS-writable `$gen` property), so a stale handle can never signal a recycled child process slot:
 
 ```js
 const child = child_process.spawn("/bin/echo", ["hi"]);

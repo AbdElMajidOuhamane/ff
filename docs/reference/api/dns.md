@@ -9,7 +9,7 @@ The global `dns` namespace performs async DNS queries directly over UDP/TCP wire
 
 ## Permissions
 
-Every call checks `--allow-net` against the target DNS server (`<ip>:<port>`, typically port `53`).
+Every call checks `--allow-net` against the target DNS server (`<ip>:<port>`, typically port `53`) and enforces `--deny-private-net` against custom `options.server` values and system nameserver failover. UDP replies are validated against the expected source IP/port and question section (QNAME/QTYPE/QCLASS) to reject spoofed responses.
 
 ```sh
 ff app.js --allow-net=8.8.8.8:53
@@ -21,15 +21,17 @@ Full model: [Permissions](/docs/explanation/permissions).
 
 | Method | Signature | Description |
 |---|---|---|
-| `dns.resolve(host, rrtype?, options?)` | `(string, string?, object?) → Promise<Array>` | Resolve any supported DNS record type |
+| `dns.resolve(host, rrtype?, options?)` | `(string, string?, object?) → Promise<Array>` | Resolve any supported DNS record type (`A`, `AAAA`, `CNAME`, `MX`, `NS`, `PTR`, `SRV`, `TXT`) |
 | `dns.resolve4(host, options?)` | `(string, object?) → Promise<string[]>` | Resolve IPv4 (`A`) records |
 | `dns.resolve6(host, options?)` | `(string, object?) → Promise<string[]>` | Resolve IPv6 (`AAAA`) records |
-| `dns.resolveTxt(host, options?)` | `(string, object?) → Promise<Array>` | Resolve `TXT` records |
-| `dns.resolveMx(host, options?)` | `(string, object?) → Promise<Array>` | Resolve `MX` records |
+| `dns.resolveTxt(host, options?)` | `(string, object?) → Promise<string[][]>` | Resolve `TXT` records (array of chunk arrays) |
+| `dns.resolveMx(host, options?)` | `(string, object?) → Promise<{ exchange, priority }[]>` | Resolve `MX` records |
 | `dns.resolveCname(host, options?)` | `(string, object?) → Promise<string[]>` | Resolve `CNAME` records |
-| `dns.resolveSrv(host, options?)` | `(string, object?) → Promise<Array>` | Resolve `SRV` records |
+| `dns.resolveSrv(host, options?)` | `(string, object?) → Promise<{ name, port, priority, weight }[]>` | Resolve `SRV` records |
 | `dns.resolveNs(host, options?)` | `(string, object?) → Promise<string[]>` | Resolve `NS` records |
 | `dns.resolvePtr(host, options?)` | `(string, object?) → Promise<string[]>` | Resolve `PTR` records |
+
+Up to `64` concurrent DNS queries are supported (default timeout `5000` ms). Truncated UDP replies (`TC=1`) automatically retry over TCP.
 
 ## Options
 

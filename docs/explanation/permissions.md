@@ -29,7 +29,7 @@ Every command that starts a JS runtime accepts the flags: `ff <file>`,
 |---|---|---|
 | `--allow-read` | `fs` reads, `process.chdir`, `Response.file`, `Database.open`, TLS file paths in `http.serve`, Postgres `sslrootcert` | paths |
 | `--allow-write` | `fs` writes, SQLite database files and their parent directory | paths |
-| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, Postgres, Redis, `S3Client` | `host`, `host:port`, `*.domain` |
+| `--allow-net` | `fetch`, `WebSocket`, `http.serve`, TCP (`tcp.connect`), UDP, `dns`, Postgres, Redis, `S3Client` | `host`, `host:port`, `*.domain` |
 | `--allow-env` | `process.env`, Postgres DSN and TLS variables (`PG*`, `DATABASE_URL`, `PGSSL*`) for the global `sql` | exact names |
 | `--allow-run` | `child_process.spawn` / `exec` / `execSync`, `process.kill` (external PIDs) | basenames or absolute paths (`kill` for `process.kill`) |
 | `--allow-ffi` | every `ffi` entry point except `ffi.allowed` | none — bare only |
@@ -37,8 +37,8 @@ Every command that starts a JS runtime accepts the flags: `ff <file>`,
 | `--deny-read=<paths>` | explicitly deny file paths even when covered by `--allow-read` (`=<paths>` required) | paths |
 | `--deny-write=<paths>` | explicitly deny file paths even when covered by `--allow-write` (`=<paths>` required) | paths |
 | `--deny-net=<hosts>` | explicitly block hosts/ports even when `--allow-net` is active (`=<hosts>` required) | `host`, `host:port`, `*.domain` |
-| `--deny-private-net` | deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS resolution across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, Postgres `sql`, `Redis`, and `S3Client` | none — bare only |
-| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM v1 + seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes (enforced in `ff <file>`, `ff -e`, `ff start`, `--standalone`, and `ff --watch`; not applied in `ff test` or `ff repl`) | none — bare only |
+| `--deny-private-net` | deny loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 after DNS resolution across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, `dns`, Postgres `sql`, `Redis`, and `S3Client`; pins proxy `CONNECT` targets to validated IPs and fails closed on proxied plain-HTTP hostnames | none — bare only |
+| `--simple-sandbox` | enable Linux OS sandbox (`PR_SET_NO_NEW_PRIVS` + Landlock LSM ABI v1–v3, failing closed on ABI `< 3` when write restrictions are active + 25-syscall seccomp-bpf keeping `io_uring_enter` allowed); fails closed on non-Linux OSes (enforced in `ff <file>`, `ff -e`, `ff start`, `--standalone`, and `ff --watch`; not applied in `ff test` or `ff repl`) | none — bare only |
 
 Rules:
 
@@ -126,7 +126,17 @@ Rules:
 - `exec` and `execSync` always run `/bin/sh -c`. They need `/bin/sh` in scope,
   and granting `/bin/sh` permits any command string. `spawn` checks only
   `argv[0]`, so spawning a shell has the same effect.
-- `run` is trust-equivalent to full process access. Treat it like `--allow-all`.
+- Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` validate
+  `options.cwd` against `--allow-read`, filter inherited parent environment
+  variables to `PATH` + `--allow-env` keys when `--allow-env` is scoped, and
+  block explicit `env` keys that fail `--allow-env` or match the dangerous
+  loader/toolchain blocklist (`PATH`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`,
+  `PYTHON*`, `PERL5*`, `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `OPENSSL_CONF`, `OPENSSL_ENGINES`,
+  `PROMPT_COMMAND`, `CDPATH`, `EDITOR`, `VISUAL`, `PAGER`, `SSH_ASKPASS`,
+  `ASKPASS`, `SSLKEYLOGFILE`, `CURL_HOME`, `WGETRC`, `XDG_CONFIG_HOME`, etc.).
+- Even with these checks, allowed binaries execute as the OS user — treat
+  `run` as high-privilege (trust-equivalent to full process access).
 
 ## FFI
 
@@ -157,7 +167,10 @@ Rules:
 | `http.serve({ tls })` | `read` for file paths | before the TLS files are loaded |
 | `tcp.connect(host, port)` | `net` on `host:port` | before connecting |
 | `udp.socket(...).bind()` / `.connect()` / `.sendto()` | `net` on the address | before the syscall |
+| `dns.resolve*` | `net` on the target DNS server (plus `--deny-private-net` check on custom `options.server` and system failover) | before the query |
 | `Database.open` | `read` + `write` on the file, `write` on the parent | before `sqlite3_open` |
+| `KV.open` | `read` + `write` on the file, `write` on the parent (`:memory:` exempt) | before opening the log |
+| `Queue.open` | `read` + `write` on the file, `write` on the parent (`:memory:` exempt) | before `sqlite3_open` |
 | `new SQL(dsn \| options)` | `net` on host/port, plus `read` on `sslrootcert` if TLS is enabled | before the pool is created |
 | global `sql` | `net`, `read` on `sslrootcert` (if TLS enabled), plus `env` for `PG*` / `PG_TEST_DSN` / `DATABASE_URL` / `PGSSL*` | before the first query |
 | `new Redis` / `redis` | `net` on `host:port` | before connecting |
@@ -221,7 +234,7 @@ Details:
   Revocation caveats:
   - Scoped revocation works for `read`/`write` (`path`), `net` (`host`), and `env` (`variable`); `run` and `ffi` revoke whole-category only.
   - Under bare `--allow-env`, revoking `{ name: "env", variable: "X" }` drops **all** `env` permissions (per-variable removal only applies when `--allow-env=A,B` was scoped).
-  - Because `process.env` is built once at startup, revoking `env` does not delete keys already on `process.env` — it affects `permissions.env` and subsequent runtime `checkEnv` calls (such as lazy global `sql` init).
+  - Revoking `env` **live-deletes** the revoked keys from `process.env` (per-variable when `--allow-env` was scoped, or all keys on a full revoke) in addition to updating `permissions.env` and subsequent runtime `checkEnv` calls.
   - `ffi.allowed` is a startup snapshot boolean and stays `true` after `permissions.revoke({ name: "ffi" })`, whereas `permissions.ffi` flips to `false` and `ffi.*` calls throw `PermissionDenied`.
 - Workers share the process-global policy dynamically.
 - `ff --watch` forwards permission flags (placed after `--watch`) to the child it restarts.
@@ -246,8 +259,18 @@ runtime APIs. They are not gated by these flags.
 
 Permission flags alone are an **in-process policy layer, not an OS sandbox**.
 
-- A path is canonicalized and then passed to a normal filesystem syscall. A
-  symlink swapped between the check and the syscall can escape the scope.
+- `fs.readFile`, `fs.writeFile`, `Response.file`, `http.serve` TLS cert/key
+  loads, `tls` CA bundle loads, and Postgres `sslrootcert` reads are pinned
+  through `safe_open` (`O_NOFOLLOW` descriptor walks), and `http.serve` caches
+  validated PEM bytes in memory (`addCaPem`) so later outbound TLS setup never
+  re-opens a saved path.
+- `fs.*Async()` and `new Worker()` canonicalize relative paths at submission
+  time so a subsequent `process.chdir()` cannot redirect the operation outside
+  the checked scope.
+- Residual symlink-swap TOCTOU remains on path-based directory operations
+  (`fs.exists`/`mkdir`/`rm`/`readdir`/`glob`) and third-party database opens
+  (`Database.open`, `KV.open`, `Queue.open`) when another process mutates the
+  filesystem concurrently.
 - `run` and `ffi` are trust-equivalent to full access; native code and child
   processes are not confined unless OS sandboxing is enabled.
 - Module loading is a carve-out. Importing untrusted code gives that code the
@@ -257,13 +280,22 @@ Permission flags alone are an **in-process policy layer, not an OS sandbox**.
 For OS-level isolation on Linux and SSRF hardening:
 
 - **`--simple-sandbox`** enables kernel-level confinement (`PR_SET_NO_NEW_PRIVS` +
-  Landlock LSM ABI v1 matching your `--allow-read`/`--allow-write` scopes +
-  seccomp-bpf blocking `io_uring_setup`, `io_uring_register`, `execve`,
-  `execveat`, `ptrace`, `mount`, `bpf`, and module syscalls while keeping
-  `io_uring_enter` fast); it fails closed on non-Linux OSes.
+  Landlock LSM ABI v1–v3 matching your `--allow-read`/`--allow-write` scopes,
+  failing closed on ABI `< 3` when write restrictions are active so
+  `LANDLOCK_ACCESS_FS_TRUNCATE` is enforced + a 25-syscall seccomp-bpf denylist
+  blocking `io_uring_setup`, `io_uring_register`, `execve`, `execveat`,
+  `ptrace`, `mount`, `umount2`, `bpf`, `init_module`, `finit_module`,
+  `delete_module`, `kexec_load`, `kexec_file_load`, `reboot`, `unshare`,
+  `setns`, `open_by_handle_at`, `process_vm_readv`, `process_vm_writev`,
+  `pidfd_open`, `pidfd_getfd`, `userfaultfd`, `perf_event_open`, `pivot_root`,
+  and `chroot` while keeping `io_uring_enter` fast); it fails closed on
+  non-Linux OSes.
 - **`--deny-private-net`** performs post-DNS IP checks to block loopback,
   RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private
   IPv6 addresses even when DNS resolves an external hostname to an internal IP.
+  When an HTTP proxy is configured, `CONNECT` tunnels pin to the validated IP
+  literal (keeping the hostname for TLS SNI/cert verification) and plain HTTP
+  proxy requests fail closed for non-IP-literal hostnames.
 
 ## Migration
 

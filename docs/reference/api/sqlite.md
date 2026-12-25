@@ -199,6 +199,17 @@ db.close();            // release the handle — queries and a second close() th
 
 Raise the timeout when workers or concurrent writers contend; lower it to fail fast on deadlock-prone flows.
 
+## Security & authorizer
+
+Every opened handle (including `:memory:`) installs a SQLite authorizer that blocks filesystem-escape and dynamic-loading statements:
+
+- `ATTACH DATABASE` / `DETACH DATABASE`
+- `VACUUM INTO`
+- `load_extension`
+- `PRAGMA temp_store_directory`, `PRAGMA data_store_directory`, and `PRAGMA temp_store`
+
+`:memory:` databases are pinned to `PRAGMA temp_store = MEMORY` so temporary btrees cannot spill outside `--allow-write` scopes. Native error strings from `execNoArgs` are always freed with `sqlite3_free`.
+
 ## Practical example: notes API on disk
 
 ```js

@@ -21,7 +21,7 @@ w.postMessage({ password: "hunter2" });
 | | |
 |---|---|
 | Signature | `new Worker(path, options?)` |
-| `path` | Path to a JS file, resolved from `process.cwd()` (auto-probes `<path>.js` if omitted) |
+| `path` | Path to a JS file, resolved and canonicalized at submission time from `process.cwd()` (auto-probes `<path>.js` if omitted; immune to later `process.chdir()` races) |
 | `options.data` | Any **structured-cloneable** value → `workerData` in the worker |
 
 Throws `TypeError: Worker requires a module path` with no argument.
@@ -150,7 +150,8 @@ w.terminate();
 ```
 
 - A worker with an idle loop (timers/handlers) or a live slot **does not auto-release** — call `w.terminate()` when finished so the main process exits and the slot frees.
-- `terminate()` is immediate; pending `postMessage`s in flight are lost.
+- `terminate()` is immediate; pending `postMessage`s in flight are lost. `Worker` handles carry their slot generation in the native opaque pointer, so stale handles (and GC finalizers) can never message or terminate a recycled worker slot.
+- Serialized `Error` revival in `postMessage` and `structuredClone` is restricted to built-in `Error` constructors (forged marker objects cannot invoke arbitrary globals such as `eval`).
 - An uncaught throw during **top-level script evaluation** fires `onerror` on the parent and terminates the worker thread immediately (the parent still holds the worker slot open until `w.terminate()` is called). Uncaught errors inside `onmessage`, timer callbacks, or microtasks also fire `onerror` on the parent, while leaving the worker thread running until `terminate()`.
 
 ## Gotchas

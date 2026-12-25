@@ -32,15 +32,15 @@ Passing no path or `":memory:"` opens an in-memory store. URI filenames (`file:.
 |---|---|---|
 | `KV.open(path?, options?)` | `(string?, object?) → KV` | Open or create a KV store (`":memory:"` by default) |
 | `kv.get(key)` | `(string) → any \| undefined` | Return the stored value, or `undefined` if missing/expired |
-| `kv.getEntry(key)` | `(string) → { value, expiresAt } \| null` | Return value and expiration timestamp (`ms`, or `null` if no TTL) |
+| `kv.getEntry(key)` | `(string) → { key, value, version, expiresAt } \| null` | Return full entry metadata (`expiresAt` in `ms`, or `null` if no TTL) |
 | `kv.set(key, value, options?)` | `(string, any, { ttlMs? }?) → undefined` | Store a string, binary buffer, or JSON value |
 | `kv.has(key)` | `(string) → boolean` | Check whether a live key exists |
 | `kv.delete(key)` | `(string) → boolean` | Delete a key |
 | `kv.incr(key, delta?, options?)` | `(string, number?, { ttlMs? }?) → number` | Increment an integer counter atomically |
-| `kv.list(options?)` | `(object?) → Array` | List entries (up to `10000` per call) |
-| `kv.batch(ops)` | `(Array) → undefined` | Apply up to `256` operations atomically |
-| `kv.compact()` | `() → undefined` | Rewrite the log file to reclaim dead bytes |
-| `kv.stats()` | `() → object` | Return `{ liveBytes, totalBytes, deadBytes, version, closed, ... }` |
+| `kv.list(options?)` | `(object?) → Array` | List entries matching `{ prefix?, start?, end?, limit?, reverse?, keysOnly? }` (up to `10000` per call) |
+| `kv.batch(ops)` | `(Array) → { ok, version }` | Apply up to `256` operations atomically: `{ type: "check", key, version }`, `{ type: "set", key, value, ttlMs? }`, `{ type: "delete", key }`, `{ type: "incr", key, delta?, ttlMs? }` |
+| `kv.compact()` | `() → { liveEntries, bytesBefore, bytesAfter }` | Rewrite the log file to reclaim dead bytes |
+| `kv.stats()` | `() → { entries, liveBytes, totalBytes, deadBytes, version, closed }` | Return store statistics and state |
 | `kv.clear()` | `() → undefined` | Delete all entries |
 | `kv.close()` | `() → undefined` | Close the store handle |
 

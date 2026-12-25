@@ -126,7 +126,7 @@ const res = await fetch("https://example.com/api", {
 | `new AbortController()` | Creates `{ signal, abort(reason?) }` |
 | `AbortSignal.abort(reason?)` | Returns an already-aborted `AbortSignal` (`AbortSignal` is a constructor function, so `instanceof AbortSignal` works, though `new AbortSignal()` throws `TypeError: Illegal constructor`) |
 | `AbortSignal.any(iterable)` | Returns an `AbortSignal` that aborts when any signal in `iterable` aborts (up to 256 dependents) |
-| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with a `DOMException` named `TimeoutError` (falling back to `Error` if `DOMException` is unavailable) after `ms`. It consumes one of the 128 timer slots as soon as it is created (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
+| `AbortSignal.timeout(ms)` | Returns an `AbortSignal` that aborts with a `DOMException` named `TimeoutError` (falling back to `Error` if `DOMException` is unavailable) after `ms`. It consumes one generation-checked slot in the 128-timer table (a 129th live `AbortSignal.timeout()` throws `TypeError: too many timers (max 128)`); the timer is unref'd until a listener is attached, so it does not hold the process open |
 | `signal.aborted` / `signal.reason` | Boolean state and rejection reason. With no argument the reason is a `DOMException` with `name: "AbortError"` and `message: "The operation was aborted"` |
 | `signal.throwIfAborted()` | Throws `signal.reason` if `signal.aborted` is `true` |
 | `signal.onabort` / `addEventListener("abort", fn)` / `removeEventListener("abort", fn)` | Abort listeners (takes 2 args; listeners fire at most once and clear on abort) |
@@ -226,7 +226,7 @@ h.size();              // header count
 | `entries()` / `keys()` / `values()` / `forEach()` | Iterate (`entries()`/`values()` return raw entry arrays; `keys()` deduplicates names) |
 | `toString()` / `size()` | Debug string (`\r\n`-joined) / raw entry count |
 
-Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeError`.
+Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeError`. Managed/hop-by-hop request headers (`host`, `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `proxy-connection`) are stripped from caller-supplied headers so requests cannot smuggle duplicate framing or spoof `Host`. URLs are normalized with the same WHATWG parser as `new URL()` before checking permissions and connecting.
 
 ## Redirects
 
@@ -261,7 +261,11 @@ and its subdomains (`example.com` also matches `api.example.com`); append
 are supported (no SOCKS). For `https://` targets the proxy URL must be
 `http://`: a TLS (`https://`) proxy URL is rejected in the `CONNECT` tunnel
 and the request fails with `"Network error"`; `http://` targets go through
-the std proxy path, which also accepts a TLS proxy URL.
+the std proxy path, which also accepts a TLS proxy URL. When
+`--deny-private-net` or `--deny-net` is active, `CONNECT` tunnels pin to the
+pre-validated IP literal (preserving the hostname for TLS SNI and certificate
+verification), and plain `http://` proxy requests fail closed for
+non-IP-literal hostnames so the proxy cannot re-resolve them to private IPs.
 
 ```sh
 HTTP_PROXY=http://127.0.0.1:8080 ff client.js --allow-net=api.example.com:443

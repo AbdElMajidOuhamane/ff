@@ -37,6 +37,7 @@ ff script.js --allow-read=. --allow-write=./out
   `process.chdir()` does not move them.
 - Matching is component-exact: `--allow-read=/srv/app` covers
   `/srv/app/data.json`, not `/srv/app2/data.json`.
+- `readFile`, `writeFile`, and their `*Async` counterparts use `safe_open` (`O_NOFOLLOW` descriptor-pinned walks). `*Async` calls canonicalize relative paths at submission time so a subsequent `process.chdir()` cannot redirect them outside the checked scope.
 - Symlinks are resolved before matching. The target must be inside a scope; a
   symlink inside an allowed directory that points outside is denied. Writes
   through a dangling symlink are denied.

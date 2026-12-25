@@ -190,7 +190,9 @@ ff app.js \
 
 - `sslrootcert` points to a PEM-encoded CA bundle (capped at 512 KB, up to 24 anchors).
 - `sslmode=verify-full` requires a DNS hostname — IP literals (`127.0.0.1`, `::1`) are rejected (currently `new SQL(...)` throws `InternalError: out of memory` for IP literals due to an error-wrapping quirk).
-- When `sslmode=verify-full`, reading `sslrootcert` is checked against `--allow-read`. In `new SQL(...)`, a denied path wraps into `TypeError: SQL: TLS setup failed (PermissionDenied)` (not `PermissionDenied`). On the global `sql` instance, the first call reports `PermissionDenied: sql requires --allow-net for 'configured host'` (and subsequent calls throw `TypeError: PoolFailed` / `TypeError: no database pool`).
+- When `sslmode=verify-full`, reading `sslrootcert` is checked against `--allow-read` and read via `safe_open` (`O_NOFOLLOW` descriptor pinning). In `new SQL(...)`, a denied path wraps into `TypeError: SQL: TLS setup failed (PermissionDenied)` (not `PermissionDenied`). On the global `sql` instance, the first call reports `PermissionDenied: sql requires --allow-net for 'configured host'` (and subsequent calls throw `TypeError: PoolFailed` / `TypeError: no database pool`).
+- SCRAM-SHA-256 authentication caps server-requested PBKDF2 iterations at `600,000` and verifies the server nonce starts with the client nonce.
+- `Pool`, `Tx`, and `Conn` lifetimes are reference-counted; GC finalizers close native state without invoking JS promise callbacks.
 - **Anchor sealing:** The CA trust store is process-global and sealed after the first TLS pool initializes it. Subsequent pools silently reuse the sealed anchor store and ignore differing `sslrootcert` values.
 - Environment variables: `PGSSLMODE` and `PGSSLROOTCERT` configure TLS for the global `sql` instance (when permitted by `--allow-env`).
 

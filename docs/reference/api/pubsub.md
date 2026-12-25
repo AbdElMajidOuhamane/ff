@@ -22,7 +22,7 @@ Requires **no permission flags**.
 | `pubsub.once(topic, callback)` | `(string, Function) → Function` | Subscribe for a single message delivery |
 | `pubsub.publish(topic, data)` | `(string, any) → undefined` | Publish a message to all subscribers of `topic` |
 | `pubsub.unsubscribe(topic, callback?)` | `(string, Function?) → number` | Remove one handler (or all handlers for `topic`), returning count removed |
-| `pubsub.stats()` | `() → { endpoints, subscriptions, ... }` | Return broker statistics |
+| `pubsub.stats()` | `() → { endpoints, subscriptions, published, delivered, dropped }` | Return broker statistics |
 
 Topics must be non-empty strings. Callbacks receive `(data, topic)`.
 

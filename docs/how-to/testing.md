@@ -167,7 +167,7 @@ runs build + C fixtures, `zig build test`, then `test/run.sh`. `make ci` adds
 
 ## Fuzz runner
 
-Run `zig build fuzz -Doptimize=ReleaseSafe -- <target|smoke> [seed] [--events-max=N]`. Missing or unknown targets and invalid arguments print usage and exit with status `2`. `make fuzz` runs all 21 fuzz targets (including `ts_strip` and `jwt`), and `make cov` generates merged Zig unit + fuzz coverage into `kcov-output/`.
+Run `zig build fuzz -Doptimize=ReleaseSafe -- <target|smoke> [seed] [--events-max=N]`. Missing or unknown targets and invalid arguments print usage and exit with status `2`. `zig build fuzz -- smoke` runs all **36 fuzz targets** (`ws_frame`, `http_request`, `http2_stream`, `semver`, `upgrade_sig`, `tls_pem`, `tls_engine`, `dns_wire`, `utf8`, `permissions`, `limits`, `cron`, `env_file`, `formdata`, `url`, `pg_dsn`, `json_native`, `toml`, `csv`, `compression`, `router`, `binary_native`, `text_utils`, `resp2`, `ts_strip`, `jwt`, `kv`, `queue`, `embed`, `pubsub`, `resilience`, `s3`, `web_store`, `proxy`, `imprint`, `sandbox`), and `make cov` generates merged Zig unit + fuzz coverage into `kcov-output/`.
 
 ## Async and server tests
 

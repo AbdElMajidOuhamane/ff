@@ -5,7 +5,7 @@ description: Native zero-dependency TOML parser and serializer (TOML.parse / TOM
 
 # `TOML`
 
-`TOML` provides a native, zero-dependency TOML parser and serializer with bounded limits and prototype-pollution protection (`"__proto__"` is defined as a normal own data property).
+`TOML` provides a native, zero-dependency TOML parser and serializer with bounded limits and prototype-pollution protection (`"__proto__"` keys, tables, dotted paths, and arrays of tables never follow `Object.prototype` and are always defined as own data properties).
 
 ## Permissions
 

@@ -19,7 +19,7 @@ flag a global needs; `—` means it is always available. Full model:
 | Global | What it is | Permission | Reference |
 |---|---|---|---|
 | `console` | Output, colored aliases, `time`/`timeLog`/`timeEnd` | — | [console](/docs/reference/api/console) |
-| `setTimeout`, `clearTimeout` | One-shot timer (max 128 live) | — | [Timers](/docs/how-to/timers) |
+| `setTimeout`, `clearTimeout` | One-shot timer (max 128 live; generation-tagged `Timeout` handle) | — | [Timers](/docs/how-to/timers) |
 | `setInterval`, `clearInterval` | Repeating timer | — | [Timers](/docs/how-to/timers) |
 | `queueMicrotask` | Run before the next timer or I/O callback | — | [Event loop](/docs/explanation/event-loop) |
 | `performance` | `performance.now()` (monotonic ms) and `performance.timeOrigin` | — | [performance](/docs/reference/api/performance) |

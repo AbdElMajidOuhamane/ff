@@ -32,9 +32,9 @@ const q = Queue.open("jobs.db", {
 |---|---|---|
 | `Queue.open(path?, options?)` | `(string?, object?) → Queue` | Open or create a queue (`":memory:"` supported) |
 | `q.enqueue(name, payload, options?)` | `(string, any, object?) → number` | Enqueue a job and return its ID |
-| `q.consume(name, handler, options?)` | `(string, Function, object?) → { stop() }` | Register a consumer for jobs of `name` |
+| `q.consume(name, handler, options?)` | `(string, Function, { concurrency?, pollIntervalMs? }?) → { stop() }` | Register a consumer for jobs of `name`. Returned `stop()` handles and in-flight callbacks are generation-tagged so a stale handle cannot stop or mutate a recycled consumer slot |
 | `q.get(id)` | `(number) → Job \| null` | Fetch a job record by ID |
-| `q.stats(name?)` | `(string?) → object` | Return `{ pending, running, completed, dead, ... }` |
+| `q.stats(name?)` | `(string?) → { pending, running, completed, dead, total }` | Return job counts across states (optionally filtered by job `name`) |
 | `q.deadLetters(name?, limit?)` | `(string?, number?) → Job[]` | List dead-letter jobs |
 | `q.retryDead(id)` | `(number) → boolean` | Move a dead-letter job back to `pending` |
 | `q.purge(status?, name?)` | `(string?, string?) → number` | Delete jobs matching `status` and optional `name` |
