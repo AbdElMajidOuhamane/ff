@@ -38,7 +38,7 @@ Node and Bun run with the process's full authority. Fairyfly is
 | Child processes | always | `--allow-run=<program>` |
 | Native addons / FFI | always | `--allow-ffi` |
 
-The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading (`import`, `new Worker(path)`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/concepts/permissions).
+The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading (`import`, `new Worker(path)`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/explanation/permissions).
 
 ## Missing vs Node
 
@@ -56,7 +56,7 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `path` / `os` / `util` / `events` | absent | string ops, `URL`, arrays |
 | `stream` | absent | arrays, `Response.text()`, `ReadableStream` |
 | `child_process` | partial | `spawn` / `exec` / `execSync` — no streams, stdin, or fork |
-| `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/guides/tls)), `tcp.connect`, `udp.socket` |
+| `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/how-to/tls)), `tcp.connect`, `udp.socket` |
 | `worker_threads` | absent | global `Worker` |
 | `zlib` | partial | `CompressionStream` / `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, plus `zstd` decompression); use `ffi` for raw zlib bindings |
 | `fs.promises` | absent | `fs.readFileAsync()` and friends |
@@ -148,8 +148,8 @@ Native access needs an explicit grant at launch:
 
 ## See also
 
-- [Permissions](/docs/concepts/permissions) — flags, scopes, error contract
-- [API overview](/docs/api/overview) — every global, linked
+- [Permissions](/docs/explanation/permissions) — flags, scopes, error contract
+- [API overview](/docs/reference/api/overview) — every global, linked
 - [Limitations](/docs/reference/limitations) — every hard cap
-- [Modules](/docs/guides/modules) — ESM resolution rules
-- [Errors and exit codes](/docs/concepts/errors)
+- [Modules](/docs/how-to/modules) — ESM resolution rules
+- [Errors and exit codes](/docs/explanation/errors)

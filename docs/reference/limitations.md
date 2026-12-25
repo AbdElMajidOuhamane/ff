@@ -11,7 +11,7 @@ Fairyfly trades breadth for speed and auditability. This page lists every hard c
 ## Permissions
 
 Native APIs are deny-by-default. The full model lives in
-[Permissions](/docs/concepts/permissions); the constraints that matter when
+[Permissions](/docs/explanation/permissions); the constraints that matter when
 designing are:
 
 | Constraint | Detail |

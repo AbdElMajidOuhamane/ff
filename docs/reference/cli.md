@@ -124,7 +124,7 @@ try {
 }
 ```
 
-Full flag and scope reference: [Permissions](/docs/concepts/permissions).
+Full flag and scope reference: [Permissions](/docs/explanation/permissions).
 
 ## Run a file
 
@@ -146,7 +146,7 @@ ff server.js --ca ./ca.pem
 ff server.js --allow-net=0.0.0.0:3000 --allow-read=./public
 ```
 
-Native APIs are denied unless the matching flag is present. A denied call throws before it reaches the OS; see [Permissions](/docs/concepts/permissions).
+Native APIs are denied unless the matching flag is present. A denied call throws before it reaches the OS; see [Permissions](/docs/explanation/permissions).
 
 ```sh
 ff server.js --allow-ffi
@@ -155,7 +155,7 @@ ff server.js --allow-ffi
 `--allow-ffi` unlocks the `ffi` global. Native code and raw pointer/memory
 helpers bypass every other permission and sandbox guarantee; without the flag
 every `ffi` entry point except `ffi.allowed` denies, and `ffi.allowed` is
-`false`. See [FFI](/docs/api/ffi) for the full API and security contract.
+`false`. See [FFI](/docs/reference/api/ffi) for the full API and security contract.
 
 ## Evaluate inline code
 
@@ -391,7 +391,7 @@ Runs as a lightweight supervisor process that watches `dirname(target)` (or `.` 
 
 ```sh
 ff --version
-# ff 0.5.0 (macos-aarch64)
+# ff 0.6.0 (macos-aarch64)
 ```
 
 ## Runtime & proxy environment
@@ -413,7 +413,7 @@ proxy environment variables. They are read once at process start:
 | `NO_PROXY` / `no_proxy` | comma-separated bypass list (`*` bypasses all; `host`, `.host`, `host:port` accepted) |
 
 Proxy URLs may carry credentials (`http://user:pass@proxy:8080`). SOCKS is
-not supported. See [fetch Proxies](/docs/api/fetch#proxies) for matching
+not supported. See [fetch Proxies](/docs/reference/api/fetch#proxies) for matching
 details and examples.
 
 ## Summary

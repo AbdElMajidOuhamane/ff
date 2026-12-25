@@ -16,10 +16,10 @@
 
 <p>
   <a href="https://www.fairyfly.dev/docs">Documentation</a> ·
-  <a href="https://www.fairyfly.dev/docs/getting-started/quickstart">Quickstart</a> ·
+  <a href="https://www.fairyfly.dev/docs/tutorials/quickstart">Quickstart</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#security--permissions">Permissions</a> ·
-  <a href="https://www.fairyfly.dev/docs/api/overview">API Reference</a> ·
+  <a href="https://www.fairyfly.dev/docs/reference/api/overview">API Reference</a> ·
   <a href="#cli-at-a-glance">CLI</a>
 </p>
 
@@ -86,7 +86,7 @@ ff start
 ff --watch main.js
 ```
 
-For full setup details (including PATH setup, Docker seccomp notes, and troubleshooting), see the [Installation guide](https://www.fairyfly.dev/docs/getting-started/installation) or [Building from source](#building-from-source).
+For full setup details (including PATH setup, Docker seccomp notes, and troubleshooting), see the [Installation guide](https://www.fairyfly.dev/docs/tutorials/installation) or [Building from source](#building-from-source).
 
 ---
 
@@ -94,7 +94,7 @@ For full setup details (including PATH setup, Docker seccomp notes, and troubles
 
 Three copy-pasteable programs covering the core backend loop — serve, call, store. Each command carries only the minimum permission flags it needs.
 
-### 1. HTTP Server ([HTTP Server guide](https://www.fairyfly.dev/docs/guides/http-server))
+### 1. HTTP Server ([HTTP Server guide](https://www.fairyfly.dev/docs/how-to/http-server))
 
 ```js
 // server.js
@@ -110,7 +110,7 @@ ff server.js --allow-net=0.0.0.0:3000
 # curl http://127.0.0.1:3000/json  ->  {"ok":true}
 ```
 
-### 2. Outbound Fetch ([Fetch Client guide](https://www.fairyfly.dev/docs/guides/fetch-client))
+### 2. Outbound Fetch ([Fetch Client guide](https://www.fairyfly.dev/docs/how-to/fetch-client))
 
 ```js
 // client.js
@@ -126,7 +126,7 @@ console.log(res.status, await res.text());
 ff client.js --allow-net=api.example.com:443
 ```
 
-### 3. Built-in SQLite ([SQLite API](https://www.fairyfly.dev/docs/api/sqlite))
+### 3. Built-in SQLite ([SQLite API](https://www.fairyfly.dev/docs/reference/api/sqlite))
 
 ```js
 // notes.js
@@ -148,22 +148,22 @@ ff notes.js --allow-read=notes.db --allow-write=.
 
 ## Batteries Included — One Binary
 
-No `npm install` required for core backend primitives. Full signatures live in the [API Overview](https://www.fairyfly.dev/docs/api/overview).
+No `npm install` required for core backend primitives. Full signatures live in the [API Overview](https://www.fairyfly.dev/docs/reference/api/overview).
 
 | Capability | What's built in | Reference |
 |---|---|---|
-| **TypeScript** | Zero-dependency `.ts`/`.mts`/`.cts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/guides/typescript) |
-| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server (configurable up to 65534 via `--max-connections`), declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
-| **TLS** | BoringSSL TLS 1.2 & TLS 1.3 for HTTPS, WSS, Postgres `sslmode=verify-full`, and Redis `rediss://` | [TLS guide](https://www.fairyfly.dev/docs/guides/tls) |
-| **SQLite, Postgres & Redis** | Embedded `Database` (WAL), native `sql`/`SQL` Postgres pool, and `Redis` RESP2 client | [SQLite](https://www.fairyfly.dev/docs/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/api/postgres) · [Redis](https://www.fairyfly.dev/docs/api/redis) |
-| **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/api/jwt) · [S3](https://www.fairyfly.dev/docs/api/s3) |
-| **Validation, Web Store & Logging** | `Schema`/`validate`, `cookies`, LRU+TTL `Cache`, `RateLimiter`, structured JSON `Logger`/`log` | [Schema](https://www.fairyfly.dev/docs/api/schema) · [Web Store](https://www.fairyfly.dev/docs/api/web-store) · [Logger](https://www.fairyfly.dev/docs/api/logger) |
-| **WebSocket, TCP & UDP** | Automatic server upgrades, `WebSocket` client, `tcp.connect` (128 slots), `udp` datagrams | [`WebSocket`](https://www.fairyfly.dev/docs/api/websocket) · [`tcp`](https://www.fairyfly.dev/docs/api/tcp) · [`udp`](https://www.fairyfly.dev/docs/api/udp) |
-| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream` | [`fetch`](https://www.fairyfly.dev/docs/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/api/streams) |
-| **Workers & Processes** | Up to 8 OS-thread `Worker`s, `child_process` (`spawn`/`exec`/`execSync`), `ffi` (source builds) | [`Worker`](https://www.fairyfly.dev/docs/api/worker) · [`child_process`](https://www.fairyfly.dev/docs/api/child-process) |
-| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder`, `EventTarget`/`DOMException`, `navigator`, `escapeHtml`, `Uint8Array` helpers | [`crypto`](https://www.fairyfly.dev/docs/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/api/url) · [Web events](https://www.fairyfly.dev/docs/api/web-events) · [Global helpers](https://www.fairyfly.dev/docs/api/global-helpers) |
-| **FS, Timers & Cron** | Sync & `*Async` `fs`, `setTimeout`/`setInterval`, `queueMicrotask`, `ff.cron` (UTC cron & `@every`) | [`fs`](https://www.fairyfly.dev/docs/api/fs) · [`ff.cron`](https://www.fairyfly.dev/docs/api/cron) |
-| **Packaging & Binaries** | Pure-JS ESM package manager (`ff imprint`/`sever`) + bytecode & standalone executables (`ff compile`) | [Packages](https://www.fairyfly.dev/docs/guides/packages) · [Bytecode](https://www.fairyfly.dev/docs/guides/bytecode) |
+| **TypeScript** | Zero-dependency `.ts`/`.mts`/`.cts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/how-to/typescript) |
+| **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server (configurable up to 65534 via `--max-connections`), declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/reference/api/http) |
+| **TLS** | BoringSSL TLS 1.2 & TLS 1.3 for HTTPS, WSS, Postgres `sslmode=verify-full`, and Redis `rediss://` | [TLS guide](https://www.fairyfly.dev/docs/how-to/tls) |
+| **SQLite, Postgres & Redis** | Embedded `Database` (WAL), native `sql`/`SQL` Postgres pool, and `Redis` RESP2 client | [SQLite](https://www.fairyfly.dev/docs/reference/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/reference/api/postgres) · [Redis](https://www.fairyfly.dev/docs/reference/api/redis) |
+| **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/reference/api/jwt) · [S3](https://www.fairyfly.dev/docs/reference/api/s3) |
+| **Validation, Web Store & Logging** | `Schema`/`validate`, `cookies`, LRU+TTL `Cache`, `RateLimiter`, structured JSON `Logger`/`log` | [Schema](https://www.fairyfly.dev/docs/reference/api/schema) · [Web Store](https://www.fairyfly.dev/docs/reference/api/web-store) · [Logger](https://www.fairyfly.dev/docs/reference/api/logger) |
+| **WebSocket, TCP & UDP** | Automatic server upgrades, `WebSocket` client, `tcp.connect` (128 slots), `udp` datagrams | [`WebSocket`](https://www.fairyfly.dev/docs/reference/api/websocket) · [`tcp`](https://www.fairyfly.dev/docs/reference/api/tcp) · [`udp`](https://www.fairyfly.dev/docs/reference/api/udp) |
+| **Fetch & Streams** | `fetch` with `AbortSignal`, `Request`/`Response`/`Headers`, `Response.file`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream` | [`fetch`](https://www.fairyfly.dev/docs/reference/api/fetch) · [`ReadableStream`](https://www.fairyfly.dev/docs/reference/api/streams) |
+| **Workers & Processes** | Up to 8 OS-thread `Worker`s, `child_process` (`spawn`/`exec`/`execSync`), `ffi` (source builds) | [`Worker`](https://www.fairyfly.dev/docs/reference/api/worker) · [`child_process`](https://www.fairyfly.dev/docs/reference/api/child-process) |
+| **Crypto & Web APIs** | `randomUUID`, `getRandomValues`, `subtle` (SHA/HMAC), `bcrypt`, `URL`, `Blob`, `FormData`, `TextEncoder`, `EventTarget`/`DOMException`, `navigator`, `escapeHtml`, `Uint8Array` helpers | [`crypto`](https://www.fairyfly.dev/docs/reference/api/crypto) · [`URL`](https://www.fairyfly.dev/docs/reference/api/url) · [Web events](https://www.fairyfly.dev/docs/reference/api/web-events) · [Global helpers](https://www.fairyfly.dev/docs/reference/api/global-helpers) |
+| **FS, Timers & Cron** | Sync & `*Async` `fs`, `setTimeout`/`setInterval`, `queueMicrotask`, `ff.cron` (UTC cron & `@every`) | [`fs`](https://www.fairyfly.dev/docs/reference/api/fs) · [`ff.cron`](https://www.fairyfly.dev/docs/reference/api/cron) |
+| **Packaging & Binaries** | Pure-JS ESM package manager (`ff imprint`/`sever`) + bytecode & standalone executables (`ff compile`) | [Packages](https://www.fairyfly.dev/docs/how-to/packages) · [Bytecode](https://www.fairyfly.dev/docs/how-to/bytecode) |
 
 ---
 
@@ -191,7 +191,7 @@ ff test --allow-all
 | `--max-heap`, `--worker-heap`, `--max-stack` | Memory & stack caps (`64MB` default heap, `min(32MB, max-heap)` worker heap, `1MB` JS stack) |
 | `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--max-connections`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, HTTP/WS connection cap, `.env` loader |
 
-Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/concepts/permissions).
+Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/explanation/permissions).
 
 ---
 
@@ -229,7 +229,7 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 | Deno | 163,566 /s | 3.04 ms | 2.93 ms | 5.27 ms | 117.2 ms |
 | Node.js | 15,523 /s | 32.19 ms | 32.33 ms | 34.17 ms | 7,982.9 ms |
 
-> **Apple silicon baseline:** **138k req/sec · 0.66 ms p50 · 5 MB RSS** ([Introduction](https://www.fairyfly.dev/docs/getting-started/introduction)). Run local HTTP comparisons with `make bench-http` ([`bench/httpbench`](bench/httpbench)).
+> **Apple silicon baseline:** **138k req/sec · 0.66 ms p50 · 5 MB RSS** ([Introduction](https://www.fairyfly.dev/docs/explanation/introduction)). Run local HTTP comparisons with `make bench-http` ([`bench/httpbench`](bench/httpbench)).
 
 ---
 
@@ -268,21 +268,20 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 └──────────────────────────────────────────────────┘
 ```
 
-**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; Structure-of-Arrays (SoA) connection table (512 slots by default, configurable up to 65534 via `--max-connections`; TLS/HTTP/2 capped at 512) with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/concepts/architecture).
+**Hot-path & startup design:** 27 subsystems (54 globals) are registered via self-replacing lazy getters in `src/engine/lazy_api.zig` so unused APIs and `libxev` aren't booted until touched; Structure-of-Arrays (SoA) connection table (512 slots by default, configurable up to 65534 via `--max-connections`; TLS/HTTP/2 capped at 512) with packed 2-byte `ConnFlags`; static per-slot 64 KB response staging buffers (spilling to heap up to 10 MB); refcounted `HeadersData` shared across threads; zero-copy URL slices; and per-job Postgres arenas. Deep dive: [Architecture](https://www.fairyfly.dev/docs/explanation/architecture).
 
 ---
 
 ## Documentation
 
-The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 58 pages):
+The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 67 pages, organized by the [Diátaxis framework](https://documentation.ai/blog/diataxis-framework)):
 
-| Section | What it covers |
+| Quadrant | What it covers |
 |---|---|
-| [Getting Started](https://www.fairyfly.dev/docs/getting-started/introduction) | Introduction, installation, 5-minute quickstart |
-| [Concepts](https://www.fairyfly.dev/docs/concepts/permissions) | Permissions, event loop, concurrency, errors, architecture |
-| [Guides](https://www.fairyfly.dev/docs/guides/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, TypeScript, deploy |
-| [API Reference](https://www.fairyfly.dev/docs/api/overview) | Every global and built-in module on one page |
-| [Reference](https://www.fairyfly.dev/docs/reference/cli) | CLI commands, hard limitations, Node/browser compatibility, examples |
+| [Tutorials](https://www.fairyfly.dev/docs/tutorials/quickstart) | Installation and 5-minute quickstart |
+| [How-to Guides](https://www.fairyfly.dev/docs/how-to/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, TypeScript, testing, deploy |
+| [Reference](https://www.fairyfly.dev/docs/reference/api/overview) | Every global API, CLI commands, environment variables, hard limitations, compatibility, examples |
+| [Explanation](https://www.fairyfly.dev/docs/explanation/introduction) | Introduction, permissions, event loop, concurrency, errors, architecture |
 
 ---
 

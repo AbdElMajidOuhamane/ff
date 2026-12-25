@@ -24,7 +24,7 @@ one fails closed with `PermissionDenied` / `PERMISSION_DENIED`.
   repo's full test suite.
 
 Permissions are an in-process policy layer, not an OS sandbox. Full model:
-[Permissions](/docs/concepts/permissions).
+[Permissions](/docs/explanation/permissions).
 
 ## Hello, world
 
@@ -39,7 +39,7 @@ ff hello.js
 ```
 
 No native API, so no grants. Guide:
-[Quickstart](/docs/getting-started/quickstart).
+[Quickstart](/docs/tutorials/quickstart).
 
 ## HTTP server
 
@@ -62,7 +62,7 @@ curl http://127.0.0.1:3000/
 
 `http.serve` binds `0.0.0.0` by default (pass `{ hostname: "127.0.0.1" }` to bind loopback); `--allow-net` must match the bound `<hostname>:<port>`.
 
-Routing, JSON REST API, SQLite-backed notes API: [HTTP Server guide](/docs/guides/http-server). Method/options tables: [`http` API](/docs/api/http).
+Routing, JSON REST API, SQLite-backed notes API: [HTTP Server guide](/docs/how-to/http-server). Method/options tables: [`http` API](/docs/reference/api/http).
 
 ## Fetch client
 
@@ -83,7 +83,7 @@ Ports matter: `example.com:443` covers only HTTPS on 443. Use
 `--allow-net=example.com` to allow any port, or a bare `--allow-net` to allow
 every host.
 
-POST JSON, redirect rules, private-CA trust, mirror script: [Fetch Client guide](/docs/guides/fetch-client). Types and readers: [`fetch` API](/docs/api/fetch).
+POST JSON, redirect rules, private-CA trust, mirror script: [Fetch Client guide](/docs/how-to/fetch-client). Types and readers: [`fetch` API](/docs/reference/api/fetch).
 
 ## WebSocket chat room
 
@@ -113,7 +113,7 @@ The server needs the listener scope. A separate `ff` client needs
 `--allow-net=127.0.0.1:3000` (or `localhost:3000`); browsers are outside the
 runtime's permission policy.
 
-Upgrades are automatic when the `websocket` block is present — no handler branch. Presence counter, binary frames, client API: [WebSocket guide](/docs/guides/websocket).
+Upgrades are automatic when the `websocket` block is present — no handler branch. Presence counter, binary frames, client API: [WebSocket guide](/docs/how-to/websocket).
 
 ## TLS + WSS
 
@@ -139,7 +139,7 @@ ff tls-server.js \
   --allow-read=cert.pem,key.pem
 ```
 
-Dev certs, self-trust cases, WSS echo: [TLS guide](/docs/guides/tls). ALPN negotiation: [HTTP/2 guide](/docs/guides/http2).
+Dev certs, self-trust cases, WSS echo: [TLS guide](/docs/how-to/tls). ALPN negotiation: [HTTP/2 guide](/docs/how-to/http2).
 
 ## SQLite notes API
 
@@ -162,7 +162,7 @@ ff notes.js --allow-read=notes.db --allow-write=.
 creates `notes.db-wal` and `notes.db-shm` beside it. The read scope covers the
 database file; the directory write scope covers the siblings.
 
-Transactions, `lastInsertRowId()`, busy timeout: [SQLite API](/docs/api/sqlite).
+Transactions, `lastInsertRowId()`, busy timeout: [SQLite API](/docs/reference/api/sqlite).
 
 ## Workers (hash offload)
 
@@ -192,7 +192,7 @@ ff main.js
 
 No flags: loading `hasher.js` is a program-loading carve-out. Workers run a restricted CPU/crypto/timers/console global set (no `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, or nested workers), so file/network I/O happens on the parent thread.
 
-Spawn rules, `{ data }` vs `workerData`, terminate, pool pattern: [Workers guide](/docs/guides/workers).
+Spawn rules, `{ data }` vs `workerData`, terminate, pool pattern: [Workers guide](/docs/how-to/workers).
 
 ## Packages (markdown blog)
 
@@ -219,7 +219,7 @@ curl http://127.0.0.1:3000/
 flags. Imports from installed packages load as program files. The server needs
 only the listener scope.
 
-Install/remove/rebuild/CI: [Packages guide](/docs/guides/packages). Resolution rules: [Modules guide](/docs/guides/modules).
+Install/remove/rebuild/CI: [Packages guide](/docs/how-to/packages). Resolution rules: [Modules guide](/docs/how-to/modules).
 
 ## Testing a JSON endpoint
 
@@ -252,7 +252,7 @@ ff test/notes.test.js --allow-net=0.0.0.0:3902,127.0.0.1:3902
 
 Run `done()`-based test suites directly with `ff test/<file>.test.js` or `./test/run.sh` (`ff test` runs all files in one process and exits on the first `done()` call before printing its summary). Loading test files needs no `--allow-read`; reads inside a test do. Both net scopes are required here: `0.0.0.0:3902` for the listener and `127.0.0.1:3902` for the client.
 
-`check`/`done`, server fixtures, `run.sh`: [Testing guide](/docs/guides/testing).
+`check`/`done`, server fixtures, `run.sh`: [Testing guide](/docs/how-to/testing).
 
 ## Bytecode ship
 
@@ -266,7 +266,7 @@ ff app.ffbc
 `ff app.ffbc` needs the same grants the source needed — for example
 `--allow-net=0.0.0.0:3000` for a server.
 
-When to compile, caps, stripped traces: [Bytecode guide](/docs/guides/bytecode).
+When to compile, caps, stripped traces: [Bytecode guide](/docs/how-to/bytecode).
 
 ## Timers + process CLI
 
@@ -300,7 +300,7 @@ ff tool.js greet ada
 which is not gated; if it read `process.env`, that would need
 `--allow-env=<NAME>`.
 
-Sleep, intervals, unref, microtasks: [Timers guide](/docs/guides/timers). argv/env/exit: [Process guide](/docs/guides/process). Env vars: [Env guide](/docs/guides/env).
+Sleep, intervals, unref, microtasks: [Timers guide](/docs/how-to/timers). argv/env/exit: [Process guide](/docs/how-to/process). Env vars: [Env guide](/docs/reference/env).
 
 ## Blobs and forms
 
@@ -326,7 +326,7 @@ ff form.js --allow-net=api.example.com:443
 
 `fetch` currently coerces `FormData` / `Blob` bodies via `String()` (`FormData` → `"[object Object]"`, `Blob` → `"[object Blob]"`), so send explicit strings (JSON, `URLSearchParams`, or hand-built multipart bodies) on outbound requests. `Blob` is in-memory and needs no `--allow-read`; add `--allow-read` if loading files from disk.
 
-`slice`, round-tripping, file-drop endpoint: [Blob and FormData](/docs/api/blobs-formdata).
+`slice`, round-tripping, file-drop endpoint: [Blob and FormData](/docs/reference/api/blobs-formdata).
 
 ## Deploy checklist
 
@@ -345,11 +345,11 @@ ff start --allow-net=0.0.0.0:3000
 If the app reads `PORT`, add `--allow-env=PORT` and make the net scope match
 that port. The policy lives in the start command, not `ff.json`.
 
-Docker, `ff start`, production TLS, health endpoint: [Deploy guide](/docs/guides/deploy). Install paths: [Installation](/docs/getting-started/installation). Caps: [Limitations](/docs/reference/limitations).
+Docker, `ff start`, production TLS, health endpoint: [Deploy guide](/docs/how-to/deploy). Install paths: [Installation](/docs/tutorials/installation). Caps: [Limitations](/docs/reference/limitations).
 
 ## See also
 
-- [Permissions](/docs/concepts/permissions) — flags, scopes, denial contract
+- [Permissions](/docs/explanation/permissions) — flags, scopes, denial contract
 - [CLI reference](/docs/reference/cli) — every command and flag
-- [Quickstart](/docs/getting-started/quickstart) — first run
+- [Quickstart](/docs/tutorials/quickstart) — first run
 - [Limitations](/docs/reference/limitations) — every hard cap

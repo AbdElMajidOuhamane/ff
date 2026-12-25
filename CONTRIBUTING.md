@@ -258,7 +258,7 @@ Unexplained large regressions will block review.
   (`docs/index.md` is the map).
 - New hard limit or cap ⇒ also update `docs/reference/limitations.md` and
   the README limitations section.
-- New global or API ⇒ add a row to `docs/api/overview.md`.
+- New global or API ⇒ add a row to `docs/reference/api/overview.md`.
 
 ## Pull request checklist
 
