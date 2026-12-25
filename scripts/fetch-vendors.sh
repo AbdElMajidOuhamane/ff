@@ -14,8 +14,8 @@ QJS_REPO="quickjs-ng/quickjs"
 QJS_TAG="v0.16.2"
 QJS_SHA256=""
 
-BEARSSL_VERSION="0.6"
-BEARSSL_SHA256="6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14"
+BORINGSSL_VERSION="0.20261208.0"
+BORINGSSL_SHA256="422f8e945310dfb2100521335623739108501440eb2ebdefc0bb68f060a695f6"
 
 SQLITE_VERSION="3.53.4"
 SQLITE_YEAR="2026"
@@ -67,19 +67,37 @@ else
        "$tmp/qjs/libunicode.c" "$tmp/qjs/dtoa.c" "$VENDOR/quickjs/"
 fi
 
-# --- BearSSL ----------------------------------------------------------
-if [ -f "$VENDOR/bearssl/zig_bridge.h" ] && [ -f "$VENDOR/bearssl/inc/bearssl.h" ]; then
-    echo "bearssl $BEARSSL_VERSION: present, skipping"
+# --- BoringSSL --------------------------------------------------------
+if [ -f "$VENDOR/boringssl/zig_bridge.h" ] && [ -f "$VENDOR/boringssl/gen/sources.json" ]; then
+    echo "boringssl $BORINGSSL_VERSION: present, skipping"
 else
-    echo "bearssl: fetching $BEARSSL_VERSION"
-    curl -fSL -o "$tmp/bearssl.tar.gz" "https://www.bearssl.org/bearssl-${BEARSSL_VERSION}.tar.gz"
-    verify "$tmp/bearssl.tar.gz" "$BEARSSL_SHA256"
-    rm -rf "$tmp/bearssl" "$VENDOR/bearssl"
-    mkdir -p "$tmp/bearssl" "$VENDOR/bearssl"
-    tar -xzf "$tmp/bearssl.tar.gz" -C "$tmp/bearssl" --strip-components=1
-    cp -r "$tmp/bearssl/src" "$tmp/bearssl/inc" "$VENDOR/bearssl/"
-    printf '#ifndef FF_BEARSSL_BRIDGE_H\n#define FF_BEARSSL_BRIDGE_H\n\n#include "bearssl.h"\n\n#endif\n' \
-        > "$VENDOR/bearssl/zig_bridge.h"
+    echo "boringssl: fetching $BORINGSSL_VERSION"
+    curl -fSL -o "$tmp/boringssl.tar.gz" "https://github.com/google/boringssl/archive/refs/tags/${BORINGSSL_VERSION}.tar.gz"
+    verify "$tmp/boringssl.tar.gz" "$BORINGSSL_SHA256"
+    rm -rf "$tmp/boringssl" "$VENDOR/boringssl"
+    mkdir -p "$tmp/boringssl" "$VENDOR/boringssl"
+    tar -xzf "$tmp/boringssl.tar.gz" -C "$tmp/boringssl" --strip-components=1
+    cp -r "$tmp/boringssl/crypto" "$tmp/boringssl/ssl" "$tmp/boringssl/include" "$tmp/boringssl/gen" "$VENDOR/boringssl/"
+    if [ -d "$tmp/boringssl/third_party" ]; then
+        cp -r "$tmp/boringssl/third_party" "$VENDOR/boringssl/"
+    fi
+    if [ -f "$tmp/boringssl/LICENSE" ]; then
+        cp "$tmp/boringssl/LICENSE" "$VENDOR/boringssl/"
+    fi
+    cat <<'EOF' > "$VENDOR/boringssl/zig_bridge.h"
+#ifndef FF_BORINGSSL_BRIDGE_H
+#define FF_BORINGSSL_BRIDGE_H
+
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/bio.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
+#endif
+EOF
 fi
 
 # --- SQLite -----------------------------------------------------------

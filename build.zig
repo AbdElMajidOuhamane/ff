@@ -13,7 +13,7 @@ const RuntimeLibs = struct {
     sqlite_lib: *std.Build.Step.Compile,
     nghttp2_lib: *std.Build.Step.Compile,
     qjs_flags: []const []const u8,
-    bearssl: bool,
+    boringssl: bool,
     ffi: bool,
     sanitize_c: bool,
 };
@@ -45,9 +45,10 @@ fn runtimeModule(
     mod.sanitize_c = if (libs.sanitize_c) .full else .off;
     // TLS wiring: build options + declarations module + static library.
     mod.addImport("ffcfg", libs.ffcfg_mod);
-    if (libs.bearssl) {
-        mod.addImport("bearssl_c", libs.bssl_mod.?);
+    if (libs.boringssl) {
+        mod.addImport("boringssl_c", libs.bssl_mod.?);
         mod.linkLibrary(libs.bssl_lib.?);
+        mod.link_libcpp = true;
     }
     // Link SQLite static library
     mod.linkLibrary(libs.sqlite_lib);
@@ -74,7 +75,7 @@ fn runtimeModule(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const bearssl = b.option(bool, "bearssl", "Enable BearSSL TLS (https/wss)") orelse true;
+    const boringssl = b.option(bool, "boringssl", "Enable BoringSSL TLS (https/wss/postgres/redis)") orelse true;
     const ffi = b.option(bool, "ffi", "Enable FFI (dlopen native libraries)") orelse true; // NEW
     const io_uring = b.option(bool, "io_uring", "Use io_uring backend on Linux (default: true; -Dio_uring=false selects epoll)") orelse true;
     // C UBSan only (Zig has no ASAN). Off by default: vendored QuickJS is not
@@ -86,7 +87,7 @@ pub fn build(b: *std.Build) void {
 
     // ── Build-options module (ffcfg) ──
     const ffcfg_opts = b.addOptions();
-    ffcfg_opts.addOption(bool, "bearssl", bearssl);
+    ffcfg_opts.addOption(bool, "boringssl", boringssl);
     ffcfg_opts.addOption(bool, "ffi", ffi); // NEW
     ffcfg_opts.addOption(bool, "io_uring", io_uring);
     const ff_version = b.option([]const u8, "version", "Runtime version string") orelse "0.5.0";
@@ -102,50 +103,134 @@ pub fn build(b: *std.Build) void {
     translate.addIncludePath(b.path("vendor/quickjs"));
     const c_mod = translate.createModule();
 
-    // ── BearSSL: translated declarations module + compiled static library ──
+    // ── BoringSSL: translated declarations module + compiled static library ──
     var bssl_mod: ?*std.Build.Module = null;
     var bssl_lib: ?*std.Build.Step.Compile = null;
-    if (bearssl) {
+    if (boringssl) {
         const btranslate = b.addTranslateC(.{
-            .root_source_file = b.path("vendor/bearssl/zig_bridge.h"),
+            .root_source_file = b.path("vendor/boringssl/zig_bridge.h"),
             .target = target,
             .optimize = optimize,
         });
-        btranslate.addIncludePath(b.path("vendor/bearssl/inc"));
+        btranslate.addIncludePath(b.path("vendor/boringssl/include"));
         bssl_mod = btranslate.createModule();
 
         const io = b.graph.io;
-        var files: std.ArrayList([]const u8) = .empty;
-        var src_dir = std.Io.Dir.cwd().openDir(io, "vendor/bearssl/src", .{ .iterate = true }) catch {
-            std.debug.print("error: vendor/bearssl missing - it is fetched by the Dockerfile (or run the vendor fetch locally)\n", .{});
+        const json_bytes = std.Io.Dir.cwd().readFileAlloc(
+            io,
+            "vendor/boringssl/gen/sources.json",
+            b.allocator,
+            .limited(8 * 1024 * 1024),
+        ) catch {
+            std.debug.print("error: vendor/boringssl missing — run scripts/fetch-vendors.sh\n", .{});
             return;
         };
-        defer src_dir.close(io);
-        var walker = src_dir.walk(b.allocator) catch unreachable;
-        defer walker.deinit();
-        while (walker.next(io) catch null) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.basename, ".c")) continue;
-            const rel = b.allocator.dupe(u8, entry.path) catch unreachable;
-            files.append(b.allocator, rel) catch unreachable;
-        }
-        std.mem.sort([]const u8, files.items, {}, struct {
-            fn lt(_: void, a: []const u8, bb: []const u8) bool {
-                return std.mem.order(u8, a, bb) == .lt;
-            }
-        }.lt);
 
+        const TargetSources = struct {
+            srcs: []const []const u8 = &.{},
+        };
+        const SourcesManifest = struct {
+            bcm: TargetSources,
+            crypto: TargetSources,
+            ssl: TargetSources,
+        };
+        const parsed = std.json.parseFromSlice(
+            SourcesManifest,
+            b.allocator,
+            json_bytes,
+            .{ .ignore_unknown_fields = true },
+        ) catch {
+            std.debug.print("error: failed to parse vendor/boringssl/gen/sources.json\n", .{});
+            return;
+        };
+
+        var cc_files: std.ArrayList([]const u8) = .empty;
+        var c_files: std.ArrayList([]const u8) = .empty;
+        const groups = [_][]const []const u8{
+            parsed.value.bcm.srcs,
+            parsed.value.crypto.srcs,
+            parsed.value.ssl.srcs,
+        };
+        for (groups) |list| {
+            for (list) |src_path| {
+                if (std.mem.endsWith(u8, src_path, ".cc")) {
+                    cc_files.append(b.allocator, src_path) catch unreachable;
+                } else if (std.mem.endsWith(u8, src_path, ".c")) {
+                    c_files.append(b.allocator, src_path) catch unreachable;
+                }
+            }
+        }
+
+        const bssl_opt: std.builtin.OptimizeMode = if (optimize == .fast) .small else optimize;
         const lib = b.addLibrary(.{
-            .name = "bearssl",
+            .linkage = .static,
+            .name = "boringssl",
             .root_module = b.createModule(.{
                 .target = target,
-                .optimize = optimize,
+                .optimize = bssl_opt,
                 .link_libc = true,
+                .link_libcpp = true,
             }),
         });
-        lib.root_module.addIncludePath(b.path("vendor/bearssl/inc"));
-        lib.root_module.addIncludePath(b.path("vendor/bearssl/src"));
-        lib.root_module.addCSourceFiles(.{ .root = b.path("vendor/bearssl/src"), .files = files.items });
+        lib.root_module.addIncludePath(b.path("vendor/boringssl/include"));
+        lib.root_module.addIncludePath(b.path("vendor/boringssl"));
+
+        const is_linux = target.result.os.tag == .linux;
+        const cc_flags: []const []const u8 = if (is_linux) &.{
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-DBORINGSSL_IMPLEMENTATION",
+            "-DOPENSSL_NO_ASM",
+            "-DOPENSSL_SMALL",
+            "-D_GNU_SOURCE",
+        } else &.{
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-DBORINGSSL_IMPLEMENTATION",
+            "-DOPENSSL_NO_ASM",
+            "-DOPENSSL_SMALL",
+        };
+        const c_flags: []const []const u8 = if (is_linux) &.{
+            "-std=c11",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-DBORINGSSL_IMPLEMENTATION",
+            "-DOPENSSL_NO_ASM",
+            "-DOPENSSL_SMALL",
+            "-D_GNU_SOURCE",
+        } else &.{
+            "-std=c11",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-DBORINGSSL_IMPLEMENTATION",
+            "-DOPENSSL_NO_ASM",
+            "-DOPENSSL_SMALL",
+        };
+
+        if (cc_files.items.len > 0) {
+            lib.root_module.addCSourceFiles(.{
+                .root = b.path("vendor/boringssl"),
+                .files = cc_files.items,
+                .flags = cc_flags,
+            });
+        }
+        if (c_files.items.len > 0) {
+            lib.root_module.addCSourceFiles(.{
+                .root = b.path("vendor/boringssl"),
+                .files = c_files.items,
+                .flags = c_flags,
+            });
+        }
+        lib.root_module.addCSourceFile(.{
+            .file = b.path("src/net/boringssl_shim.c"),
+            .flags = &.{"-std=c11"},
+        });
         // Match the root module: C UBSan is opt-in (see runtimeModule).
         lib.root_module.sanitize_c = san;
         bssl_lib = lib;
@@ -280,7 +365,7 @@ pub fn build(b: *std.Build) void {
         .sqlite_lib = sqlite_lib,
         .nghttp2_lib = nghttp2_lib,
         .qjs_flags = qjs_flags,
-        .bearssl = bearssl,
+        .boringssl = boringssl,
         .ffi = ffi,
         .sanitize_c = sanitize_c,
     };
