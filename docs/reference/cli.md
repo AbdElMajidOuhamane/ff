@@ -208,7 +208,7 @@ ff start --allow-net=0.0.0.0:3000 --allow-read=./public
 FF_CERT=cert.pem FF_KEY=key.pem ff start
 ```
 
-Reads `main` from `ff.json` and runs it as a module (max 10MB). Missing or invalid manifest prints an error and exits.
+Reads `main` from `ff.json` and runs it as a module (max 10MB). Missing or invalid manifest prints an error and exits. Note that `ff start` does **not** strip TypeScript from `ff.json`'s `"main"` — use `ff <file.ts>`, `ff --watch <file.ts>`, or `ff compile <file.ts>` for `.ts` entrypoints.
 
 Permission and limit flags are parsed before command dispatch so they work anywhere in argv, while `--cert` and `--key` must follow `start` (e.g. `ff start --cert ... --key ...`).
 
@@ -326,12 +326,14 @@ ff compile app.ts -o app.ffbc
 ff compile app.js --output dist/app.ffbc
 ff compile app.js --standalone
 ff compile app.js --standalone -o app
+ff compile app.js --standalone --embed ./public -o app
 ```
 
 Compiles an ES module (`.js`, `.mjs`, `.ts`, `.mts`, `.cts`) to QuickJS bytecode with **source and debug info stripped**. Input cap: 20MB.
 
 - Without `--standalone`: writes `.ffbc` bytecode (default replaces the extension with `.ffbc`; prints `✓ Compiled <in> → <out> (<N> bytes)`).
-- With `--standalone`: copies the `ff` executable, appends bytecode plus a 24-byte `FFSTANDA` + Wyhash integrity trailer, sets `chmod 0755`, and strips the input extension by default (`app.js` → `app`; prints `✓ Compiled standalone binary <in> → <out> (<N> bytes)`). Standalone compilation currently supports single-file scripts only (files containing `"import "` or `"import("` are rejected).
+- With `--standalone`: copies the `ff` executable, appends bytecode plus a 24-byte `FFSTANDA` + Wyhash integrity trailer (or a 32-byte `FFEMBED2` trailer when `--embed` assets are included), sets `chmod 0755`, and strips the input extension by default (`app.js` → `app`; prints `✓ Compiled standalone binary <in> → <out> (<N> bytes)`). Standalone compilation currently supports single-file scripts only (files containing `"import "` or `"import("` are rejected).
+- With `--embed <path>` / `--embed=<path>` (repeatable, requires `--standalone`): bundles files or directories into the standalone binary for runtime access via [`ff.embed`](/docs/reference/api/embed).
 
 ```sh
 ff compile app.js
@@ -357,6 +359,7 @@ Delegates to `npx --yes prettier` (requires Node.js and network access or a cach
 ```sh
 ff upgrade
 ff upgrade --check
+ff upgrade --require-sig --pubkey=<64-hex>
 ```
 
 Queries GitHub Releases for `AbdElMajidOuhamane/ff` (needs `curl`), compares semver against `ff --version`:
@@ -366,7 +369,9 @@ Queries GitHub Releases for `AbdElMajidOuhamane/ff` (needs `curl`), compares sem
 | No releases published or network failure | Prints `error: <reason>` (with a hint where useful), exits `1` |
 | Already latest | Prints up-to-date, exits |
 | `--check` | Prints the newer version, exits without downloading |
-| Update available | Downloads `ff-<os>-<arch>`, fetches `sha256sums.txt`, verifies the SHA-256 checksum (refusing install on mismatch or missing hash), `chmod 755`, replaces the running binary (default `~/.local/bin/ff` unless argv0 is absolute) |
+| `--pubkey=<64-hex>` / `FF_RELEASE_PUBKEY` | Verifies Ed25519 signature (`sha256sums.txt.sig`) over `sha256sums.txt` before checking the binary hash |
+| `--require-sig` | Fails unless `--pubkey=<64-hex>` or `FF_RELEASE_PUBKEY` is provided and signature verification succeeds |
+| Update available | Downloads `ff-<os>-<arch>`, fetches `sha256sums.txt`, verifies the SHA-256 checksum (and Ed25519 signature when configured), refusing install on mismatch or missing hash, `chmod 755`, replaces the running binary (default `~/.local/bin/ff` unless argv0 is absolute) |
 
 > **Note:** Releases are published at [github.com/AbdElMajidOuhamane/ff/releases](https://github.com/AbdElMajidOuhamane/ff/releases) — `v0.2.0-beta` is the first. With a release available, `ff upgrade` reports up-to-date for current builds, downloads when you're behind, and only takes the failure row on network errors or a missing release asset.
 
@@ -429,8 +434,8 @@ details and examples.
 | `ff sever [pkg …] [--force]` | Remove deps / wipe install |
 | `ff test [filter] [--allow-*] [--deny-*]` | Run `test/*.test.js` in one process (use `test/run.sh` for process-per-file `done()` suites) |
 | `ff repl [--allow-*] [--deny-*]` | Interactive REPL |
-| `ff compile <f.js\|.ts> [--standalone] [-o\|--output <out>]` | Bytecode (`.ffbc`, source stripped) or self-executable binary (`--standalone`) |
+| `ff compile <f.js\|.ts> [--standalone] [--embed <p>] [-o\|--output <out>]` | Bytecode (`.ffbc`, source stripped) or self-executable binary (`--standalone`, optional `--embed`) |
 | `ff fmt [-w\|--write\|--check] <files …>` | Prettier via npx (`--check` default, requires Node.js) |
-| `ff upgrade [--check]` | Self-update from GitHub Releases |
+| `ff upgrade [--check] [--require-sig] [--pubkey=<hex>]` | Self-update from GitHub Releases (SHA-256 + optional Ed25519) |
 | `ff --version` | Print version |
 | `ff -h\|--help\|help` | Print usage |

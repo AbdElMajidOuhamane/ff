@@ -78,8 +78,9 @@ arguments instead of `exec`.
 
 > **Security caveat:** a child is a separate OS process. It is **not** bound by
 > the parent's `--allow-read` / `--allow-write` / `--allow-net` scopes once
-> launched. Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` validate
-> `options.cwd` against `--allow-read`, filter inherited parent env to `PATH` +
+> launched. `options.cwd` is **always** validated against `--allow-read` (under
+> both bare and scoped `--allow-run`). Under scoped `--allow-run`, `spawn`,
+> `exec`, and `execSync` also filter inherited parent env to `PATH` +
 > `--allow-env` keys when `--allow-env` is scoped, and block explicit `env` keys
 > failing `--allow-env` or matching the dangerous loader/toolchain blocklist
 > (`PATH`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`, `PYTHON*`, `PERL5*`,

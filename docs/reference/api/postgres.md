@@ -193,7 +193,7 @@ ff app.js \
 - When `sslmode=verify-full`, reading `sslrootcert` is checked against `--allow-read` and read via `safe_open` (`O_NOFOLLOW` descriptor pinning). In `new SQL(...)`, a denied path wraps into `TypeError: SQL: TLS setup failed (PermissionDenied)` (not `PermissionDenied`). On the global `sql` instance, the first call reports `PermissionDenied: sql requires --allow-net for 'configured host'` (and subsequent calls throw `TypeError: PoolFailed` / `TypeError: no database pool`).
 - SCRAM-SHA-256 authentication caps server-requested PBKDF2 iterations at `600,000` and verifies the server nonce starts with the client nonce.
 - `Pool`, `Tx`, and `Conn` lifetimes are reference-counted; GC finalizers close native state without invoking JS promise callbacks.
-- **Anchor sealing:** The CA trust store is process-global and sealed after the first TLS pool initializes it. Subsequent pools silently reuse the sealed anchor store and ignore differing `sslrootcert` values.
+- **Anchor sealing:** The CA trust store is process-global and sealed after the first TLS pool initializes it. Subsequent pools using the same canonical `sslrootcert` path share the sealed store; specifying a differing `sslrootcert` fails loudly with `TypeError: SQL: TLS setup failed (ConflictingSslRootCert)`.
 - Environment variables: `PGSSLMODE` and `PGSSLROOTCERT` configure TLS for the global `sql` instance (when permitted by `--allow-env`).
 
 ## Reading and writing: tag / `unsafe`
@@ -385,6 +385,8 @@ the defaults. `process.env.PG_TEST_DSN` is also `undefined` without the grant.
 **`TypeError: SQL: TLS setup failed (SslRootCertUnreadable)`** — the CA certificate file at `sslrootcert` could not be read or exceeds 512 KB.
 
 **`TypeError: SQL: TLS setup failed (MissingSslRootCert)`** — `sslmode=verify-full` was set, but no `sslrootcert` path was specified in the DSN, options object, or `PGSSLROOTCERT`.
+
+**`TypeError: SQL: TLS setup failed (ConflictingSslRootCert)`** — a previous TLS pool already sealed the process-global CA trust store with a different `sslrootcert` path. Use a single consistent CA bundle path per process (combine multiple roots into one PEM file up to 24 anchors).
 
 **`TypeError: SQL: TLS setup failed (NoTls)`** — the runtime was compiled without TLS support (`-Dboringssl=false`).
 

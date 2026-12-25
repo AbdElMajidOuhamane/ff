@@ -14,8 +14,10 @@ Fairyfly is deny-by-default, so the run commands below carry the smallest
 `--allow-*` set each snippet needs. Add a grant when you add an API; a missing
 one fails closed with `PermissionDenied` / `PERMISSION_DENIED`.
 
-- Loading code is not a read: `import`, `Worker` scripts, `ff.json` plus its
-  `main`, and `ff test` files need no `--allow-read`.
+- Loading code inside the entry script's directory (`entry_dir`) needs no
+  `--allow-read` (`import`, `Worker` scripts, `ff.json` plus its `main`, and
+  `ff test` files). `--deny-read` is always enforced, and paths outside
+  `entry_dir` require `--allow-read`.
 - `process.argv` is not environment access. Reading `process.env.NAME` needs
   `--allow-env=NAME`; an ungranted name reads as `undefined`, not an error.
 - `--allow-run` and `--allow-ffi` are trust-equivalent to full process access.
@@ -190,7 +192,7 @@ onmessage = (e) => {
 ff main.js
 ```
 
-No flags: loading `hasher.js` is a program-loading carve-out. Workers run a restricted CPU/crypto/timers/console global set (no `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, or nested workers), so file/network I/O happens on the parent thread.
+No flags: loading `hasher.js` inside the entry script's directory needs no `--allow-read` (`--deny-read` is always enforced, and scripts outside `entry_dir` require `--allow-read`). Workers run a restricted CPU/crypto/timers/pubsub/console global set (no `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, or nested workers), so file/network I/O happens on the parent thread.
 
 Spawn rules, `{ data }` vs `workerData`, terminate, pool pattern: [Workers guide](/docs/how-to/workers).
 

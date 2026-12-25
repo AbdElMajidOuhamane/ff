@@ -170,7 +170,7 @@ The handler returns a `Promise`, so the connection parks while the worker crunch
 | Max workers | 8 — the 9th throws `too many workers (max 8)` |
 | Worker heap | `min(32 MB, max-heap)` default, configurable via `--worker-heap` (`1 MB`–`max-heap`) |
 | Worker stack / CPU budget | JS stack inherits `--max-stack` (`1 MB` default, `128 KB`–`native/2`); OS thread stack auto-scales `>= max(8 MB, 2 * JS stack)`; inherits `--cpu-budget=<ms>` |
-| Worker scope | `console` + numeric timers (`setTimeout`/`setInterval`/`clear*`) + `queueMicrotask` + `structuredClone` + `crypto` (`randomUUID`, `getRandomValues`, `subtle`, `btoa`, `atob`; no `crypto.bcrypt`) + `performance.now` + `self` + `postMessage`/`onmessage`/`workerData` — no `http.serve`, `fetch`, `fs`, `TextEncoder`, `URL`, `Blob`/`File`, `WritableStream`/`TransformStream`, `CompressionStream`, `Router`, `Redis`, `S3Client`, `jwt`, `Schema`, `Logger`, `process`, `ffi`, `tcp`, `udp`, `ff`, etc. |
+| Worker scope | `console` + numeric timers (`setTimeout`/`setInterval`/`clear*`) + `queueMicrotask` + `structuredClone` + `pubsub` + `BroadcastChannel` + `crypto` (`randomUUID`, `getRandomValues`, `subtle`, `btoa`, `atob`; no `crypto.bcrypt`) + `performance.now` + `self` + `postMessage`/`onmessage`/`workerData` — no `http.serve`, `fetch`, `fs`, `TextEncoder`, `URL`, `Blob`/`File`, `WritableStream`/`TransformStream`, `CompressionStream`, `Router`, `Redis`, `S3Client`, `jwt`, `Schema`, `Logger`, `process`, `ffi`, `tcp`, `udp`, `ff`, etc. |
 | Nested workers | Not supported — spawning from inside a worker fails |
 | Shutdown | Only via `terminate()`; process exits once all workers terminate |
 | Module size | Worker script capped at 10 MiB on load |

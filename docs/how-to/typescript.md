@@ -14,7 +14,7 @@ Fairyfly executes `.ts`, `.mts`, and `.cts` files directly with **no external tr
 ff server.ts --allow-net=0.0.0.0:3000
 ```
 
-Watch mode works identically (note: `ff test` currently discovers `*.test.js` files only):
+Watch mode works identically (note: `ff test` currently discovers `*.test.js` files only, and `ff start` does **not** strip TypeScript from `ff.json`'s `"main"` — use `ff <file.ts>`, `ff --watch <file.ts>`, or `ff compile <file.ts>`):
 
 ```sh
 ff --watch server.ts --allow-net

@@ -112,7 +112,8 @@ PORT=4242 API_TOKEN=secret ff config.js \
 > `--env-file <path>` (max 2 MiB, OS env takes precedence, still filtered by
 > `--allow-env`). Only granted names are copied into `process.env`; bare
 > `--allow-env` grants all of them. Runtime `FF_*` variables (`FF_ECHO`,
-> `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`) are read
+> `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`,
+> `FF_WALL_TIMEOUT`, `FF_RELEASE_PUBKEY`) are read
 > by the runtime itself, but the application sees them only if `--allow-env`
 > includes them. See the [env guide](/docs/reference/env).
 

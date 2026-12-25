@@ -126,10 +126,7 @@ Rules:
 - `exec` and `execSync` always run `/bin/sh -c`. They need `/bin/sh` in scope,
   and granting `/bin/sh` permits any command string. `spawn` checks only
   `argv[0]`, so spawning a shell has the same effect.
-- Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` validate
-  `options.cwd` against `--allow-read`, filter inherited parent environment
-  variables to `PATH` + `--allow-env` keys when `--allow-env` is scoped, and
-  block explicit `env` keys that fail `--allow-env` or match the dangerous
+- `options.cwd` is **always** validated against `--allow-read` (under both bare and scoped `--allow-run`). Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` also filter inherited parent environment variables to `PATH` + `--allow-env` keys when `--allow-env` is scoped, and block explicit `env` keys that fail `--allow-env` or match the dangerous
   loader/toolchain blocklist (`PATH`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`,
   `PYTHON*`, `PERL5*`, `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `JAVA_TOOL_OPTIONS`,
   `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `OPENSSL_CONF`, `OPENSSL_ENGINES`,
@@ -175,7 +172,7 @@ Rules:
 | global `sql` | `net`, `read` on `sslrootcert` (if TLS enabled), plus `env` for `PG*` / `PG_TEST_DSN` / `DATABASE_URL` / `PGSSL*` | before the first query |
 | `new Redis` / `redis` | `net` on `host:port` | before connecting |
 | `S3Client` | `net` on endpoint `host:port` (delegates to `fetch`) | on each network request |
-| `child_process.spawn` / `exec` / `execSync` | `run` on `argv[0]` | before the child is created |
+| `child_process.spawn` / `exec` / `execSync` | `run` on `argv[0]` (+ `read` on `options.cwd` when set) | before the child is created |
 | `process.kill(pid, sig?)` | `run` on `"kill"` (when `pid !== process.pid`) | before the signal is sent |
 | `ffi.dlopen` / `ffi.callback` / `ffi.*` memory helpers | `ffi` | before `dlopen`, closure creation, pointer creation, or memory access |
 
@@ -243,14 +240,21 @@ Details:
 
 ## Program-loading carve-out
 
-Loading code is not a `read` operation:
+Loading code inside the entry script's directory (`entry_dir`) does not require
+`--allow-read`:
 
-- `import` / `export` resolution and module file reads.
+- `import` / `export` resolution and module file reads inside `entry_dir`.
 - `ff start` reading `ff.json` and its `main` file.
 - `ff test` loading `test/*.test.js`.
-- `new Worker("./worker.js")` loading the worker file.
+- `new Worker("./worker.js")` loading a worker file inside `entry_dir`.
 
-These work without `--allow-read`. Permissions gate what loaded code does at runtime, not whether it can be loaded. (Workers expose a restricted CPU/crypto/timers/console global set without `fs` or native I/O APIs; `permissions.*` is not exposed in workers, though shared policy state applies across the runtime.)
+`--deny-read` is **always** enforced on `import` and `new Worker(path)`, and
+loading a module or worker script from outside `entry_dir` throws
+`PermissionDenied` unless covered by `--allow-read`. Permissions gate what
+loaded code does at runtime as well (Workers expose a restricted
+CPU/crypto/timers/pubsub/console global set without `fs` or native I/O APIs;
+`permissions.*` is not exposed in workers, though shared policy state applies
+across the runtime).
 
 `ff imprint`, `ff fmt`, `ff upgrade`, and `ff compile` are CLI operations, not
 runtime APIs. They are not gated by these flags.
@@ -273,8 +277,9 @@ Permission flags alone are an **in-process policy layer, not an OS sandbox**.
   filesystem concurrently.
 - `run` and `ffi` are trust-equivalent to full access; native code and child
   processes are not confined unless OS sandboxing is enabled.
-- Module loading is a carve-out. Importing untrusted code gives that code the
-  permissions of the process.
+- Module loading inside `entry_dir` is a carve-out (still subject to
+  `--deny-read`). Importing untrusted code gives that code the permissions of
+  the process.
 - Scopes are process-global. There is no per-request or per-user narrowing.
 
 For OS-level isolation on Linux and SSRF hardening:

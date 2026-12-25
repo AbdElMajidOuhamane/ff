@@ -6,7 +6,7 @@ order: 4
 
 # TLS
 
-Fairyfly ships its own TLS stack (BoringSSL) — no system OpenSSL dependency. The same `http.serve` code serves plain HTTP and HTTPS. TLS is enabled per server, and WebSocket (`wss://`) rides on it for free. For HTTP/2 over the same port, see the [HTTP/2 guide](/docs/how-to/http2).
+Fairyfly uses **BoringSSL** for `http.serve` (HTTPS/WSS/HTTP/2), PostgreSQL (`sslmode=verify-full`), and Redis (`rediss://`) — no system OpenSSL dependency. Outbound `fetch` and `WebSocket` clients use Zig's `std.http.Client` (`std.crypto.tls.Client`). The same `http.serve` code serves plain HTTP and HTTPS. TLS is enabled per server, and WebSocket (`wss://`) rides on it for free. For HTTP/2 over the same port, see the [HTTP/2 guide](/docs/how-to/http2).
 
 TLS here means two things: encrypting your server so browsers see `https://`, and trusting other servers when you call `fetch` or `new WebSocket` against `https://` URLs.
 

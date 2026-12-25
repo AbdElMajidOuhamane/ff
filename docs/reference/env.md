@@ -34,6 +34,7 @@ Add the app's other flags as needed.
 | `FF_MAX_HEAP` | runtime startup | JS main heap size (`8MB`–`4GB`, default `64MB`; overridden by `--max-heap`) |
 | `FF_CPU_BUDGET` | runtime startup | Consecutive JS CPU interrupt budget in ms (`0`–`3600000`, default `0`; overridden by `--cpu-budget`) |
 | `FF_WALL_TIMEOUT` | runtime startup | Process wall-clock timeout in ms (`0`–`3600000`, default `0`; overridden by `--wall-timeout`; exits `124`) |
+| `FF_RELEASE_PUBKEY` | `ff upgrade` | 64-hex Ed25519 public key used to verify `sha256sums.txt.sig` before install (overridden by `--pubkey=<64-hex>`) |
 | `FF_WATCH_PARENT` | child spawned by `ff --watch` | Internal supervisor PID so the child exits if `--watch` dies |
 | `NO_COLOR` | CLI output | Presence (any value) disables ANSI colors in CLI diagnostics |
 
@@ -83,6 +84,12 @@ FF_CA_FILE=./ca.pem ff client.js --allow-net=api.example.com:443
 FF_CA_FILE=./ca.pem ff start --allow-net=0.0.0.0:3000
 ```
 
+`FF_CA_FILE` only changes trust. It does **not** grant network access:
+outbound `fetch` / `WebSocket` calls still need `--allow-net` for their
+host and port.
+
+Unlike `--ca` (which `ff start` silently ignores; `--ca` works on `ff <file>`, `ff -e`, and `ff --watch <file>`), `FF_CA_FILE` works everywhere, including `ff start`. If neither `--ca` nor `FF_CA_FILE` is set, outbound TLS falls back to trusting `FF_CERT` when present — handy for self-signed dev loops.
+
 ### `FF_MAX_HEAP` — main heap limit
 
 Sets the QuickJS main heap limit at startup (`8MB`–`4GB`, default `64MB`, integer sizes with optional `K`/`KB`, `M`/`MB`, `G`/`GB` suffixes):
@@ -113,11 +120,20 @@ FF_WALL_TIMEOUT=5000 ff job.js
 
 An explicit `--wall-timeout` flag overrides `FF_WALL_TIMEOUT`. Requires no `--allow-env` grant.
 
-`FF_CA_FILE` only changes trust. It does **not** grant network access:
-outbound `fetch` / `WebSocket` calls still need `--allow-net` for their
-host and port.
+### `FF_RELEASE_PUBKEY` — signed self-update verification
 
-Unlike `--ca` (which `ff start` silently ignores; `--ca` works on `ff <file>`, `ff -e`, and `ff --watch <file>`), `FF_CA_FILE` works everywhere, including `ff start`. If neither `--ca` nor `FF_CA_FILE` is set, outbound TLS falls back to trusting `FF_CERT` when present — handy for self-signed dev loops.
+Sets a 64-hex-character Ed25519 public key for `ff upgrade` to verify `sha256sums.txt.sig` over `sha256sums.txt` before checking the downloaded binary's SHA-256 hash. An explicit `--pubkey=<64-hex>` flag overrides `FF_RELEASE_PUBKEY`, and `--require-sig` fails closed if no key is provided.
+
+### Proxy variables
+
+Outbound `fetch` and `WebSocket` read standard proxy variables once at process start (outside `--allow-env`):
+
+| Variable | Applies to |
+|---|---|
+| `HTTP_PROXY` / `http_proxy` | `http://` and `ws://` requests |
+| `HTTPS_PROXY` / `https_proxy` | `https://` and `wss://` requests |
+| `ALL_PROXY` / `all_proxy` | Both, when protocol-specific var is unset |
+| `NO_PROXY` / `no_proxy` | Comma-separated bypass list (`*`, `host`, `.host`, `host:port`) |
 
 ## Reading env in code
 

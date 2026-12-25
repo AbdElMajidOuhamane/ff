@@ -23,7 +23,7 @@ designing are:
 | Environment scopes | Exact, case-sensitive names; disallowed keys are absent from `process.env` |
 | Run scopes | Basename or absolute path; `exec` / `execSync` also need `/bin/sh` |
 | FFI | Bare `--allow-ffi` only; gates every `ffi` entry point except startup snapshot `ffi.allowed`; trust-equivalent to full access |
-| Module loading | `import` and `new Worker(path)` do not need `read`; loaded code runs with the process policy |
+| Module loading | `import` and `new Worker(path)` work without `--allow-read` only inside the entry script's directory (`entry_dir`); paths outside require `--allow-read` and `--deny-read` is always enforced |
 | Isolation | `fs.readFile`/`writeFile`, `Response.file`, TLS cert/key, CA bundles, and Postgres `sslrootcert` use `safe_open` `O_NOFOLLOW` descriptor pinning, and `fs.*Async`/`new Worker` canonicalize at submission. Residual symlink-swap TOCTOU remains on directory ops and third-party DB opens. On Linux, `--simple-sandbox` adds Landlock LSM ABI v1–v3 (failing closed below v3 when write restrictions are active) + a 25-syscall seccomp-bpf denylist (`io_uring_enter` allowed), failing closed on non-Linux OSes |
 | Granularity | Process-global (dynamically updatable via `permissions.revoke`); no per-request or per-user scopes |
 | Deny flags | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` override matching `--allow-*` / `--allow-all` grants (scope required; no `--deny-env` / `--deny-run` / `--deny-ffi`) |
@@ -125,7 +125,7 @@ boundary for hostile code.
 | Extra timer args | 8 after `ms` | Beyond 8 throws `TypeError: setTimeout accepts at most 8 callback arguments` (also accepts `{ signal }` or `AbortSignal` as 3rd arg) |
 | Cron jobs (`ff.cron`) | 32 jobs (`MAX_CRON`), no cancel/unref | `TypeError: Max cron jobs (32) exceeded`; `@every` supports `ms`/`s`/`m`; 5-field cron rejects expressions with no match in 366 days |
 | Workers | 8 | `too many workers (max 8)`; `Worker` handles are generation-tagged in native opaque pointers and module paths canonicalize at submission |
-| Worker scope | `console`, numeric timers, `queueMicrotask`, `postMessage`, `structuredClone`, `crypto` (`randomUUID`, `getRandomValues`, `subtle`; `crypto.bcrypt` throws), `btoa`, `atob`, `performance` (`performance.now()`), `workerData`, `self` | No `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, `TextEncoder`, `URL`, `Blob`, `process`, `ffi`, `tcp`, `udp`, `ff`, or nested workers; 10 MiB script cap |
+| Worker scope | `console`, numeric timers, `queueMicrotask`, `postMessage`, `structuredClone`, `crypto` (`randomUUID`, `getRandomValues`, `subtle`; `crypto.bcrypt` throws), `btoa`, `atob`, `performance` (`performance.now()`), `pubsub`, `BroadcastChannel`, `workerData`, `self` | No `fs`, `fetch`, `http.serve`, `crypto.bcrypt`, `TextEncoder`, `URL`, `Blob`, `process`, `ffi`, `tcp`, `udp`, `ff`, or nested workers; 10 MiB script cap |
 | Worker heap / stack | `min(32 MB, --max-heap)` default (configurable via `--worker-heap`), `--max-stack` JS stack (`>= max(8 MB, 2 * --max-stack)` OS thread stack) | — |
 | Worker message | 4 MB per message | Larger `postMessage` payloads are rejected; serialized error revival is allowlisted to built-in `Error` constructors |
 | `process.nextTick` | Missing | Use `queueMicrotask` |
@@ -164,7 +164,7 @@ queueMicrotask(fn);
 | Relative extensions | Optional for `.ts` / `.js` | `./x` probes `./x.ts`, `./x.js`, `./x/index.ts`, then `./x/index.js`; explicit `./x.js` falls back to `./x.ts` if missing |
 | Bare specifiers | Resolved via `node_modules` | Needs `ff imprint` install first |
 | Package containment | Strict directory boundary | Manifest targets (`main`, `module`, `exports`) and subpaths containing `..` or escaping package root are rejected |
-| Program loading | Not a `read` operation | `import` and `new Worker(path)` work without `--allow-read` |
+| Program loading | Scoped to `entry_dir` | `import` and `new Worker(path)` work without `--allow-read` only inside `entry_dir` (`--deny-read` always enforced; paths outside need `--allow-read`) |
 | `Buffer` | Missing | Use `Uint8Array` |
 | DOM / `window` | Missing | Backend only |
 | Subprocess API | Separate global | `child_process.spawn` / `exec` / `execSync` — see the child_process section below |
@@ -211,7 +211,7 @@ queueMicrotask(fn);
 | Platform | POSIX only (macOS/Linux) | Windows throws |
 | stdin, streams, events | Missing | Use `wait()` + captured `stdout` / `stderr` |
 | ff exit | Children are not killed | Call `kill()` yourself |
-| `exec` shell | `exec` / `execSync` always run `/bin/sh -c` | `/bin/sh` must be in `--allow-run`; under scoped `--allow-run`, `cwd` and `env` are validated (blocking dangerous loader/toolchain keys) and `Child` handles are generation-tagged natively |
+| `exec` shell | `exec` / `execSync` always run `/bin/sh -c` | `/bin/sh` must be in `--allow-run`; `options.cwd` is always checked against `--allow-read`, and under scoped `--allow-run` `env` is filtered (blocking dangerous loader/toolchain keys); `Child` handles are generation-tagged natively |
 
 ## Web APIs and helpers
 
@@ -240,7 +240,7 @@ queueMicrotask(fn);
 |------|-------|----------|
 | Server TLS versions | TLS 1.2 minimum (TLS 1.0 and 1.1 rejected) | Supports TLS 1.2 and TLS 1.3 via BoringSSL |
 | IP-literal TLS hosts | DNS SAN verification only | `std.crypto.tls.Client` matches DNS SANs, not IP SANs; IP-literal TLS fails closed |
-| `ff upgrade` | Verifies SHA-256 digest from `sha256sums.txt` | Mismatched or missing hash refuses install |
+| `ff upgrade` | Verifies SHA-256 digest from `sha256sums.txt` (optional Ed25519 signature via `--pubkey=<64-hex>` / `FF_RELEASE_PUBKEY`, required with `--require-sig`) | Mismatched or missing hash (or failed signature check) refuses install |
 | `ff compile` input | 20MB source | Larger inputs fail |
 | `ff test` file | 10MB | Larger test files are not loaded |
 | REPL line | 8192 bytes | Longer lines truncate |
@@ -264,6 +264,6 @@ queueMicrotask(fn);
 - HTTP redirects **are followed** (up to 5 hops) by `fetch`.
 - Port shorthand `http.serve(3000, handler)` **works**; the default port is `3000`.
 - `make install` targets **`~/.local/bin/ff`**, not `/usr/local/bin`.
-- `import` and `new Worker(path)` do **not** need `--allow-read`; program loading is a carve-out.
+- `import` and `new Worker(path)` do **not** need `--allow-read` for files inside the entry script's directory (`entry_dir`); `--deny-read` is always enforced and paths outside `entry_dir` require `--allow-read`.
 - `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `memoryUsage`, and `stats` are **not** permission-gated (`process.kill` is ungated for `process.pid`).
 - `ff imprint`, `ff fmt`, `ff upgrade`, and `ff compile` are CLI operations, not runtime APIs, and are **not** gated by `--allow-*`.

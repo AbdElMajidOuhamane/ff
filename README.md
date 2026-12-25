@@ -201,15 +201,15 @@ Full model and denial contract: [Permissions](https://www.fairyfly.dev/docs/expl
 
 ### Linux `io_uring` Serverless HTTP (`arm64`, 8 cores, `oha 1.17.0`, `c=64`)
 
-| Metric | **`ff` (`.ffbc` / JS)** | Bun 1.4.4 | Deno 2.9.8 | Node.js v26.13.0 |
+| Metric | **`ff v0.5.0` (`.ffbc` / JS)** | Bun 1.5.0 | Deno 2.9.9 | Node.js v26.15.1 |
 |---|---|---|---|---|
-| **Cold Start TTFR (p50)** | **2.44 ms** / **2.61 ms** | 5.51 ms | 10.60 ms | 34.16 ms |
-| **Peak RSS (under load)** | **7.93 MB** / **9.58 MB** | 55.16 MB | 81.91 MB | 131.49 MB |
-| **`GET /ping`** | **174,504 req/s** (`0.36 ms`) | 124,098 req/s | 143,951 req/s | 37,036 req/s |
-| **`GET /json`** | **167,442 req/s** (`0.38 ms`) | 131,771 req/s | 137,256 req/s | 35,328 req/s |
-| **`POST /verify` (WebCrypto HMAC)** | **56,536 req/s** (`1.12 ms`) | 44,036 req/s | 26,983 req/s | 11,973 req/s |
+| **Cold Start TTFR (p50)** | **2.32 ms** / **2.29 ms** | 4.86 ms | 11.38 ms | 35.39 ms |
+| **Peak RSS (under load)** | **8.16 MB** / **9.35 MB** | 53.88 MB | 82.35 MB | 131.28 MB |
+| **`GET /ping`** | **191,689 req/s** (`0.33 ms`) | 128,624 req/s | 136,784 req/s | 35,636 req/s |
+| **`GET /json`** | **174,249 req/s** (`0.36 ms`) | 138,004 req/s | 144,941 req/s | 34,135 req/s |
+| **`POST /verify` (WebCrypto HMAC)** | **55,485 req/s** (`1.14 ms`) | 51,637 req/s | 26,123 req/s | 12,779 req/s |
 
-Full results & methodology: [`bench/serverless/results/REPORT.md`](bench/serverless/results/REPORT.md).
+Full results & methodology: [`bench/serverless/results/linux_REPORT.md`](bench/serverless/results/linux_REPORT.md).
 
 ### Serverless MicroVM (2 vCPUs, 1 GB RAM)
 Measured in isolated microVMs comparing cold-start boot and sustained high-concurrency HTTP throughput (`oha`, 5,000,000 requests @ 500 concurrent connections).
@@ -301,8 +301,8 @@ ff start [--allow-*] [--cert --key]         Run ff.json's "main" (TLS enabled wi
 ff --watch <file|start> [args...]           Restart child on file changes (200 ms poll)
 ff test [filter] [--allow-*]                Run test/*.test.js
 ff repl                                     Interactive REPL
-ff upgrade [--check]                        Self-update from GitHub Releases
-ff compile <f.js|ts> [--standalone] [-o o]  Compile to bytecode (.ffbc) or standalone binary
+ff compile <f.js|ts> [--standalone] [--embed <p>] [-o o]  Bytecode (.ffbc) or standalone binary
+ff upgrade [--check] [--require-sig] [--pubkey=<hex>]       Self-update from GitHub Releases
 ff fmt [--write|-w|--check] <files...>      Format via prettier (--check default)
 ff -e <code> [--allow-*]                    Run inline JavaScript
 ff <file.js|ts> [--allow-*]                 Run a JavaScript or TypeScript file

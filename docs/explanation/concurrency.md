@@ -94,8 +94,8 @@ w.postMessage({ password: "hunter2" });
 ```
 
 Workers have their **own** JS runtime and event loop. They share no state
-and talk only by messages (structured clone). The worker scope has
-`console`, numeric timers, `queueMicrotask`, `structuredClone`, `crypto` (`randomUUID`, `getRandomValues`, `subtle`; `crypto.bcrypt` throws), `btoa`, `atob`, `postMessage`, `workerData`, and
+and talk by messages (structured clone) or `pubsub` / `BroadcastChannel`. The worker scope has
+`console`, numeric timers, `queueMicrotask`, `structuredClone`, `pubsub`, `BroadcastChannel`, `crypto` (`randomUUID`, `getRandomValues`, `subtle`; `crypto.bcrypt` throws), `btoa`, `atob`, `postMessage`, `workerData`, and
 `performance` — no `fs`, no `fetch`, no `http.serve`, no `crypto.bcrypt`.
 
 ## Limits worth memorising

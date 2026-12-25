@@ -119,7 +119,7 @@ PORT=4242 API_TOKEN=secret ff config.js \
   --allow-net=0.0.0.0:4242
 ```
 
-> **Note:** `process.env` is a startup snapshot, not a live view. By default no `.env` file is auto-loaded, though `--env-file <path>` (max 2 MiB; `#` comments and blank lines skipped; OS env wins; still gated by `--allow-env`) loads pairs into `process.env`. Only granted names are copied into the object; bare `--allow-env` grants all of them. Runtime config vars (`FF_ECHO`, `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`) are read by the runtime itself, and JS only sees them if `--allow-env` includes them.
+> **Note:** `process.env` is a startup snapshot, not a live view. By default no `.env` file is auto-loaded, though `--env-file <path>` (max 2 MiB; `#` comments and blank lines skipped; OS env wins; still gated by `--allow-env`) loads pairs into `process.env`. Only granted names are copied into the object; bare `--allow-env` grants all of them. Runtime config vars (`FF_ECHO`, `FF_CERT`, `FF_KEY`, `FF_CA_FILE`, `FF_MAX_HEAP`, `FF_CPU_BUDGET`, `FF_WALL_TIMEOUT`, `FF_RELEASE_PUBKEY`) are read by the runtime itself, and JS only sees them if `--allow-env` includes them.
 
 ## Working directory: `cwd` / `chdir`
 

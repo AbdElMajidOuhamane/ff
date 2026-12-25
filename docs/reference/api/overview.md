@@ -79,12 +79,15 @@ Notes:
   gated. Only `process.env` (`env`), `process.chdir` (`read` on the target), and
   `process.kill` to a PID other than `process.pid` (`run` for `"kill"`) need a
   flag.
-- `Worker` loading is a program-loading carve-out: `new Worker(path)` does not
-  need `read`. Workers expose a restricted global set (console, timers,
+- `Worker` loading uses `checkModuleRead`: `new Worker(path)` does not need
+  `read` for scripts inside the entry script's directory (`entry_dir`), but
+  always enforces `--deny-read` and requires `--allow-read` for paths outside
+  `entry_dir`. Workers expose a restricted global set (console, timers,
   `queueMicrotask`, `postMessage`, `self`, `workerData`, `structuredClone`,
-  `performance`, `btoa`/`atob`, and `crypto` except `crypto.bcrypt`) — none of
-  the native I/O globals (`fs`, `fetch`, `http`, `Database`, `sql`, `process`,
-  `child_process`, `ffi`, `tcp`, `udp`) exist inside a Worker.
+  `performance`, `pubsub`, `BroadcastChannel`, `btoa`/`atob`, and `crypto`
+  except `crypto.bcrypt`) — none of the native I/O globals (`fs`, `fetch`,
+  `http`, `Database`, `sql`, `process`, `child_process`, `ffi`, `tcp`, `udp`)
+  exist inside a Worker.
 - `http` needs `net` for its bound `hostname:port` (defaults to `0.0.0.0:<port>`).
   `read` is only checked when `tls.cert` / `tls.key` are file paths rather than inline PEM.
 - `sql` / `SQL` checks `net` against the target host:port. If TLS is configured with `sslrootcert`, `read` on the CA bundle is also checked. The global `sql` pool checks `env` to discover `DATABASE_URL` / `PG*` settings.

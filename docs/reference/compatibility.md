@@ -16,7 +16,7 @@ Every global in `Object.getOwnPropertyNames(globalThis)`:
 
 **Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `ErrorEvent` · `MessageEvent` · `CloseEvent` · `PromiseRejectionEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
 
-**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
+**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `dns` · `fs` · `process` · `child_process` · `Database` · `KV` · `Queue` · `pubsub` · `BroadcastChannel` · `TOML` · `CSV` · `CircuitBreaker` · `retry` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`, `ff.embed`) · `permissions` · `console`
 
 **Engine (QuickJS-ng):** `Promise` · `Map`/`Set`/`WeakMap`/`WeakSet` ·
 `Proxy` · `Reflect` · `Symbol` · `Iterator` · `Atomics` ·
@@ -38,7 +38,7 @@ Node and Bun run with the process's full authority. Fairyfly is
 | Child processes | always | `--allow-run=<program>` |
 | Native addons / FFI | always | `--allow-ffi` |
 
-The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading (`import`, `new Worker(path)`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/explanation/permissions).
+The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading inside the entry script's directory (`import`, `new Worker(path)` — still subject to `--deny-read`, and requiring `--allow-read` outside `entry_dir`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/explanation/permissions).
 
 ## Missing vs Node
 
@@ -127,7 +127,7 @@ These are the ones that bite during a port:
 + const chunk = await process.stdin.read(); // 64 KiB read(), or readSync() (console.* -> stderr)
 
 - try { fs.readFileSync(p); } catch { … }
-+ if (fs.exists(p)) fs.readFileSync(p);   // I/O errors are swallowed; permission denial throws
++ if (fs.exists(p)) fs.readFile(p);       // I/O errors are swallowed; permission denial throws
 
 - require("./util")
 + import { helper } from "./util.js";     // extensions are probed

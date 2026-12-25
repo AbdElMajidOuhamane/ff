@@ -59,10 +59,12 @@ Note the doubled `Error: Error:` prefix, the `at <eval>` frame carrying
 | `fetch` / `WebSocket` / `http.serve` (+ `tls` paths) / `tcp.connect` / `udp.*` / `Response.file` / `Database.open` / `child_process` (`execSync` reports `child_process.execSync`) / `process.kill` / `SQL` | **throw `PermissionDenied`** before I/O without the matching flag; a redirect-hop denial rejects `fetch` with a string instead |
 | `ffi.dlopen` / `ffi.callback` / all other `ffi` entry points | **throw `PermissionDenied`** without `--allow-ffi` |
 
-> **Sync `fs` swallows I/O errors today.** A missing file, a bad directory, an
-> unreadable path — all return `undefined` with no exception. Always check
-> `fs.exists()` first, or use the Promise variants, which report the real
-> error:
+> **Sync `fs` swallows I/O errors at the call site.** A missing file, a bad
+> directory, an unreadable path — all return `undefined` without throwing at
+> the call site, while leaving a pending native string exception (`FileNotFound`,
+> `NotDir`, etc.) that can surface on a subsequent `import()` or async
+> operation. Always check `fs.exists()` first, or use the Promise variants,
+> which report the real error:
 
 ```js
 // Reliable: async variants reject with the error name

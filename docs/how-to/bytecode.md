@@ -31,6 +31,7 @@ ff compile app.js -o app.ffbc
 ff compile app.js --output dist/app.ffbc
 ff compile app.js --standalone
 ff compile app.js --standalone -o app
+ff compile app.js --standalone --embed ./public -o app
 ```
 
 | Form | Output path |
@@ -40,6 +41,7 @@ ff compile app.js --standalone -o app
 | `ff compile app.js --output dist/app.ffbc` | `dist/app.ffbc` |
 | `ff compile app.js --standalone` | `app` (extension stripped, `chmod 0755`) |
 | `ff compile app.js --standalone -o dist/app` | `dist/app` (self-executable binary) |
+| `ff compile app.js --standalone --embed ./public -o dist/app` | `dist/app` (standalone binary with embedded assets) |
 
 Rules:
 
@@ -51,6 +53,7 @@ Rules:
 
 `--standalone` copies the `ff` binary, appends the compiled bytecode plus a 24-byte `FFSTANDA` trailer (bytecode length + Wyhash integrity check of the binary prefix), sets mode `0755`, and prints `✓ Compiled standalone binary <in> → <out> (<N> bytes)`:
 
+- **Embedded assets (`--embed`)**: Pass repeatable `--embed <path>` or `--embed=<path>` flags with `--standalone` to bundle static files or directories into the binary. When assets are embedded, `ff compile` appends the asset bundle and writes a 32-byte `FFEMBED2` trailer (bytecode length + bundle length + Wyhash build hash) instead of the 24-byte `FFSTANDA` trailer. Read bundled files at runtime with [`ff.embed`](/docs/reference/api/embed).
 - **Single-file only**: files containing runtime `"import "` or `"import("` are rejected (`error: standalone compilation does not support imports yet` — bundle to a single file first). TypeScript `import type` and `interface` declarations are stripped before this check.
 - **Default output**: omitting `-o`/`--output` strips the input extension (`app.js` → `app`).
 - **Permissions and limits**: standalone executables stay deny-by-default and accept `--allow-*`, `--deny-*`, `--deny-private-net`, `--simple-sandbox`, `--env-file`, `--max-heap`, `--worker-heap`, `--max-stack`, `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, and `--max-connections` on their CLI (e.g. `./app --allow-net=0.0.0.0:3000`). `--cpu-budget` is enforced during top-level `.ffbc` / `--standalone` module evaluation as well as subsequent handlers, timers, microtasks, streams, and workers, and unhandled rejected module Promises exit `1`.
@@ -112,3 +115,8 @@ Run `.ffbc` files directly with `ff main.ffbc` (`ff start` expects JS source in 
 **Stack traces look stripped** — expected. Bytecode drops source + debug info by design; reproduce against the `.js` for real traces.
 
 **Test runner ignores my `.ffbc`** — by design. `ff test` only loads `*.test.js`; keep sources alongside artifacts.
+
+## See also
+
+- [Embedded assets (`ff.embed`)](/docs/reference/api/embed) — reading files bundled with `--embed`
+- [CLI Reference](/docs/reference/cli) — `ff compile` flags and options

@@ -14,7 +14,7 @@ Fairyfly is a lightweight backend JavaScript runtime built with Zig and QuickJS.
 
 - Cold start matters (CLI tools, edge functions, short-lived jobs)
 - Memory is capped (strict container limits)
-- You want the whole runtime to fit in your head (~62k lines of Zig across 119 files)
+- You want the whole runtime to fit in your head (~79k lines of Zig across 152 files)
 
 ## When NOT to use Fairyfly
 
@@ -33,18 +33,20 @@ Everything ships in a single binary. No `npm install` needed for core features.
 | HTTP/HTTPS Server | 512 connection slots by default (configurable up to 65534 via `--max-connections`), SoA layout, HTTP/2 via nghttp2, declarative routes, `Router`, HTTP/1.1 chunked streaming |
 | TLS | BoringSSL, zero-alloc hot path, TLS 1.2 & TLS 1.3 (HTTPS, WSS, Postgres `verify-full`, Redis `rediss://`) |
 | SQLite | Embedded database, single-file amalgamation |
+| KV, Queue & PubSub | Persistent CRC-framed `KV`, SQLite-backed `Queue`, and in-process/cross-Worker `pubsub` & `BroadcastChannel` |
 | Postgres & Redis | Built-in wire clients, connection pools, transactions, TLS `verify-full` (Postgres) / `rediss://` (Redis), RESP2 pipelines |
-| Auth, S3 & Validation | `jwt` (`HS256`/`384`/`512`), `S3Client` (S3/R2/MinIO SigV4), `Schema`/`validate`, `cookies`, `Cache`, `RateLimiter`, `Logger`/`log` |
-| WebSocket & Sockets | Server & client WebSocket, `tcp.connect` (128 slots), `udp.socket` (64 slots) |
+| TOML, CSV & Resilience | Native `TOML`, batch/streaming `CSV`, `CircuitBreaker`, and exponential-backoff `retry()` |
+| Auth, S3 & Validation | `jwt` (`HS256`/`384`/`512`), `S3Client` (S3/R2/MinIO SigV4 + presigned URLs), `Schema`/`validate`, `cookies`, `Cache`, `RateLimiter`, `Logger`/`log` |
+| WebSocket, Sockets & DNS | Server & client WebSocket, `tcp.connect` (128 slots), `udp.socket` (64 slots), async `dns` wire resolver |
 | Streams & Compression | `ReadableStream` (on-demand `pull`, `pipeTo`, `pipeThrough`, `tee`), `WritableStream`, `TransformStream`, `CompressionStream`/`DecompressionStream`, `Response.file(path)` |
 | Workers | Up to 8 threads, cooperative concurrency, configurable `--worker-heap` |
 | Fetch | Outbound HTTP client with async + `AbortSignal` support |
 | Crypto | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), `bcrypt` (`hash`/`verify`), `btoa`/`atob` |
 | File System & Stdio | Sync read/write/mkdir/rm/readdir (+ `*Async` variants), `process.stdout.write`, `process.stdin.read`/`readSync` |
 | Subprocesses & FFI | `child_process` (`spawn`/`exec`/`execSync`) and `ffi` (`dlopen` on source builds) |
-| Permissions | Deny-by-default `--allow-*` and `--deny-*` CLI flags, one-way `permissions.revoke()` |
+| Permissions & Sandbox | Deny-by-default `--allow-*`, `--deny-*`, `--deny-private-net`, Linux `--simple-sandbox` (Landlock + seccomp-bpf), one-way `permissions.revoke()` |
 | Timers & Cron | `setTimeout`, `setInterval`, `queueMicrotask`, `ff.cron` (UTC cron & `@every` intervals) |
-| Limits & Packaging | `--max-heap`, `--max-stack`, `--worker-heap`, `--cpu-budget`, `--env-file`, `ff compile` / `--standalone` |
+| Limits, Packaging & Embed | `--max-heap`, `--max-stack`, `--worker-heap`, `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--env-file`, `ff compile --standalone [--embed]`, `ff.embed` |
 | URL | Full WHATWG URL API |
 
 ## Three rules

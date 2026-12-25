@@ -21,7 +21,7 @@ w.postMessage({ password: "hunter2" });
 | | |
 |---|---|
 | Signature | `new Worker(path, options?)` |
-| `path` | Path to a JS file, resolved and canonicalized at submission time from `process.cwd()` (auto-probes `<path>.js` if omitted; immune to later `process.chdir()` races) |
+| `path` | Path to a JS file, resolved and canonicalized at submission time from `process.cwd()` (auto-probes `<path>.js` if omitted; immune to later `process.chdir()` races). Paths outside the entry script's directory (`entry_dir`) require `--allow-read`, and `--deny-read` is always enforced. |
 | `options.data` | Any **structured-cloneable** value → `workerData` in the worker |
 
 Throws `TypeError: Worker requires a module path` with no argument.
@@ -68,9 +68,10 @@ Globals available inside the worker file:
 | `onmessage` | `(ev) => void` — `ev.data` from the parent |
 | `self` | The worker global object |
 | `console` | Same `console` as the parent, same stderr |
-| `setTimeout` / `setInterval` / clear\* | Timers return numeric IDs (`0..127`; no `.ref()`/`.unref()`/`AbortSignal`) |
+| `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` | Timers return numeric IDs (`0..127`; no `.ref()`/`.unref()`/`AbortSignal`) |
 | `queueMicrotask` | |
 | `structuredClone` | Deep binary structured clone (max 4 MB) |
+| `pubsub`, `BroadcastChannel` | In-process and cross-Worker pub/sub and named broadcast channels (see [PubSub](/docs/reference/api/pubsub)) |
 | `crypto`, `btoa`, `atob` | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), and Base64 helpers (`crypto.bcrypt` throws) |
 | `performance` | `performance.now()` — **own** origin |
 
