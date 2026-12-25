@@ -44,6 +44,14 @@ test {
 }
 
 test {
+    _ = @import("net/dns_wire.zig");
+}
+
+test {
+    _ = @import("net/dns_native.zig");
+}
+
+test {
     _ = @import("net/ws_native.zig");
 }
 
