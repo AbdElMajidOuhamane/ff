@@ -476,7 +476,7 @@ fn isDirectSpec(spec: []const u8) bool {
         std.mem.startsWith(u8, spec, "git+https://");
 }
 
-fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
+pub fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
     if (std.mem.startsWith(u8, spec, "github:")) return parseOwnerRepo(spec[7..], .github);
     if (std.mem.startsWith(u8, spec, "codeberg:")) return parseOwnerRepo(spec[9..], .codeberg);
 
@@ -489,7 +489,7 @@ fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
         return .{ .tarball = s };
     }
     if (std.mem.startsWith(u8, s, "https://github.com/")) return parseOwnerRepo(s[19..], .github);
-    if (std.mem.startsWith(u8, s, "https://codeberg.org/")) return parseOwnerRepo(s[22..], .codeberg);
+    if (std.mem.startsWith(u8, s, "https://codeberg.org/")) return parseOwnerRepo(s[21..], .codeberg);
     return error.InvalidSource;
 }
 
@@ -564,7 +564,7 @@ fn formatDirectSpec(gpa: Alloc, src: DirectSource) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}:{s}/{s}#{s}", .{ kind, src.owner, src.repo, src.ref });
 }
 
-fn validatePkgName(name: []const u8) error{InvalidPackageName}!void {
+pub fn validatePkgName(name: []const u8) error{InvalidPackageName}!void {
     if (name.len == 0 or name.len > 214) return error.InvalidPackageName;
     var rest = name;
     if (name[0] == '@') {
@@ -1701,6 +1701,12 @@ test "direct spec rejects unsafe input" {
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("ftp://example.com/pkg"));
     const cb = try parseDirectSpec("https://codeberg.org/owner/repo");
     try std.testing.expectEqual(ForgeKind.codeberg, cb.kind.?);
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://example.com/a b.tar.gz"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://example.com/owner/repo"));
+    try std.testing.expect(!validRef("a//b"));
+    const formatted = try formatDirectSpec(std.testing.allocator, cb);
+    defer std.testing.allocator.free(formatted);
+    try std.testing.expectEqualStrings("codeberg:owner/repo", formatted);
 }
 
 test "isSafeRelTarget rejects path traversal and unsafe targets" {
