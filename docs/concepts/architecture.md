@@ -70,7 +70,7 @@ codebase makes the rest of the documentation predictable.
 | `src/worker/` | Workers + structured clone | Worker limits |
 | `src/commands/` | CLI subcommands | CLI flags |
 | `src/modules/` | ESM resolver | Import resolution rules |
-| `vendor/` | QuickJS, BearSSL, SQLite, nghttp2 (gitignored) | Build problems |
+| `vendor/` | QuickJS, BoringSSL, SQLite, nghttp2 (gitignored) | Build problems |
 
 ## Threads
 
@@ -134,7 +134,7 @@ Before passing `.ts`, `.mts`, or `.cts` source to QuickJS-ng (in both `ff <file.
 
 ```sh
 zig build -Doptimize=ReleaseFast   # what `make build` uses
-zig build -Dbearssl=false          # drop TLS (HTTPS/WSS/Postgres TLS unavailable)
+zig build -Dboringssl=false        # drop TLS (HTTPS/WSS/Postgres TLS unavailable)
 zig build -Dffi=false              # keep the `ffi` global, but `dlopen`/`callback` throw (needs `--allow-ffi` at runtime regardless)
 zig build -Dio_uring=false         # Linux: use epoll instead of io_uring
 zig build -Dstrip=false            # keep debug symbols in ReleaseFast/ReleaseSmall builds
@@ -145,7 +145,7 @@ zig build -Dversion=1.2.3          # version reported by `ff --version`
 | Vendor | Version | Role |
 |---|---|---|
 | quickjs-ng | 0.16.2 | JS engine |
-| BearSSL | 0.6 | TLS 1.2 for HTTPS, WSS, and Postgres (`verify-full`) |
+| BoringSSL | 0.20261208.0 | TLS 1.2 & TLS 1.3 for HTTPS, WSS, Postgres (`verify-full`), and Redis (`rediss://`) |
 | SQLite | 3.53.4 | `Database` |
 | nghttp2 | 1.70.0 | HTTP/2 framing + HPACK |
 

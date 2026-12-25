@@ -68,14 +68,14 @@ curl http://127.0.0.1:3000/
 ```sh
 git clone <repo-url>
 cd fairyfly
-./scripts/fetch-vendors.sh   # pinned vendors (SHA-256 verified for BearSSL)
+./scripts/fetch-vendors.sh   # pinned vendors
 make build          # zig build -Doptimize=ReleaseFast -> ./zig-out/bin/ff
 make install        # copy to ~/.local/bin/ff
 ```
 
 | Target | Effect |
 |--------|--------|
-| `make build` | Compile everything (QuickJS, BearSSL, SQLite, nghttp2, xev, runtime) |
+| `make build` | Compile everything (QuickJS, BoringSSL, SQLite, nghttp2, xev, runtime) |
 | `make install` | Build + copy the binary to `~/.local/bin/ff` |
 | `make uninstall` | Delete `~/.local/bin/ff` |
 | `make test` | Build + fixtures + `zig build test` + `test/run.sh` |

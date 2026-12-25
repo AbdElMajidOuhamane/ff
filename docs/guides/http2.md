@@ -173,7 +173,7 @@ content in memory first.
 
 **`curl` reports version 1.1** — the client didn't offer `h2`, or TLS isn't on. Confirm the `tls` block is present and retest with `curl --http2`.
 
-**Handshake failure** — cert/key unreadable, over size caps (`http.serve({ tls })` caps cert and key file reads at 512 KB each; `ff start --key` caps key at 256 KB; BearSSL decoded DER caps are 32 KB cert chain / 4 certs and 8 KB key), or not a matching pair. Permission denial is separate and reports `PermissionDenied`; a malformed pair throws `TypeError` after the files are read. Start plain-HTTP first to isolate app bugs, then add TLS.
+**Handshake failure** — cert/key unreadable, over size caps (`http.serve({ tls })` caps cert and key file reads at 512 KB each; `ff start --key` caps key at 256 KB; decoded DER caps are 32 KB cert chain / 4 certs and 8 KB key), or not a matching pair. Permission denial is separate and reports `PermissionDenied`; a malformed pair throws `TypeError` after the files are read. Start plain-HTTP first to isolate app bugs, then add TLS.
 
 **Outbound fetch to an h2-only host fails** — expected: no HTTP/2 client. Proxy through an HTTP/1.1 endpoint or pick a host that still negotiates 1.1.
 

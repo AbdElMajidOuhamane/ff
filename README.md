@@ -154,7 +154,7 @@ No `npm install` required for core backend primitives. Full signatures live in t
 |---|---|---|
 | **TypeScript** | Zero-dependency `.ts`/`.mts`/`.cts` type stripping (`src/util/ts_strip.zig`) + `ff compile` | [TypeScript](https://www.fairyfly.dev/docs/guides/typescript) |
 | **HTTP/1.1 & HTTP/2** | `http.serve`, 512-slot SoA server (configurable up to 65534 via `--max-connections`), declarative routes, `Router`, chunked streaming, `nghttp2` | [`http`](https://www.fairyfly.dev/docs/api/http) |
-| **TLS** | BearSSL TLS 1.2 for HTTPS, WSS, and Postgres `sslmode=verify-full` | [TLS guide](https://www.fairyfly.dev/docs/guides/tls) |
+| **TLS** | BoringSSL TLS 1.2 & TLS 1.3 for HTTPS, WSS, Postgres `sslmode=verify-full`, and Redis `rediss://` | [TLS guide](https://www.fairyfly.dev/docs/guides/tls) |
 | **SQLite, Postgres & Redis** | Embedded `Database` (WAL), native `sql`/`SQL` Postgres pool, and `Redis` RESP2 client | [SQLite](https://www.fairyfly.dev/docs/api/sqlite) · [Postgres](https://www.fairyfly.dev/docs/api/postgres) · [Redis](https://www.fairyfly.dev/docs/api/redis) |
 | **Auth & Object Storage** | Constant-time `jwt` (`HS256`/`384`/`512`) and AWS SigV4 `S3Client` (S3 / R2 / MinIO) | [JWT](https://www.fairyfly.dev/docs/api/jwt) · [S3](https://www.fairyfly.dev/docs/api/s3) |
 | **Validation, Web Store & Logging** | `Schema`/`validate`, `cookies`, LRU+TTL `Cache`, `RateLimiter`, structured JSON `Logger`/`log` | [Schema](https://www.fairyfly.dev/docs/api/schema) · [Web Store](https://www.fairyfly.dev/docs/api/web-store) · [Logger](https://www.fairyfly.dev/docs/api/logger) |
@@ -309,10 +309,10 @@ Full flags, environment variables (`FF_*`, `HTTP_PROXY`/`HTTPS_PROXY`), and exit
 
 ## Building from Source
 
-Requires **Zig 0.17** (`0.17.1`) and a POSIX system (macOS or Linux). Vendored C dependencies (`quickjs-ng`, `BearSSL`, `SQLite`, `nghttp2`) are gitignored — fetch them first:
+Requires **Zig 0.17** (`0.17.1`) and a POSIX system (macOS or Linux). Vendored C dependencies (`quickjs-ng`, `BoringSSL`, `SQLite`, `nghttp2`) are gitignored — fetch them first:
 
 ```sh
-./scripts/fetch-vendors.sh   # pinned versions, BearSSL SHA-256 verified
+./scripts/fetch-vendors.sh   # pinned versions
 make install                 # builds ReleaseFast and installs to ~/.local/bin/ff
 ff -e 'console.log("hello")'
 ```
@@ -330,7 +330,7 @@ docker build -t fairyfly .
 
 ```sh
 zig build -Doptimize=ReleaseFast   # default for `make build`
-zig build -Dbearssl=false          # drop TLS support
+zig build -Dboringssl=false        # drop TLS support
 zig build -Dio_uring=false         # Linux: use epoll instead of io_uring
 zig build -Dffi=false              # disable ffi.dlopen / ffi.callback
 zig build -Dstrip=false            # keep debug symbols
@@ -372,7 +372,7 @@ Licensed under **MPL-2.0** (Mozilla Public License Version 2.0) — see [LICENSE
 ### Acknowledgments
 
 - [QuickJS](https://bellard.org/quickjs/) / [quickjs-ng](https://github.com/quickjs-ng/quickjs) — Fabrice Bellard & contributors
-- [BearSSL](https://www.bearssl.org) — Thomas Pornin
+- [BoringSSL](https://boringssl.googlesource.com/boringssl/) — Google BoringSSL team
 - [libxev](https://github.com/mitchellh/libxev) — Mitchell Hashimoto
 - [nghttp2](https://nghttp2.org) — HTTP/2
 - [SQLite](https://www.sqlite.org) — embedded database

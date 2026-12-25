@@ -1,12 +1,12 @@
 ---
 title: TLS
-description: Serve HTTPS and WSS with the built-in BearSSL stack.
+description: Serve HTTPS and WSS with the built-in BoringSSL stack.
 order: 4
 ---
 
 # TLS
 
-Fairyfly ships its own TLS stack (BearSSL) — no OpenSSL dependency, no system libraries. The same `http.serve` code serves plain HTTP and HTTPS. TLS is enabled per server, and WebSocket (`wss://`) rides on it for free. For HTTP/2 over the same port, see the [HTTP/2 guide](/docs/guides/http2).
+Fairyfly ships its own TLS stack (BoringSSL) — no system OpenSSL dependency. The same `http.serve` code serves plain HTTP and HTTPS. TLS is enabled per server, and WebSocket (`wss://`) rides on it for free. For HTTP/2 over the same port, see the [HTTP/2 guide](/docs/guides/http2).
 
 TLS here means two things: encrypting your server so browsers see `https://`, and trusting other servers when you call `fetch` or `new WebSocket` against `https://` URLs.
 
@@ -81,7 +81,7 @@ What happens:
 
 - `tls.cert` and `tls.key` accept a file path **or** inline PEM text. A string starting with `-----BEGIN ` is treated as PEM content; anything else is a path.
 - Path inputs are permission-checked before reading. Grant `--allow-read` for each path (and any symlink target).
-- `http.serve({ tls })` caps both cert and key file reads at 512 KB (and BearSSL decoded DER caps are 32 KB cert chain / max 4 certs and 8 KB private key). Larger files fail to load.
+- `http.serve({ tls })` caps both cert and key file reads at 512 KB (and decoded DER caps are 32 KB cert chain / max 4 certs and 8 KB private key). Larger files fail to load.
 - A bad cert or key throws a `TypeError` and the server never starts half-configured — you see the error, never a silent plain-HTTP fallback. A denied path throws `PermissionDenied` instead.
 
 Inline PEM needs no file grant:
@@ -121,7 +121,7 @@ Rules:
 - `--cert` and `--key` must be given together. One without the other prints an error and exits.
 - `ff start` caps cert files at 512 KB and key files at 256 KB.
 - The CLI reads `--cert` / `--key` / `FF_CERT` / `FF_KEY` itself, so those paths do **not** need `--allow-read`. A `tls` object inside the app is a runtime read and does.
-- A binary built with `-Dbearssl=false` has no TLS: `ff start --cert ... --key ...` prints `error: this build has no TLS support` (`hint: rebuild without -Dbearssl=false`) and exits, while JS `http.serve({ tls })` throws `TypeError: http.serve: built without TLS (rebuild without -Dbearssl=false)`.
+- A binary built with `-Dboringssl=false` has no TLS: `ff start --cert ... --key ...` prints `error: this build has no TLS support` (`hint: rebuild without -Dboringssl=false`) and exits, while JS `http.serve({ tls })` throws `TypeError: http.serve: built without TLS (rebuild without -Dboringssl=false)`.
 - The app's listener still needs its port scope: `--allow-net=<hostname>:<port>` (default `0.0.0.0:<port>`) after `start`.
 
 ## WebSocket over TLS
@@ -233,7 +233,7 @@ curl -k https://localhost:8443/
 
 ## TLS with PostgreSQL and Redis
 
-Fairyfly's BearSSL engine also secures database and Redis connections:
+Fairyfly's BoringSSL engine also secures database and Redis connections:
 
 ```js
 const sql = new SQL("postgres://user:pass@db.example.com:5432/app?sslmode=verify-full&sslrootcert=ca.pem");
@@ -248,11 +248,11 @@ For PostgreSQL, only `sslmode=verify-full` and `sslmode=disable` are supported. 
 
 ## Limits you will hit
 
-- Server supports TLS 1.2 only (BearSSL has no TLS 1.3; TLS 1.0 and 1.1 are rejected).
+- Server supports TLS 1.2 and TLS 1.3 via BoringSSL (TLS 1.0 and 1.1 are rejected).
 - IP-literal TLS hosts (`https://127.0.0.1:...` / `wss://127.0.0.1:...`) fail closed: `std.crypto.tls.Client` matches DNS SANs, not IP SANs. Always dial TLS servers using a DNS hostname (e.g. `localhost`).
 - Custom CA bundles loaded via `--ca` or `FF_CA_FILE` are retained across client root bundle rescans and safe to configure before or after server initialization.
 - One listener is TLS-or-plain per `tls` block. No client-certificate auth.
-- `http.serve({ tls })` caps cert and key file reads at 512 KB each (`ff start` caps cert at 512 KB, key at 256 KB; BearSSL decoded DER caps are 32 KB cert chain / 4 certs and 8 KB private key).
+- `http.serve({ tls })` caps cert and key file reads at 512 KB each (`ff start` caps cert at 512 KB, key at 256 KB; decoded DER caps are 32 KB cert chain / 4 certs and 8 KB private key).
 - RSA or EC keys; RSA is the well-trodden path.
 - Outbound `fetch` stays HTTP/1.1 even against HTTPS hosts.
 - Server bind defaults to `0.0.0.0` (configurable via `options.hostname`, IPv4/IPv6 literals only); `--allow-net` checks `<hostname>:<port>`.

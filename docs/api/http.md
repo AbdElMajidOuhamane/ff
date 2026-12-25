@@ -127,7 +127,7 @@ const server = http.serve(
 | `hostname` | `string` | `"0.0.0.0"` | Bind IPv4 or IPv6 literal (`max 128` B; hostnames such as `"localhost"` throw `TypeError`) |
 | `reusePort` | `boolean` | `false` | Enables `SO_REUSEPORT` on the listening socket |
 | `signal` | `AbortSignal` | none | Aborting the signal triggers `server.close()` |
-| `tls` | `{ cert, key }` | none | PEM certificate + private key. Inline PEM (`-----BEGIN `) or file path (each file read up to 512 KB; BearSSL decoded DER caps: 32 KB chain / 4 certs, 8 KB key). Serves HTTPS/WSS/HTTP/2 **only** (replaces plain HTTP/WS on that listener) |
+| `tls` | `{ cert, key }` | none | PEM certificate + private key. Inline PEM (`-----BEGIN `) or file path (each file read up to 512 KB; decoded DER caps: 32 KB chain / 4 certs, 8 KB key). Serves HTTPS/WSS/HTTP/2 **only** (replaces plain HTTP/WS on that listener) |
 | `websocket.open` | `(socket) => void` | none | Fires when a client completes the upgrade |
 | `websocket.message` | `(socket, data) => void` | none | Fires once per complete message (fragments are assembled first); `data` is a string (text) or `Uint8Array` (binary) |
 | `websocket.close` | `(socket) => void` | none | Fires when a client disconnects |

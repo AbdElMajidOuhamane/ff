@@ -54,8 +54,8 @@ zig version
 
 ## Build from source
 
-The vendors (QuickJS, BearSSL, SQLite, nghttp2) are gitignored — fetch them
-first (pinned versions; BearSSL is SHA-256 verified), then build:
+The vendors (QuickJS, BoringSSL, SQLite, nghttp2) are gitignored — fetch them
+first (pinned versions), then build:
 
 ```sh
 git clone <repo-url>
@@ -70,7 +70,7 @@ make build
 zig build -Doptimize=ReleaseFast
 ```
 
-This compiles everything: QuickJS, BearSSL, SQLite, nghttp2, libxev, and the runtime itself. The first build takes 1–2 minutes. The binary lands at:
+This compiles everything: QuickJS, BoringSSL, SQLite, nghttp2, libxev, and the runtime itself. The first build takes 1–2 minutes. The binary lands at:
 
 ```text
 ./zig-out/bin/ff

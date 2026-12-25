@@ -184,7 +184,7 @@ queueMicrotask(fn);
 | Area | Limit | When hit |
 |------|-------|----------|
 | Pool | 10 connections | Extra queries queue |
-| TLS (`sslmode`) | `verify-full` and `disable` supported via BearSSL | `sslmode=verify-full` requires `sslrootcert` pointing to valid PEM CA bundle; libpq modes (`require`, `prefer`, `verify-ca`) rejected |
+| TLS (`sslmode`) | `verify-full` and `disable` supported via BoringSSL | `sslmode=verify-full` requires `sslrootcert` pointing to valid PEM CA bundle; libpq modes (`require`, `prefer`, `verify-ca`) rejected |
 | Connection/socket timeouts | None | Slow queries wait indefinitely |
 | `rowCount` | Returned rows only | INSERT/UPDATE row counts are not reported |
 | COPY | Not supported | — |
@@ -230,7 +230,7 @@ queueMicrotask(fn);
 
 | Area | Limit | When hit |
 |------|-------|----------|
-| Server TLS versions | TLS 1.2 minimum (TLS 1.0 and 1.1 rejected) | No TLS 1.3 in the default BearSSL build |
+| Server TLS versions | TLS 1.2 minimum (TLS 1.0 and 1.1 rejected) | Supports TLS 1.2 and TLS 1.3 via BoringSSL |
 | IP-literal TLS hosts | DNS SAN verification only | `std.crypto.tls.Client` matches DNS SANs, not IP SANs; IP-literal TLS fails closed |
 | `ff upgrade` | Verifies SHA-256 digest from `sha256sums.txt` | Mismatched or missing hash refuses install |
 | `ff compile` input | 20MB source | Larger inputs fail |

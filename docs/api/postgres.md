@@ -153,7 +153,7 @@ Connections are lazy: the first query opens them, idle connections are reused, a
 
 ## TLS / SSL configuration
 
-Postgres connections support TLS encryption using Fairyfly's embedded BearSSL engine:
+Postgres connections support TLS encryption using Fairyfly's embedded BoringSSL engine:
 
 ```js
 // Via DSN query parameters:
@@ -184,7 +184,7 @@ ff app.js \
 | `"verify-full"` | Full TLS handshake: validates server certificate chain against the trusted root in `sslrootcert` and verifies the DNS hostname matches the certificate (`"verify_full"` also accepted) |
 | `"disable"` | Plaintext TCP connection without TLS |
 
-> **Security Note:** libpq's `require`, `prefer`, and `verify-ca` are **not supported** — options objects throw `TypeError: sslmode must be 'disable' or 'verify-full'`, DSN URLs throw `TypeError: invalid database URL`, and global `sql` via `PGSSLMODE` throws `TypeError: UnsupportedSslMode` (while `sql.unsafe`/`begin`/`connect` throw `TypeError: no database pool`). BearSSL requires chain validation to derive keys for handshake verification, so Fairyfly fails closed rather than allowing unauthenticated or downgrade-vulnerable TLS connections.
+> **Security Note:** libpq's `require`, `prefer`, and `verify-ca` are **not supported** — options objects throw `TypeError: sslmode must be 'disable' or 'verify-full'`, DSN URLs throw `TypeError: invalid database URL`, and global `sql` via `PGSSLMODE` throws `TypeError: UnsupportedSslMode` (while `sql.unsafe`/`begin`/`connect` throw `TypeError: no database pool`). BoringSSL's `verify-full` configuration requires chain and hostname validation, so Fairyfly fails closed rather than allowing unauthenticated or downgrade-vulnerable TLS connections.
 
 ### Root certificate rules
 
@@ -384,7 +384,7 @@ the defaults. `process.env.PG_TEST_DSN` is also `undefined` without the grant.
 
 **`TypeError: SQL: TLS setup failed (MissingSslRootCert)`** — `sslmode=verify-full` was set, but no `sslrootcert` path was specified in the DSN, options object, or `PGSSLROOTCERT`.
 
-**`TypeError: SQL: TLS setup failed (NoBearssl)`** — the runtime was compiled without TLS support (`-Dbearssl=false`).
+**`TypeError: SQL: TLS setup failed (NoTls)`** — the runtime was compiled without TLS support (`-Dboringssl=false`).
 
 **`relation "x" does not exist`** — the migration never ran on this database (wrong database name? fresh server?). Run the `CREATE TABLE` before the queries.
 

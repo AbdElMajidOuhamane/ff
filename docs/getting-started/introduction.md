@@ -31,7 +31,7 @@ Everything ships in a single binary. No `npm install` needed for core features.
 |---------|---------|
 | TypeScript | Native `.ts` / `.mts` / `.cts` execution with zero-dependency type stripping |
 | HTTP/HTTPS Server | 512 connection slots by default (configurable up to 65534 via `--max-connections`), SoA layout, HTTP/2 via nghttp2, declarative routes, `Router`, HTTP/1.1 chunked streaming |
-| TLS | BearSSL, zero-alloc hot path, TLS 1.2 (HTTPS, WSS, Postgres `verify-full`, Redis `rediss://`) |
+| TLS | BoringSSL, zero-alloc hot path, TLS 1.2 & TLS 1.3 (HTTPS, WSS, Postgres `verify-full`, Redis `rediss://`) |
 | SQLite | Embedded database, single-file amalgamation |
 | Postgres & Redis | Built-in wire clients, connection pools, transactions, TLS `verify-full` (Postgres) / `rediss://` (Redis), RESP2 pipelines |
 | Auth, S3 & Validation | `jwt` (`HS256`/`384`/`512`), `S3Client` (S3/R2/MinIO SigV4), `Schema`/`validate`, `cookies`, `Cache`, `RateLimiter`, `Logger`/`log` |
