@@ -9,6 +9,7 @@ const deny = @import("../security/deny.zig");
 const loop_mod = @import("../event/loop.zig");
 const http_native = @import("../net/http_native.zig");
 const web_events = @import("web_events.zig");
+const whatwg_url = @import("whatwg_url.zig");
 const gpa = std.heap.smp_allocator;
 const http = std.http;
 
@@ -18,6 +19,7 @@ pub const AbortSignalData = struct {
     aborted: bool = false,
     close_server: bool = false,
     self_timer_slot: i16 = -1,
+    self_timer_gen: u32 = 0,
     fetch_mask: u16 = 0,
     fetch_gens: [async_fetch.MAX_FETCH]u16 = @splat(0),
     timer_mask: [2]u64 = .{ 0, 0 },
@@ -111,8 +113,12 @@ fn markOneSignalAborted(
 
     if (data.self_timer_slot >= 0) {
         const ts: usize = @intCast(data.self_timer_slot);
+        const tgen = data.self_timer_gen;
         data.self_timer_slot = -1;
-        if (loop_mod.timer_mgr) |tm| tm.clear(ts);
+        data.self_timer_gen = 0;
+        if (loop_mod.timer_mgr) |tm| {
+            if (tm.generation(@intCast(ts)) == tgen) tm.clear(ts);
+        }
     }
 
     _ = c.definePropertyValueStr(ctx, sig_obj, "aborted", c.JS_TRUE, c.PROP_C_W_E);
@@ -284,7 +290,10 @@ fn signalSetOnabort(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
     if (argc >= 1 and c.isFunction(ctx, argv[0]) != 0) {
         if (getAbortSignalData(ctx, this_val)) |data| {
             if (!data.aborted and data.self_timer_slot >= 0) {
-                if (loop_mod.timer_mgr) |tm| tm.refSlot(@intCast(data.self_timer_slot));
+                if (loop_mod.timer_mgr) |tm| {
+                    const ts: u8 = @intCast(data.self_timer_slot);
+                    if (tm.generation(ts) == data.self_timer_gen) tm.refSlot(ts);
+                }
             }
         }
     }
@@ -325,7 +334,10 @@ fn signalAddEventListener(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
         _ = c.definePropertyValueUint32(ctx, list, @intCast(len), c.dupValue(ctx, argv[1]), c.PROP_C_W_E);
     }
     if (data.self_timer_slot >= 0) {
-        if (loop_mod.timer_mgr) |tm| tm.refSlot(@intCast(data.self_timer_slot));
+        if (loop_mod.timer_mgr) |tm| {
+            const ts: u8 = @intCast(data.self_timer_slot);
+            if (tm.generation(ts) == data.self_timer_gen) tm.refSlot(ts);
+        }
     }
     return c.JS_UNDEFINED;
 }
@@ -370,6 +382,7 @@ fn timeoutSignalFireCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*
     const sig_obj = argv[0];
     if (getAbortSignalData(ctx, sig_obj)) |data| {
         data.self_timer_slot = -1;
+        data.self_timer_gen = 0;
     }
     const err = makeAbortError(ctx, "TimeoutError", "The operation timed out");
     defer c.freeValue(ctx, err);
@@ -395,6 +408,7 @@ fn signalStaticTimeout(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
         return c.throwTypeError(ctx, "too many timers (max 128)");
     };
     created.data.self_timer_slot = @intCast(slot);
+    created.data.self_timer_gen = tm.generation(@intCast(slot));
     // Unref by default so a fast fetch with AbortSignal.timeout(30000) does not
     // hold the process open after fetch settles; attaching onabort/addEventListener
     // upgrades it to referenced.
@@ -545,6 +559,16 @@ fn parseMethod(method_str: []const u8) http.Method {
     };
 }
 
+fn isManagedRequestHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "host") or
+        std.ascii.eqlIgnoreCase(name, "content-length") or
+        std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+        std.ascii.eqlIgnoreCase(name, "connection") or
+        std.ascii.eqlIgnoreCase(name, "keep-alive") or
+        std.ascii.eqlIgnoreCase(name, "upgrade") or
+        std.ascii.eqlIgnoreCase(name, "proxy-connection");
+}
+
 fn collectHeadersFromJS(
     ctx: ?*c.Context,
     val: c.Value,
@@ -558,6 +582,7 @@ fn collectHeadersFromJS(
         target.reserve(src.len(), src.names.items.len, src.values.items.len);
         for (0..src.len()) |i| {
             const p = src.getPair(i);
+            if (isManagedRequestHeader(p.name)) continue;
             try target.appendEntry(p.name, p.value);
         }
         return;
@@ -580,6 +605,7 @@ fn collectHeadersFromJS(
             const v = extractStringAuto(ctx, prop_val, &vbuf);
             if (n) |nn| {
                 defer nn.deinit();
+                if (isManagedRequestHeader(nn.slice)) continue;
                 if (v) |vv| {
                     defer vv.deinit();
                     try target.appendEntry(nn.slice, vv.slice);
@@ -770,17 +796,33 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
         method_str = "POST";
     }
     const method = parseMethod(method_str);
-    const uri = std.Uri.parse(url_slice) catch {
+    var parsed_url = whatwg_url.parse(gpa, url_slice, null) catch {
         in_flight_headers.deinit();
         return rejectInvalidUrl(ctx, cap, promise);
     };
+    defer parsed_url.deinit(gpa);
 
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and
-        !std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+    if (!std.ascii.eqlIgnoreCase(parsed_url.scheme, "http") and
+        !std.ascii.eqlIgnoreCase(parsed_url.scheme, "https"))
     {
         in_flight_headers.deinit();
         return rejectInvalidUrl(ctx, cap, promise);
     }
+    if (parsed_url.host.len == 0) {
+        in_flight_headers.deinit();
+        return rejectInvalidUrl(ctx, cap, promise);
+    }
+
+    const canonical_href = parsed_url.formatHref(gpa) catch {
+        in_flight_headers.deinit();
+        return rejectInvalidUrl(ctx, cap, promise);
+    };
+    defer gpa.free(canonical_href);
+
+    const uri = std.Uri.parse(canonical_href) catch {
+        in_flight_headers.deinit();
+        return rejectInvalidUrl(ctx, cap, promise);
+    };
 
     const host_comp = uri.host orelse {
         in_flight_headers.deinit();
@@ -819,7 +861,7 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
     // defer above frees any transient spill after submit returns. URL needs
     // no handoff — submit() staged a copy synchronously, and url_heap
     // (spill only) is freed by the defer above on return. // ◀ FIX-4
-    const tok = async_fetch.submit(ctx, cap[0], cap[1], url_slice, uri, method, hdr_ptr, body_borrowed) catch {
+    const tok = async_fetch.submit(ctx, cap[0], cap[1], canonical_href, uri, method, hdr_ptr, body_borrowed) catch {
         // BUG-6 FIX (double-release UAF): submit() takes ownership the moment
         // it is called and has ALREADY released headers on BOTH of its
         // failure paths — pool-full and shutdown. (URL and body are borrowed,

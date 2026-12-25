@@ -610,6 +610,28 @@ fn submitJob(
     return promise;
 }
 
+fn resolveCheckedAsyncPath(
+    ctx: ?*c.Context,
+    op_name: []const u8,
+    kind: perm.Kind,
+    raw_path: []const u8,
+    abs_buf: *[MAX_PATH]u8,
+) ?[]const u8 {
+    if (perm.global().checkPath(kind, raw_path) == .denied) {
+        _ = deny.throw(ctx, op_name, kind, raw_path);
+        return null;
+    }
+    const abs_path = perm.canonicalizeInput(raw_path, abs_buf) catch {
+        _ = c.throwTypeError(ctx, "fs: invalid path");
+        return null;
+    };
+    if (perm.global().checkPath(kind, abs_path) == .denied) {
+        _ = deny.throw(ctx, op_name, kind, abs_path);
+        return null;
+    }
+    return abs_path;
+}
+
 fn readFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
     var path_buf: [MAX_PATH]u8 = undefined;
@@ -619,8 +641,9 @@ fn readFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv:
         return c.JS_EXCEPTION;
     };
 
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.readFileAsync", .read, path);
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.readFileAsync", .read, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
 
     var mode: u8 = 0;
     if (argc >= 2 and c.isString(argv[1]) != 0) {
@@ -630,7 +653,7 @@ fn readFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv:
         const m = mode_ptr[0..mode_len];
         if (std.mem.eql(u8, m, "buffer") or std.mem.eql(u8, m, "binary")) mode = 1;
     }
-    return submitJob(ctx, .read_file, path, mode, false, &.{});
+    return submitJob(ctx, .read_file, abs_path, mode, false, &.{});
 }
 
 fn writeFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -642,8 +665,9 @@ fn writeFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
         return c.JS_EXCEPTION;
     };
 
-    if (perm.global().checkPath(.write, path) == .denied)
-        return deny.throw(ctx, "fs.writeFileAsync", .write, path);
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.writeFileAsync", .write, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
 
     if (argc < 2) {
         _ = c.throwTypeError(ctx, "fs.writeFileAsync requires data");
@@ -658,7 +682,7 @@ fn writeFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
         _ = c.throwTypeError(ctx, "fs.writeFileAsync: data exceeds the 10 MiB limit");
         return c.JS_EXCEPTION;
     }
-    return submitJob(ctx, .write_file, path, 0, false, str_ptr[0..str_len]);
+    return submitJob(ctx, .write_file, abs_path, 0, false, str_ptr[0..str_len]);
 }
 
 fn existsAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -669,9 +693,10 @@ fn existsAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
         _ = c.throwTypeError(ctx, "fs.existsAsync requires a path");
         return c.JS_EXCEPTION;
     };
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.existsAsync", .read, path);
-    return submitJob(ctx, .exists, path, 0, false, &.{});
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.existsAsync", .read, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
+    return submitJob(ctx, .exists, abs_path, 0, false, &.{});
 }
 
 fn mkdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -682,9 +707,10 @@ fn mkdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
         _ = c.throwTypeError(ctx, "fs.mkdirAsync requires a path");
         return c.JS_EXCEPTION;
     };
-    if (perm.global().checkPath(.write, path) == .denied)
-        return deny.throw(ctx, "fs.mkdirAsync", .write, path);
-    return submitJob(ctx, .mkdir, path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.mkdirAsync", .write, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
+    return submitJob(ctx, .mkdir, abs_path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
 }
 
 fn rmAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -695,9 +721,10 @@ fn rmAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
         _ = c.throwTypeError(ctx, "fs.rmAsync requires a path");
         return c.JS_EXCEPTION;
     };
-    if (perm.global().checkPath(.write, path) == .denied)
-        return deny.throw(ctx, "fs.rmAsync", .write, path);
-    return submitJob(ctx, .rm, path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.rmAsync", .write, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
+    return submitJob(ctx, .rm, abs_path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
 }
 
 fn readdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -708,9 +735,10 @@ fn readdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
         _ = c.throwTypeError(ctx, "fs.readdirAsync requires a path");
         return c.JS_EXCEPTION;
     };
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.readdirAsync", .read, path);
-    return submitJob(ctx, .readdir, path, 0, false, &.{});
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.readdirAsync", .read, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
+    return submitJob(ctx, .readdir, abs_path, 0, false, &.{});
 }
 
 const MAX_GLOB_RESULTS: usize = 100_000;

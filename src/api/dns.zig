@@ -27,7 +27,10 @@ fn checkNetPerm(ctx: ?*c.Context, server: std.Io.net.IpAddress) bool {
     var ip_buf: [64]u8 = undefined;
     const ip_str = formatIpAddr(server, &ip_buf);
     const port = server.getPort();
-    if (perm.global().checkNet(ip_str, port) == .allowed) return true;
+    const policy = perm.global();
+    const allowed_net = policy.checkNet(ip_str, port) == .allowed;
+    const allowed_ip = !policy.needsIpValidation() or policy.checkResolvedIp(server) == .allowed;
+    if (allowed_net and allowed_ip) return true;
     var detail_buf: [80]u8 = undefined;
     const detail = std.fmt.bufPrint(&detail_buf, "{s}:{d}", .{ ip_str, port }) catch ip_str;
     _ = deny.throw(ctx, "dns.resolve", .net, detail);
