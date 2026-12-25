@@ -160,4 +160,6 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     defer std.testing.allocator.free(link_canon);
     try std.testing.expectError(error.SymLinkLoop, openPinnedRead(link_canon));
     try std.testing.expectError(error.SymLinkLoop, openPinnedWrite(link_canon));
+    try std.testing.expectError(error.NotDir, openPinnedRead("/tmp/ff_no_such_dir_xyz/file"));
+    try std.testing.expectError(error.InvalidPath, openPinnedRead("/"));
 }

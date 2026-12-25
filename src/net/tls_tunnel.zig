@@ -39,14 +39,29 @@ comptime {
     std.debug.assert(@offsetOf(TlsConn, "client") == 0);
 }
 
+fn formatConnectHost(addr: Io.net.IpAddress, buf: *[64]u8) []const u8 {
+    return switch (addr) {
+        .ip4 => |v4| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+            v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3],
+        }) catch unreachable,
+        .ip6 => |v6| blk: {
+            const u: Io.net.Ip6Address.Unresolved = .{ .bytes = v6.bytes, .interface_name = null };
+            break :blk std.fmt.bufPrint(buf, "[{f}]", .{u}) catch break :blk "";
+        },
+    };
+}
+
 /// Connect to `host:port` through `proxy` using CONNECT and return a
 /// TLS-upgraded Connection registered in the client's pool (reused when one
 /// is already free, exactly like std's connectProxied).
+/// When `pinned_addr` is non-null, CONNECT targets the pre-validated IP
+/// literal while TLS SNI/certificate verification continues to use `host`.
 pub fn connect(
     client: *Client,
     proxy: *Client.Proxy,
     host: HostName,
     port: u16,
+    pinned_addr: ?Io.net.IpAddress,
 ) !*Client.Connection {
     if (proxy.protocol == .tls) return error.TlsProxyUnsupported;
     const io = client.io;
@@ -64,11 +79,14 @@ pub fn connect(
     errdefer if (stream_owned) stream.close(io);
     tls_transport.tuneFd(stream.socket.handle);
 
-    // 1. CONNECT host:port — minimal head, no user-agent needed.
+    // 1. CONNECT target:port — minimal head, no user-agent needed.
+    var ip_buf: [64]u8 = undefined;
+    const connect_host = if (pinned_addr) |addr| formatConnectHost(addr, &ip_buf) else host.bytes;
+    if (connect_host.len == 0) return error.TunnelHeadTooLarge;
     var head_buf: [1024]u8 = undefined;
     var hw: Writer = .fixed(&head_buf);
     hw.print("CONNECT {s}:{d} HTTP/1.1\r\nhost: {s}:{d}\r\n", .{
-        host.bytes, port, host.bytes, port,
+        connect_host, port, connect_host, port,
     }) catch return error.TunnelHeadTooLarge;
     if (proxy.authorization) |auth| {
         hw.print("proxy-authorization: {s}\r\n", .{auth}) catch return error.TunnelHeadTooLarge;

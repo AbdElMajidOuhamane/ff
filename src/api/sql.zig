@@ -21,6 +21,7 @@ const pg = @import("../net/pg_client.zig");
 const tls_client = @import("../net/tls_client.zig");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 const gpa = std.heap.smp_allocator;
 
@@ -98,20 +99,18 @@ pub fn deinit() void {
 }
 
 fn sqlFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     const ptr = c.getOpaque(val, sql_class_id);
     if (ptr != null) {
         const pool: *pg.Pool = @ptrCast(@alignCast(ptr));
-        pool.destroy();
+        pool.destroyFromFinalizer(rt);
     }
 }
 
 fn txFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     const ptr = c.getOpaque(val, tx_class_id);
     if (ptr != null) {
         const tx: *pg.Tx = @ptrCast(@alignCast(ptr));
-        pg.destroyTx(tx);
+        pg.destroyTx(tx, rt);
     }
 }
 
@@ -349,8 +348,7 @@ fn configureTls(cfg: *const pg.Config) !void {
         canon,
     )) return;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const pem = std.Io.Dir.cwd().readFileAlloc(io, canon, gpa, .limited(512 * 1024)) catch
+    const pem = safe_open.readFilePinned(gpa, canon, 512 * 1024) catch
         return error.SslRootCertUnreadable;
     defer gpa.free(pem);
     _ = try tls_client.loadAnchorsFromPem(pem);

@@ -97,7 +97,7 @@ pub const TimerManager = struct {
         bitOp(&self.active_bits, idx, false);
     }
     pub inline fn isReferenced(self: *const TimerManager, idx: u8) bool {
-        return bitGet(&self.ref_bits, idx);
+        return self.isActive(idx) and bitGet(&self.ref_bits, idx);
     }
     inline fn isScheduled(self: *const TimerManager, idx: u8) bool {
         return bitGet(&self.sched_bits, idx);
@@ -164,6 +164,7 @@ pub const TimerManager = struct {
     fn allocSlot(self: *TimerManager, ctx: *c.Context, callback: c.Value, args: []const c.Value) !u8 {
         const idx = self.popFree() orelse return error.NoSlotsAvailable;
         self.gen[idx] +%= 1;
+        if (self.gen[idx] == 0) self.gen[idx] = 1;
         self.setActive(idx);
         bitOp(&self.ref_bits, idx, true); // referenced by default (Node parity)
         bitOp(&self.zombie_bits, idx, false); // reset: stale marks must not leak across lifecycles

@@ -56,19 +56,19 @@ const BPF_LD_W_ABS: u16 = BPF_LD | BPF_W | BPF_ABS;
 const BPF_JMP_JEQ_K: u16 = BPF_JMP | BPF_JEQ | BPF_K;
 const BPF_RET_K: u16 = BPF_RET | BPF_K;
 
-const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
-const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
 
-const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
-const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 
 pub const MAX_BPF_INSNS: usize = 64;
 
-fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[13]u32 {
+fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[25]u32 {
     return switch (arch) {
         .aarch64 => .{
             425, // io_uring_setup
@@ -84,6 +84,18 @@ fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[13]u32 {
             105, // init_module
             273, // finit_module
             106, // delete_module
+            97, // unshare
+            268, // setns
+            265, // open_by_handle_at
+            270, // process_vm_readv
+            271, // process_vm_writev
+            434, // pidfd_open
+            438, // pidfd_getfd
+            282, // userfaultfd
+            241, // perf_event_open
+            41, // pivot_root
+            51, // chroot
+            294, // kexec_file_load
         },
         .x86_64 => .{
             425, // io_uring_setup
@@ -99,6 +111,18 @@ fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[13]u32 {
             175, // init_module
             313, // finit_module
             176, // delete_module
+            272, // unshare
+            308, // setns
+            304, // open_by_handle_at
+            310, // process_vm_readv
+            311, // process_vm_writev
+            434, // pidfd_open
+            438, // pidfd_getfd
+            323, // userfaultfd
+            298, // perf_event_open
+            155, // pivot_root
+            161, // chroot
+            320, // kexec_file_load
         },
         else => null,
     };
@@ -233,6 +257,13 @@ pub fn landlockHandledMask(abi: u32) u64 {
     };
 }
 
+/// Write restrictions require LANDLOCK_ACCESS_FS_TRUNCATE (ABI v3+).
+pub fn landlockSupportsPolicy(abi: u32, write_restricted: bool) bool {
+    if (abi == 0) return false;
+    if (write_restricted and abi < 3) return false;
+    return true;
+}
+
 fn addLandlockPath(ruleset_fd: i32, path: []const u8, dir_access: u64, file_access: u64) void {
     if (comptime builtin.os.tag != .linux) return;
     if (path.len == 0 or path.len >= std.fs.max_path_bytes) return;
@@ -273,7 +304,9 @@ fn applyLandlock(cfg: *const perm.Config) SandboxError!void {
 
     const abi_rc = std.os.linux.syscall3(.landlock_create_ruleset, 0, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (std.os.linux.errno(abi_rc) != .SUCCESS) return error.LandlockFailed;
-    const abi_mask = landlockHandledMask(@intCast(abi_rc));
+    const abi: u32 = @intCast(abi_rc);
+    if (!landlockSupportsPolicy(abi, cfg.write != .all)) return error.LandlockFailed;
+    const abi_mask = landlockHandledMask(abi);
     if (abi_mask == 0) return error.LandlockFailed;
 
     var handled: u64 = 0;
@@ -382,7 +415,7 @@ pub fn applyIfRequested() void {
 
 // ── Tests ──────────────────────────────────────────────────────────
 
-fn evalSeccompBpf(program: []const SockFilter, arch: u32, nr: u32) u32 {
+pub fn evalSeccompBpf(program: []const SockFilter, arch: u32, nr: u32) u32 {
     var pc: usize = 0;
     var acc: u32 = 0;
     while (pc < program.len) {
@@ -416,6 +449,18 @@ test "seccomp BPF filter blocks io_uring_setup/register and execve but allows io
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 426)); // io_uring_enter
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 427)); // io_uring_register
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 221)); // execve
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 97)); // unshare
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 268)); // setns
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 265)); // open_by_handle_at
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 270)); // process_vm_readv
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 271)); // process_vm_writev
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 434)); // pidfd_open
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 438)); // pidfd_getfd
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 282)); // userfaultfd
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 241)); // perf_event_open
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 41)); // pivot_root
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 51)); // chroot
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 294)); // kexec_file_load
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 63)); // read
     try std.testing.expectEqual(SECCOMP_RET_KILL_PROCESS, evalSeccompBpf(arm, AUDIT_ARCH_X86_64, 63)); // wrong arch
 
@@ -427,6 +472,18 @@ test "seccomp BPF filter blocks io_uring_setup/register and execve but allows io
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 426)); // io_uring_enter
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 427)); // io_uring_register
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 59)); // execve
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 272)); // unshare
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 308)); // setns
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 304)); // open_by_handle_at
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 310)); // process_vm_readv
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 311)); // process_vm_writev
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 434)); // pidfd_open
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 438)); // pidfd_getfd
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 323)); // userfaultfd
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 298)); // perf_event_open
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 155)); // pivot_root
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 161)); // chroot
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 320)); // kexec_file_load
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 0)); // read
     try std.testing.expectEqual(SECCOMP_RET_KILL_PROCESS, evalSeccompBpf(x64, AUDIT_ARCH_AARCH64, 0)); // wrong arch
 }
@@ -448,4 +505,15 @@ test "landlockHandledMask negotiates ABI v1, v2 (REFER), and v3 (TRUNCATE)" {
     try std.testing.expect((landlockHandledMask(2) & LANDLOCK_ACCESS_FS_REFER) != 0);
     try std.testing.expect((landlockHandledMask(2) & LANDLOCK_ACCESS_FS_TRUNCATE) == 0);
     try std.testing.expect((landlockHandledMask(3) & LANDLOCK_ACCESS_FS_TRUNCATE) != 0);
+}
+
+test "landlockSupportsPolicy rejects write restrictions below ABI v3" {
+    try std.testing.expect(!landlockSupportsPolicy(0, false));
+    try std.testing.expect(!landlockSupportsPolicy(0, true));
+    try std.testing.expect(landlockSupportsPolicy(1, false));
+    try std.testing.expect(!landlockSupportsPolicy(1, true));
+    try std.testing.expect(landlockSupportsPolicy(2, false));
+    try std.testing.expect(!landlockSupportsPolicy(2, true));
+    try std.testing.expect(landlockSupportsPolicy(3, false));
+    try std.testing.expect(landlockSupportsPolicy(3, true));
 }

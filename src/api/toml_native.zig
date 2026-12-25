@@ -340,7 +340,16 @@ fn getPropSafe(ctx: ?*c.Context, obj: c.Value, key: []const u8) c.Value {
     const atom = c.newAtomLen(ctx, key.ptr, key.len);
     if (atom == 0) return c.JS_EXCEPTION;
     defer c.freeAtom(ctx, atom);
-    return c.getProperty(ctx, obj, atom);
+    var desc: c.PropertyDescriptor = undefined;
+    const rc = c.getOwnProperty(ctx, &desc, obj, atom);
+    if (rc < 0) return c.JS_EXCEPTION;
+    if (rc == 0) return c.JS_UNDEFINED;
+    if ((desc.flags & c.PROP_GETSET) != 0) {
+        c.freeValue(ctx, desc.getter);
+        c.freeValue(ctx, desc.setter);
+        return c.JS_UNDEFINED;
+    }
+    return desc.value;
 }
 
 fn setPropSafe(ctx: ?*c.Context, obj: c.Value, key: []const u8, val: c.Value) ParseError!void {
@@ -1085,6 +1094,24 @@ test "TOML.parse rejects invalid syntax and handles __proto__ safely" {
     const proto_val = parseSlice(ctx, "__proto__ = { polluted = true }\n");
     try std.testing.expect(c.isException(proto_val) == 0);
     c.freeValue(ctx, proto_val);
+
+    // Table, dotted key, and array-of-tables named __proto__ must never pollute Object.prototype.
+    const proto_cases = [_][]const u8{
+        "[__proto__]\npolluted = true\n",
+        "a.__proto__.polluted = true\n",
+        "[[__proto__]]\npolluted = true\n",
+        "[constructor.prototype]\npolluted = true\n",
+    };
+    for (proto_cases) |src| {
+        const v = parseSlice(ctx, src);
+        try std.testing.expect(c.isException(v) == 0);
+        c.freeValue(ctx, v);
+    }
+    const check_js = "({}).polluted === undefined && Object.prototype.polluted === undefined";
+    const check_res = c.eval(ctx, check_js.ptr, check_js.len, "<proto>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, check_res);
+    try std.testing.expect(c.isException(check_res) == 0);
+    try std.testing.expect(c.toBool(ctx, check_res) == 1);
 }
 
 test "QuickJS TOML.parse, TOML.stringify, escapes, numbers, dates, and error paths" {

@@ -145,6 +145,20 @@ pub const Job = struct {
         self.arena.deinit();
         gpa.destroy(self);
     }
+
+    /// Runtime-only teardown for GC finalizers: never invokes JS callbacks.
+    fn destroyRT(self: *Job, rt: ?*c.Runtime) void {
+        if (rt) |r| {
+            if (c.isUndefined(self.resolve) == 0) c.freeValueRT(r, self.resolve);
+            if (c.isUndefined(self.reject) == 0) c.freeValueRT(r, self.reject);
+            if (c.isUndefined(self.pipeline_arr) == 0) c.freeValueRT(r, self.pipeline_arr);
+        }
+        self.resolve = c.JS_UNDEFINED;
+        self.reject = c.JS_UNDEFINED;
+        self.pipeline_arr = c.JS_UNDEFINED;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
 };
 
 pub const Conn = struct {
@@ -224,6 +238,7 @@ pub const Pool = struct {
     wait_tail: ?*Job = null,
     freelist_head: ?*Job = null,
     freelist_len: usize = 0,
+    refs: u32 = 1,
     closed: bool = false,
     destroyed: bool = false,
 
@@ -233,6 +248,25 @@ pub const Pool = struct {
         const p = try gpa.create(Pool);
         p.* = .{ .config = cfg };
         return p;
+    }
+
+    pub fn retain(self: *Pool) void {
+        assert(self.refs > 0);
+        self.refs += 1;
+    }
+
+    fn maybeFree(self: *Pool) void {
+        if (self.refs == 0 and self.conns.items.len == 0) {
+            self.conns.deinit(gpa);
+            self.config.deinit();
+            gpa.destroy(self);
+        }
+    }
+
+    pub fn release(self: *Pool) void {
+        assert(self.refs > 0);
+        self.refs -= 1;
+        self.maybeFree();
     }
 
     pub fn acquireJob(self: *Pool) !*Job {
@@ -385,11 +419,44 @@ pub const Pool = struct {
     pub fn destroy(self: *Pool) void {
         self.close();
         self.destroyed = true;
-        if (self.conns.items.len == 0) {
-            self.conns.deinit(gpa);
-            self.config.deinit();
-            gpa.destroy(self);
+        self.release();
+    }
+
+    /// GC-finalizer teardown: marks the pool closed and frees native state
+    /// without invoking any JS promise callbacks. Pipelines retain a ref so
+    /// the Pool stays valid (and closed) until every pipeline is collected.
+    pub fn destroyFromFinalizer(self: *Pool, rt: ?*c.Runtime) void {
+        self.closed = true;
+        self.destroyed = true;
+        while (self.popWait()) |job| {
+            _ = pending.fetchSub(1, .acq_rel);
+            job.destroyRT(rt);
         }
+        var i: usize = self.conns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const conn = self.conns.items[i];
+            conn.state = .dead;
+            while (conn.popInflight()) |job| {
+                _ = pending.fetchSub(1, .acq_rel);
+                job.destroyRT(rt);
+            }
+            if (conn.flags.fd_open) {
+                _ = std.c.close(conn.tcp.fd);
+                conn.flags.fd_open = false;
+            }
+            if (conn.isSafeToFree()) {
+                _ = self.conns.swapRemove(i);
+                conn.deinitResources();
+                gpa.destroy(conn);
+            }
+        }
+        while (self.freelist_head) |j| {
+            self.freelist_head = j.next;
+            self.freelist_len -= 1;
+            j.destroyRT(rt);
+        }
+        self.release();
     }
 };
 
@@ -408,11 +475,7 @@ fn destroyConnIfSafe(conn: *Conn) void {
     removeConnFromPool(pool, conn);
     conn.deinitResources();
     gpa.destroy(conn);
-    if (pool.destroyed and pool.conns.items.len == 0) {
-        pool.conns.deinit(gpa);
-        pool.config.deinit();
-        gpa.destroy(pool);
-    }
+    pool.maybeFree();
 }
 
 fn dispatchToConn(conn: *Conn, job: *Job) void {

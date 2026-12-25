@@ -437,7 +437,7 @@ fn connectSlot(s: usize) void {
                 failClose(s, null, "invalid host", &req);
                 return;
             };
-            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s]) catch {
+            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s], validated_addr) catch {
                 failClose(s, null, "connect failed", &req);
                 return;
             };

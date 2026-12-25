@@ -104,6 +104,7 @@ pub const WireError = error{
     TruncatedPacket,
     NotAResponse,
     IdMismatch,
+    QuestionMismatch,
     BadCompression,
     NameTooLong,
     PoolExhausted,
@@ -241,10 +242,13 @@ fn copyToPool(pool: []u8, pool_off: *usize, src: []const u8) WireError![]const u
 }
 
 /// Parse a DNS response packet into `out_records` and `str_pool`.
+/// When `expected_qname` is provided, requires `qdcount == 1` and validates
+/// that QNAME (case-insensitive), QTYPE, and QCLASS (IN) match the query.
 pub fn parseResponse(
     packet: []const u8,
     expected_id: u16,
     expected_qtype: RecordType,
+    expected_qname: ?[]const u8,
     out_records: []Record,
     str_pool: []u8,
 ) WireError!ParsedResponse {
@@ -262,12 +266,26 @@ pub fn parseResponse(
     var off: usize = 12;
     var tmp_name: [MAX_NAME_LEN + 1]u8 = undefined;
 
-    // Skip questions
-    for (0..qdcount) |_| {
+    if (expected_qname) |raw_exp| {
+        if (qdcount != 1) return error.QuestionMismatch;
+        const exp_name = std.mem.trimEnd(u8, raw_exp, ".");
         const qn = try decodeName(packet, off, &tmp_name);
         off = qn.next_off;
         if (off + 4 > packet.len) return error.TruncatedPacket;
-        off += 4; // QTYPE + QCLASS
+        const qtype = readU16(packet, off);
+        const qclass = readU16(packet, off + 2);
+        off += 4;
+        if (!std.ascii.eqlIgnoreCase(qn.name, exp_name)) return error.QuestionMismatch;
+        if (qtype != @backingInt(expected_qtype)) return error.QuestionMismatch;
+        if (qclass != 1) return error.QuestionMismatch;
+    } else {
+        // Skip questions when caller does not supply an expected query name.
+        for (0..qdcount) |_| {
+            const qn = try decodeName(packet, off, &tmp_name);
+            off = qn.next_off;
+            if (off + 4 > packet.len) return error.TruncatedPacket;
+            off += 4; // QTYPE + QCLASS
+        }
     }
 
     var count: usize = 0;
@@ -545,12 +563,22 @@ test "parseResponse decodes A, AAAA, CNAME, MX, SRV, TXT with compression pointe
 
     var recs: [MAX_RECORDS]Record = undefined;
     var pool: [1024]u8 = undefined;
-    const res = try parseResponse(pkt[0..p], 0xABCD, .TXT, &recs, &pool);
+    const res = try parseResponse(pkt[0..p], 0xABCD, .TXT, "FOO.bar.", &recs, &pool);
     try std.testing.expectEqual(Rcode.no_error, res.rcode);
     try std.testing.expect(!res.truncated);
     try std.testing.expectEqual(@as(usize, 1), res.count);
     try std.testing.expectEqual(@as(u16, 2), recs[0].TXT.chunk_count);
     try std.testing.expectEqualSlices(u8, txt_rdata, recs[0].TXT.packed_chunks);
+
+    // Mismatched question name, type, class, or qdcount must fail with QuestionMismatch.
+    try std.testing.expectError(error.QuestionMismatch, parseResponse(pkt[0..p], 0xABCD, .TXT, "other.bar", &recs, &pool));
+    try std.testing.expectError(error.QuestionMismatch, parseResponse(pkt[0..p], 0xABCD, .A, "foo.bar", &recs, &pool));
+    writeU16(&pkt, 12 + qname.len + 2, 3); // CH class
+    try std.testing.expectError(error.QuestionMismatch, parseResponse(pkt[0..p], 0xABCD, .TXT, "foo.bar", &recs, &pool));
+    writeU16(&pkt, 12 + qname.len + 2, 1); // restore IN class
+    writeU16(&pkt, 4, 2); // QDCOUNT=2
+    try std.testing.expectError(error.QuestionMismatch, parseResponse(pkt[0..p], 0xABCD, .TXT, "foo.bar", &recs, &pool));
+    writeU16(&pkt, 4, 1); // restore QDCOUNT=1
 
     // Check SRV parsing
     writeU16(&pkt, 12 + qname.len, @backingInt(RecordType.SRV));
@@ -559,7 +587,7 @@ test "parseResponse decodes A, AAAA, CNAME, MX, SRV, TXT with compression pointe
     const srv_rdata = "\x00\x0a\x00\x14\x1f\x90\x03svc\xC0\x0c"; // prio=10, weight=20, port=8080, svc.foo.bar
     writeU16(&pkt, srv_ans_off + 10, srv_rdata.len);
     @memcpy(pkt[srv_ans_off + 12 ..][0..srv_rdata.len], srv_rdata);
-    const srv_res = try parseResponse(pkt[0 .. srv_ans_off + 12 + srv_rdata.len], 0xABCD, .SRV, &recs, &pool);
+    const srv_res = try parseResponse(pkt[0 .. srv_ans_off + 12 + srv_rdata.len], 0xABCD, .SRV, "foo.bar", &recs, &pool);
     try std.testing.expectEqual(@as(usize, 1), srv_res.count);
     try std.testing.expectEqual(@as(u16, 10), recs[0].SRV.priority);
     try std.testing.expectEqual(@as(u16, 20), recs[0].SRV.weight);
@@ -584,6 +612,96 @@ test "decodeName rejects compression loops and invalid pointers" {
     // Reserved 0x40 tag
     pkt[12] = 0x41;
     try std.testing.expectError(error.BadCompression, decodeName(&pkt, 12, &out));
+}
+
+test "parseResponse covers A, AAAA, CNAME, NS, PTR, MX, truncation, and IPv6 formatting" {
+    var pkt: [256]u8 = undefined;
+    var recs: [MAX_RECORDS]Record = undefined;
+    var pool: [1024]u8 = undefined;
+
+    // Truncated packet
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..4], 0, .A, "a.b", &recs, &pool));
+
+    const makeHeader = struct {
+        fn build(buf: []u8, qtype: RecordType, qname: []const u8, rdata: []const u8) usize {
+            @memset(buf, 0);
+            writeU16(buf, 0, 0x1234);
+            writeU16(buf, 2, 0x8180);
+            writeU16(buf, 4, 1);
+            writeU16(buf, 6, 1);
+            var p: usize = 12;
+            @memcpy(buf[p..][0..qname.len], qname);
+            p += qname.len;
+            writeU16(buf, p, @backingInt(qtype));
+            p += 2;
+            writeU16(buf, p, 1);
+            p += 2;
+            writeU16(buf, p, 0xC00C);
+            p += 2;
+            writeU16(buf, p, @backingInt(qtype));
+            p += 2;
+            writeU16(buf, p, 1);
+            p += 2;
+            std.mem.writeInt(u32, buf[p..][0..4], 60, .big);
+            p += 4;
+            writeU16(buf, p, @intCast(rdata.len));
+            p += 2;
+            @memcpy(buf[p..][0..rdata.len], rdata);
+            return p + rdata.len;
+        }
+    }.build;
+
+    const qname = "\x01a\x01b\x00";
+
+    // A record + invalid rdlength
+    const a_len = makeHeader(&pkt, .A, qname, &[_]u8{ 93, 184, 216, 34 });
+    const a_res = try parseResponse(pkt[0..a_len], 0x1234, .A, "a.b", &recs, &pool);
+    try std.testing.expectEqual(@as(usize, 1), a_res.count);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 93, 184, 216, 34 }, &recs[0].A);
+    const a_bad = makeHeader(&pkt, .A, qname, &[_]u8{ 1, 2, 3 });
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..a_bad], 0x1234, .A, "a.b", &recs, &pool));
+
+    // AAAA record + invalid rdlength
+    const aaaa_bytes = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2 };
+    const aaaa_len = makeHeader(&pkt, .AAAA, qname, &aaaa_bytes);
+    const aaaa_res = try parseResponse(pkt[0..aaaa_len], 0x1234, .AAAA, "a.b", &recs, &pool);
+    try std.testing.expectEqual(@as(usize, 1), aaaa_res.count);
+    try std.testing.expectEqualSlices(u8, &aaaa_bytes, &recs[0].AAAA);
+    const aaaa_bad = makeHeader(&pkt, .AAAA, qname, &[_]u8{ 0, 1 });
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..aaaa_bad], 0x1234, .AAAA, "a.b", &recs, &pool));
+
+    // CNAME / NS / PTR + length mismatch
+    for ([_]RecordType{ .CNAME, .NS, .PTR }) |rt| {
+        const len = makeHeader(&pkt, rt, qname, "\x03tgt\x00");
+        const res = try parseResponse(pkt[0..len], 0x1234, rt, "a.b", &recs, &pool);
+        try std.testing.expectEqual(@as(usize, 1), res.count);
+        const bad = makeHeader(&pkt, rt, qname, "\x03tgt\x00\x00");
+        try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..bad], 0x1234, rt, "a.b", &recs, &pool));
+    }
+
+    // MX + short + trailing byte
+    const mx_len = makeHeader(&pkt, .MX, qname, "\x00\x0a\x04mail\x00");
+    const mx_res = try parseResponse(pkt[0..mx_len], 0x1234, .MX, "a.b", &recs, &pool);
+    try std.testing.expectEqual(@as(usize, 1), mx_res.count);
+    try std.testing.expectEqual(@as(u16, 10), recs[0].MX.priority);
+    try std.testing.expectEqualStrings("mail", recs[0].MX.exchange);
+    const mx_short = makeHeader(&pkt, .MX, qname, "\x00\x0a");
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..mx_short], 0x1234, .MX, "a.b", &recs, &pool));
+    const mx_bad = makeHeader(&pkt, .MX, qname, "\x00\x0a\x04mail\x00\x00");
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0..mx_bad], 0x1234, .MX, "a.b", &recs, &pool));
+
+    // Truncated question section
+    @memset(&pkt, 0);
+    writeU16(&pkt, 0, 0x1234);
+    writeU16(&pkt, 2, 0x8180);
+    writeU16(&pkt, 4, 1);
+    @memcpy(pkt[12..][0..qname.len], qname);
+    try std.testing.expectError(error.TruncatedPacket, parseResponse(pkt[0 .. 12 + qname.len + 2], 0x1234, .A, "a.b", &recs, &pool));
+
+    // IPv6 formatting with colon-separated groups
+    var ip6_buf: [64]u8 = undefined;
+    const ip6_str = formatIp6(aaaa_bytes, &ip6_buf);
+    try std.testing.expectEqualStrings("2001:db8::1:2", ip6_str);
 }
 
 test "parseResolvConf and parseServerSpec" {
