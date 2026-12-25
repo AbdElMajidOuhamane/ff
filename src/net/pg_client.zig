@@ -55,18 +55,11 @@ const RBUF_CAP_MAX: usize = 64 * 1024;
 const SSL_REQUEST_CODE: u32 = 80877103;
 const SSL_REQUEST_LEN: u32 = 8;
 
-/// BR_SSL_CLOSED (bearssl_ssl.h): the one exclusive engine-state bit — set on
-/// handshake failure or peer close_notify. Spelled locally so this file still
-/// compiles with -Dbearssl=false (where TLS is unreachable anyway).
-const TLS_CLOSED: c_uint = if (tls_client.available) 0x0001 else 0;
-
-/// BearSSL error codes (bearssl_ssl.h / bearssl_x509.h) we translate into
-/// something actionable. Numeric because this file must compile with
-/// -Dbearssl=false, where the bssl namespace is empty.
-const BR_ERR_UNSUPPORTED_VERSION: c_int = 3;
-const BR_ERR_X509_EXPIRED: c_int = 54;
-const BR_ERR_X509_BAD_SERVER_NAME: c_int = 56;
-const BR_ERR_X509_NOT_TRUSTED: c_int = 62;
+const TLS_CLOSED: c_uint = tls_client.ST_CLOSED;
+const TLS_ERR_UNSUPPORTED_VERSION: c_int = tls_client.ERR_UNSUPPORTED_VERSION;
+const TLS_ERR_X509_EXPIRED: c_int = tls_client.ERR_X509_EXPIRED;
+const TLS_ERR_X509_BAD_SERVER_NAME: c_int = tls_client.ERR_X509_BAD_SERVER_NAME;
+const TLS_ERR_X509_NOT_TRUSTED: c_int = tls_client.ERR_X509_NOT_TRUSTED;
 
 pub var pending: std.atomic.Value(u32) = .{ .raw = 0 };
 pub var stat_submit: std.atomic.Value(u32) = .{ .raw = 0 };
@@ -385,6 +378,7 @@ const Conn = struct {
     fn deinit(self: *Conn) void {
         detachTx(self);
         if (self.tls) |st| {
+            tls_client.deinitState(st);
             gpa.destroy(st);
             self.tls = null;
         }
@@ -646,6 +640,7 @@ fn detachTx(conn: *Conn) void {
 fn destroyConn(conn: *Conn) void {
     detachTx(conn);
     if (conn.tls) |st| {
+        tls_client.deinitState(st);
         gpa.destroy(st);
         conn.tls = null;
     }
@@ -985,7 +980,7 @@ fn startTls(conn: *Conn, l: *xev.Loop) void {
     tlsPump(conn, l);
 }
 
-/// Single driver for the BearSSL engine. Invariants:
+/// Single driver for the BoringSSL engine. Invariants:
 ///   * wqueue holds plaintext; woff is the plaintext fed into the engine.
 ///   * The kernel only ever sees ciphertext from sendRecReady().
 ///   * Plaintext is fed only in .ready (never during the handshake).
@@ -1008,11 +1003,11 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         const code = tls_client.lastError(st);
         var buf: [96]u8 = undefined;
         const msg: []const u8 = switch (code) {
-            BR_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted (check sslrootcert)",
-            BR_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match the host name",
-            BR_ERR_X509_EXPIRED => "TLS: server certificate has expired",
-            BR_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common (TLS 1.2 required)",
-            else => std.fmt.bufPrint(&buf, "TLS handshake failed (bearssl error {d})", .{code}) catch "TLS handshake failed",
+            TLS_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted (check sslrootcert)",
+            TLS_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match the host name",
+            TLS_ERR_X509_EXPIRED => "TLS: server certificate has expired",
+            TLS_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common (TLS 1.2+ required)",
+            else => std.fmt.bufPrint(&buf, "TLS handshake failed (tls error {d})", .{code}) catch "TLS handshake failed",
         };
         failConn(conn, msg);
         return;

@@ -1,41 +1,60 @@
 const std = @import("std");
-const ffcfg = @import("ffcfg");
-const bssl = @import("../bearssl.zig").bssl;
+const boringssl = @import("../boringssl.zig");
+const bssl = boringssl.bssl;
+const shim = boringssl.shim;
+const tls_engine = @import("tls_engine.zig");
 
-pub const available: bool = ffcfg.bearssl;
+pub const available: bool = tls_engine.available;
 
-// Lazy-safe decls: these compile even with -Dbearssl=false because the
+// Lazy-safe decls: these compile even with -Dboringssl=false because the
 // bssl.* references below are only analyzed when `available` is true.
-pub const Ctx = if (available) bssl.br_ssl_server_context else struct { _pad: u8 = 0 };
-pub const IOBUF_LEN: usize = if (available) bssl.BR_SSL_BUFSIZE_BIDI else 1;
+pub const Ctx = tls_engine.Engine;
+pub const IOBUF_LEN: usize = tls_engine.IOBUF_LEN;
 
-comptime {
-    if (available) std.debug.assert(IOBUF_LEN >= 32000);
-}
-
-// Engine state bits (bearssl_ssl.h) — mutually exclusive "current state" values.
-pub const ST_CLOSED: c_uint = if (available) bssl.BR_SSL_CLOSED else 0;
-pub const ST_SENDREC: c_uint = if (available) bssl.BR_SSL_SENDREC else 1;
-pub const ST_RECVREC: c_uint = if (available) bssl.BR_SSL_RECVREC else 2;
-pub const ST_SENDAPP: c_uint = if (available) bssl.BR_SSL_SENDAPP else 3;
-pub const ST_RECVAPP: c_uint = if (available) bssl.BR_SSL_RECVAPP else 4;
+// Engine state bits (bitmask) — mutually exclusive or combined flags.
+pub const ST_CLOSED: c_uint = tls_engine.ST_CLOSED;
+pub const ST_SENDREC: c_uint = tls_engine.ST_SENDREC;
+pub const ST_RECVREC: c_uint = tls_engine.ST_RECVREC;
+pub const ST_SENDAPP: c_uint = tls_engine.ST_SENDAPP;
+pub const ST_RECVAPP: c_uint = tls_engine.ST_RECVAPP;
 
 pub const MAX_CERTS: usize = 4;
-
-// TLS 1.2 = 0x0303 (bearssl_ssl.h). Declared locally rather than relying on
-// translate-c emitting the macro, so the floor cannot silently disappear.
-const TLS12: c_uint = 0x0303;
+const CERT_POOL_CAP: usize = 32 * 1024;
+const KEY_DER_CAP: usize = 8 * 1024;
 
 // ── Static server configuration (init-time only, zero hot-path allocations) ──
-var g_cert_pool: [32 * 1024]u8 = undefined;
-var g_certs: [MAX_CERTS]bssl.br_x509_certificate = undefined;
-var g_nchains: usize = 0;
-var g_skey: bssl.br_skey_decoder_context = undefined; // outlives get_ec/get_rsa pointers
-var g_is_ec: bool = false;
-var g_ready = false;
-// ALPN protocol list: static lifetime required — BearSSL stores the pointer,
-// not a copy, and reads it during the handshake long after slotInit returns.
-var g_alpn_ptrs: [2]?[*:0]const u8 = .{ "h2", "http/1.1" };
+var g_server_ctx: if (available) ?*bssl.SSL_CTX else void = if (available) null else {};
+var g_ready: bool = false;
+
+// Wire-format ALPN list: h2 first (server preference), http/1.1 fallback.
+const ALPN_PROTOS = "\x02h2\x08http/1.1";
+
+fn alpnSelectCb(
+    _: ?*bssl.SSL,
+    out: [*c][*c]const u8,
+    outlen: [*c]u8,
+    in: [*c]const u8,
+    inlen: c_uint,
+    _: ?*anyopaque,
+) callconv(.c) c_int {
+    if (!available) return 3; // SSL_TLSEXT_ERR_NOACK
+    var sel: [*c]u8 = null;
+    var slen: u8 = 0;
+    const rc = bssl.SSL_select_next_proto(
+        &sel,
+        &slen,
+        ALPN_PROTOS.ptr,
+        ALPN_PROTOS.len,
+        in,
+        inlen,
+    );
+    if (rc == bssl.OPENSSL_NPN_NEGOTIATED) {
+        out.* = sel;
+        outlen.* = slen;
+        return bssl.SSL_TLSEXT_ERR_OK;
+    }
+    return bssl.SSL_TLSEXT_ERR_NOACK;
+}
 
 // ── PEM plumbing (pure Zig) ─────────────────────────────────────────
 
@@ -118,30 +137,42 @@ pub const InitError = error{
     TooManyCerts,
     BadKey,
     UnsupportedKey,
-    NoBearssl,
+    NoTls,
 };
 
 pub fn initServer(cert_pem: []const u8, key_pem: []const u8) InitError!void {
-    if (!available) return error.NoBearssl;
+    if (!available) return error.NoTls;
 
-    // 1) certificate chain (all "CERTIFICATE" PEM blocks)
+    // 1) Certificate chain (1..MAX_CERTS "CERTIFICATE" PEM blocks, <= 32 KB DER total).
+    var cert_pool: [CERT_POOL_CAP]u8 = undefined;
+    var cert_slices: [MAX_CERTS][]const u8 = undefined;
     var pool_off: usize = 0;
     var cursor: usize = 0;
-    g_nchains = 0;
-    while (g_nchains < MAX_CERTS) {
-        if (pemNextBlock(cert_pem, "CERTIFICATE", &cursor, g_cert_pool[pool_off..])) |der| {
-            g_certs[g_nchains].data = &g_cert_pool[pool_off];
-            g_certs[g_nchains].data_len = der.len;
+    var nchains: usize = 0;
+    while (nchains < MAX_CERTS) {
+        if (pemNextBlock(cert_pem, "CERTIFICATE", &cursor, cert_pool[pool_off..])) |der| {
+            cert_slices[nchains] = der;
             pool_off += der.len;
-            g_nchains += 1;
-        } else break;
+            nchains += 1;
+        } else {
+            if (pemBlockExceedsCap(cert_pem, "CERTIFICATE", cursor, cert_pool.len - pool_off)) {
+                return error.CertTooBig;
+            }
+            break;
+        }
     }
-    if (g_nchains == 0) return error.BadPem;
-    if (pool_off >= g_cert_pool.len) return error.CertTooBig;
+    if (nchains == 0) return error.BadPem;
+    if (pool_off >= cert_pool.len) return error.CertTooBig;
+    if (nchains == MAX_CERTS) {
+        var probe: [4096]u8 = undefined;
+        if (pemNextBlock(cert_pem, "CERTIFICATE", &cursor, &probe) != null) {
+            return error.TooManyCerts;
+        }
+    }
 
-    // 2) private key (PKCS#8 "PRIVATE KEY", or SEC1/RSA traditional)
+    // 2) Private key (PKCS#8 "PRIVATE KEY", or SEC1/RSA traditional).
     var key_cursor: usize = 0;
-    var key_der_buf: [8 * 1024]u8 = undefined;
+    var key_der_buf: [KEY_DER_CAP]u8 = undefined;
     const kder = pemNextBlock(key_pem, "PRIVATE KEY", &key_cursor, &key_der_buf) orelse
         blk: {
             key_cursor = 0;
@@ -153,20 +184,63 @@ pub fn initServer(cert_pem: []const u8, key_pem: []const u8) InitError!void {
         } orelse
         return error.BadPem;
 
-    bssl.br_skey_decoder_init(&g_skey);
-    bssl.br_skey_decoder_push(&g_skey, @ptrCast(kder.ptr), kder.len);
-    if (bssl.br_skey_decoder_last_error(&g_skey) != 0) return error.BadKey;
-
-    const kt = bssl.br_skey_decoder_key_type(&g_skey);
-    if (kt == bssl.BR_KEYTYPE_EC) {
-        g_is_ec = true;
-    } else if (kt == bssl.BR_KEYTYPE_RSA) {
-        g_is_ec = false;
-    } else {
-        return error.UnsupportedKey; // Ed25519/X25519 server certs unsupported in v1
+    // 3) Build BoringSSL SSL_CTX (TLS 1.2 - TLS 1.3, partial-write mode, ALPN).
+    const ctx = bssl.SSL_CTX_new(bssl.TLS_server_method()) orelse return error.BadKey;
+    errdefer {
+        bssl.SSL_CTX_free(ctx);
+        bssl.ERR_clear_error();
     }
 
+    _ = shim.ff_ssl_ctx_set_min_proto_version(ctx, bssl.TLS1_2_VERSION);
+    _ = shim.ff_ssl_ctx_set_max_proto_version(ctx, bssl.TLS1_3_VERSION);
+    _ = shim.ff_ssl_ctx_set_mode(
+        ctx,
+        bssl.SSL_MODE_ENABLE_PARTIAL_WRITE | bssl.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+    );
+    bssl.SSL_CTX_set_alpn_select_cb(ctx, &alpnSelectCb, null);
+
+    // Leaf certificate
+    {
+        var p: [*c]const u8 = cert_slices[0].ptr;
+        const leaf = bssl.d2i_X509(null, &p, @intCast(cert_slices[0].len)) orelse return error.BadPem;
+        defer bssl.X509_free(leaf);
+        if (bssl.SSL_CTX_use_certificate(ctx, leaf) != 1) return error.BadPem;
+    }
+
+    // Extra chain certificates (SSL_CTX_add_extra_chain_cert takes ownership on success)
+    for (cert_slices[1..nchains]) |der| {
+        var p: [*c]const u8 = der.ptr;
+        const extra = bssl.d2i_X509(null, &p, @intCast(der.len)) orelse return error.BadPem;
+        if (bssl.SSL_CTX_add_extra_chain_cert(ctx, extra) != 1) {
+            bssl.X509_free(extra);
+            return error.BadPem;
+        }
+    }
+
+    // Private key
+    {
+        var kp: [*c]const u8 = kder.ptr;
+        const pkey = bssl.d2i_AutoPrivateKey(null, &kp, @intCast(kder.len)) orelse return error.BadKey;
+        defer bssl.EVP_PKEY_free(pkey);
+        if (bssl.SSL_CTX_use_PrivateKey(ctx, pkey) != 1) return error.BadKey;
+    }
+
+    if (bssl.SSL_CTX_check_private_key(ctx) != 1) return error.BadKey;
+    bssl.ERR_clear_error();
+
+    if (g_server_ctx) |old| bssl.SSL_CTX_free(old);
+    g_server_ctx = ctx;
     g_ready = true;
+}
+
+/// Release the process-wide server SSL_CTX (used in tests).
+pub fn deinitServer() void {
+    if (!available) return;
+    if (g_server_ctx) |old| {
+        bssl.SSL_CTX_free(old);
+        g_server_ctx = null;
+    }
+    g_ready = false;
 }
 
 /// True once initServer() parsed a cert chain + key successfully.
@@ -174,113 +248,166 @@ pub fn ready() bool {
     return g_ready;
 }
 
-/// One-time-per-accepted-connection setup. Cheap, allocation-free.
-pub fn slotInit(ctx: *Ctx, iobuf: []u8) void {
-    if (!g_ready) return;
-    if (g_is_ec) {
-        bssl.br_ssl_server_init_full_ec(
-            ctx,
-            &g_certs,
-            g_nchains,
-            bssl.BR_KEYTYPE_EC, // self-signed / assume EC-issued; unused for ECDHE suites
-            bssl.br_skey_decoder_get_ec(&g_skey),
-        );
-    } else {
-        bssl.br_ssl_server_init_full_rsa(
-            ctx,
-            &g_certs,
-            g_nchains,
-            bssl.br_skey_decoder_get_rsa(&g_skey),
-        );
-    }
-    // TLS VERSION FLOOR. The "full" profiles deliberately enable TLS 1.0,
-    // 1.1 and 1.2 (vendor/bearssl/src/ssl/ssl_server_full_ec.c:100 calls
-    // br_ssl_engine_set_versions(..., BR_TLS10, BR_TLS12)), so a client could
-    // otherwise negotiate a deprecated protocol with CBC suites. Narrow the
-    // version column to 1.2 only; BearSSL has no TLS 1.3, so this is the
-    // strongest policy it can express. Must run BEFORE br_ssl_server_reset.
-    bssl.br_ssl_engine_set_versions(&ctx.eng, TLS12, TLS12);
-    bssl.br_ssl_engine_set_buffer(&ctx.eng, @ptrCast(iobuf.ptr), iobuf.len, 1);
-    // ALPN: advertise h2 first (server preference order), http/1.1 fallback.
-    bssl.br_ssl_engine_set_protocol_names(@ptrCast(&ctx.eng), @ptrCast(&g_alpn_ptrs), 2);
-    _ = bssl.br_ssl_server_reset(ctx);
+/// One-time-per-accepted-connection setup.
+pub fn slotInit(ctx: *Ctx, iobuf: []u8) bool {
+    if (!available or !g_ready) return false;
+    const ssl_ctx = g_server_ctx orelse return false;
+    if (ctx.ssl != null) tls_engine.deinit(ctx);
+    const ssl = bssl.SSL_new(ssl_ctx) orelse return false;
+    bssl.SSL_set_accept_state(ssl);
+    return tls_engine.init(ctx, ssl, iobuf);
 }
 
-// ── Pump surface (engine fns take *br_ssl_engine_context via .eng) ──
-
-pub fn curState(ctx: *Ctx) c_uint {
-    return bssl.br_ssl_engine_current_state(&ctx.eng);
+/// Release per-connection BoringSSL state when returning a slot to the pool.
+pub fn slotDeinit(ctx: *Ctx) void {
+    tls_engine.deinit(ctx);
 }
 
-/// Ciphertext landing buffer the kernel may write directly into.
+// ── Pump surface (delegated to tls_engine) ──────────────────────────
+
+pub fn curState(ctx: *const Ctx) c_uint {
+    return tls_engine.curState(ctx);
+}
+
 pub fn recvRecSpace(ctx: *Ctx) []u8 {
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_recvrec_buf(&ctx.eng, &n) orelse return &[_]u8{};
-    const base: [*]u8 = @ptrCast(p);
-    return base[0..n];
+    return tls_engine.recvRecSpace(ctx);
 }
 
 pub fn recvRecAck(ctx: *Ctx, len: usize) void {
-    bssl.br_ssl_engine_recvrec_ack(&ctx.eng, len);
+    tls_engine.recvRecAck(ctx, len);
 }
 
-/// Ciphertext the engine wants on the wire (single contiguous span).
-pub fn sendRecReady(ctx: *Ctx) []const u8 {
-    if (!available) return &[_]u8{};
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_sendrec_buf(&ctx.eng, &n) orelse return &[_]u8{};
-    const base: [*]const u8 = @ptrCast(p);
-    return base[0..n];
+pub fn sendRecReady(ctx: *const Ctx) []const u8 {
+    return tls_engine.sendRecReady(ctx);
 }
 
 pub fn sendRecAck(ctx: *Ctx, len: usize) void {
-    if (!available) return;
-    bssl.br_ssl_engine_sendrec_ack(&ctx.eng, len);
+    tls_engine.sendRecAck(ctx, len);
 }
 
-/// Decrypted bytes available to the application.
-pub fn recvAppReady(ctx: *Ctx) []const u8 {
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_recvapp_buf(&ctx.eng, &n) orelse return &[_]u8{};
-    const base: [*]const u8 = @ptrCast(p);
-    return base[0..n];
+pub fn recvAppReady(ctx: *const Ctx) []const u8 {
+    return tls_engine.recvAppReady(ctx);
 }
 
 pub fn recvAppAck(ctx: *Ctx, len: usize) void {
-    bssl.br_ssl_engine_recvapp_ack(&ctx.eng, len);
+    tls_engine.recvAppAck(ctx, len);
 }
 
-/// Copy as much plaintext `src` as the engine accepts this tick; returns fed count.
 pub fn sendAppFeed(ctx: *Ctx, src: []const u8) usize {
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_sendapp_buf(&ctx.eng, &n) orelse return 0;
-    const m = @min(src.len, n);
-    if (m == 0) return 0;
-    const dst: [*]u8 = @ptrCast(p);
-    @memcpy(dst[0..m], src[0..m]);
-    bssl.br_ssl_engine_sendapp_ack(&ctx.eng, m);
-    return m;
+    return tls_engine.sendAppFeed(ctx, src);
 }
 
 pub fn flush(ctx: *Ctx) void {
-    // DEBUG FIX CANDIDATE: force=1 always emits a TLS record, even partial.
-    // force=0 (previous) only flushes when BearSSL deems a record complete —
-    // small H2 responses (SETTINGS+ACK+HEADERS ≈ 200 B) may sit buffered
-    // forever, with out_armed=true and no completion ever firing.
-    bssl.br_ssl_engine_flush(&ctx.eng, 1);
+    tls_engine.flush(ctx);
 }
 
 pub fn shutdown(ctx: *Ctx) void {
-    bssl.br_ssl_engine_close(&ctx.eng);
+    tls_engine.shutdown(ctx);
 }
 
-pub fn lastError(ctx: *Ctx) c_int {
-    return bssl.br_ssl_engine_last_error(&ctx.eng);
+pub fn lastError(ctx: *const Ctx) c_int {
+    return tls_engine.lastError(ctx);
 }
 
-/// Negotiated ALPN protocol after the TLS handshake ("h2", "http/1.1"),
-/// or null if the client sent no ALPN extension / no match.
-pub fn selectedAlpn(ctx: *Ctx) ?[]const u8 {
-    const p = bssl.br_ssl_engine_get_selected_protocol(&ctx.eng) orelse return null;
-    return std.mem.span(p);
+pub fn selectedAlpn(ctx: *const Ctx) ?[]const u8 {
+    return tls_engine.selectedAlpn(ctx);
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+test "pemNextBlock and base64Der basic validation" {
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]u8, null), base64Der("A", &out)); // gi == 1 invalid
+    try std.testing.expectEqualSlices(u8, "f", base64Der("Zg==", &out).?);
+    try std.testing.expectEqualSlices(u8, "fo", base64Der("Zm8=", &out).?);
+    try std.testing.expectEqualSlices(u8, "foo", base64Der("Zm9v", &out).?);
+    try std.testing.expectEqual(@as(?[]u8, null), base64Der("Zm9v", out[0..2])); // output too small
+
+    var cur: usize = 0;
+    const mismatched =
+        "-----BEGIN CERTIFICATE-----\nZm9v\n-----END PRIVATE KEY-----\n";
+    try std.testing.expectEqual(@as(?[]u8, null), pemNextBlock(mismatched, "CERTIFICATE", &cur, &out));
+}
+
+test "initServer rejects bad PEM and mismatched keys" {
+    if (!available) return;
+    defer deinitServer();
+
+    try std.testing.expectError(error.BadPem, initServer("garbage", "garbage"));
+
+    // Valid self-signed EC P-256 cert with invalid key PEM
+    const cert =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBVTCB+6ADAgECAhR7OgC0kfUWO9nb3gU5IoMYVYZCkjAKBggqhkjOPQQDAjAS
+        \\MRAwDgYDVQQDDAdmZi10ZXN0MB4XDTI2MTEwMTE1Mjc0MloXDTM2MTAyOTE1Mjc0
+        \\MlowEjEQMA4GA1UEAwwHZmYtdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+        \\BLPQPkK1qE1u7t3uVeOYzDbV3pncaiM5pEzAt0kaypbrvOkdydkAcj8rVO5Ya5p5
+        \\i3eXGnfd6sX6OYOw5aYpHaqjLzAtMB0GA1UdDgQWBBTRpuCqlAro7M1lcSRTV0tR
+        \\rzAQQzAMBgNVHRMBAf8EAjAAMAoGCCqGSM49BAMCA0kAMEYCIQCo7QflZqNbt9JD
+        \\gzMISYGuLpBOeIFr9idh1IXmVoroiAIhAM/7VvRhL/LzZqb3NJaWQVqZmfy8Rdcc
+        \\aTygJas8+pUN
+        \\-----END CERTIFICATE-----
+    ;
+    try std.testing.expectError(error.BadPem, initServer(cert, "not a key"));
+    try std.testing.expectError(
+        error.BadKey,
+        initServer(cert, "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n"),
+    );
+
+    // Too many certs (> MAX_CERTS)
+    const five_certs = cert ++ "\n" ++ cert ++ "\n" ++ cert ++ "\n" ++ cert ++ "\n" ++ cert;
+    try std.testing.expectError(
+        error.TooManyCerts,
+        initServer(five_certs, "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n"),
+    );
+
+    // Single cert exceeding 32 KB DER pool cap -> CertTooBig
+    const alloc = std.testing.allocator;
+    const huge_b64 = try alloc.alloc(u8, 44 * 1024);
+    defer alloc.free(huge_b64);
+    @memset(huge_b64, 'A');
+    const huge_cert = try std.fmt.allocPrint(
+        alloc,
+        "-----BEGIN CERTIFICATE-----\n{s}\n-----END CERTIFICATE-----\n",
+        .{huge_b64},
+    );
+    defer alloc.free(huge_cert);
+    try std.testing.expectError(
+        error.CertTooBig,
+        initServer(huge_cert, "-----BEGIN PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n"),
+    );
+}
+
+fn pemBlockExceedsCap(pem: []const u8, label: []const u8, start: usize, cap: usize) bool {
+    const begin_head = "-----BEGIN ";
+    const end_head = "-----END ";
+    var i = start;
+    while (true) {
+        const b = std.mem.indexOfPos(u8, pem, i, begin_head) orelse return false;
+        i = b + begin_head.len;
+        const lbl_end = std.mem.indexOfScalarPos(u8, pem, i, '-') orelse return false;
+        const lbl = pem[i..lbl_end];
+        const line_end = std.mem.indexOfScalarPos(u8, pem, lbl_end, '\n') orelse return false;
+        const e_marker = std.mem.indexOfPos(u8, pem, line_end, end_head) orelse return false;
+        const e_lbl_end = std.mem.indexOfScalarPos(u8, pem, e_marker + end_head.len, '-') orelse return false;
+        const e_lbl = pem[e_marker + end_head.len .. e_lbl_end];
+        if (std.mem.eql(u8, lbl, label) and std.mem.eql(u8, e_lbl, label)) {
+            const body = pem[line_end + 1 .. e_marker];
+            var nchars: usize = 0;
+            for (body) |ch| {
+                switch (ch) {
+                    '\n', '\r', ' ', '\t' => continue,
+                    '=' => break,
+                    else => nchars += 1,
+                }
+            }
+            const decoded_len = (nchars / 4) * 3 + switch (nchars % 4) {
+                2 => @as(usize, 1),
+                3 => @as(usize, 2),
+                else => @as(usize, 0),
+            };
+            return decoded_len > cap;
+        }
+        i = e_marker;
+    }
 }

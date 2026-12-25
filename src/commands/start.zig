@@ -37,7 +37,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
 
     if (cert_path != null and key_path != null) {
         if (!tls_server.available) {
-            cli.failWithHint("this build has no TLS support", .{}, "rebuild without -Dbearssl=false", .{});
+            cli.failWithHint("this build has no TLS support", .{}, "rebuild without -Dboringssl=false", .{});
         }
         const cert_pem = dir.readFileAlloc(io, cert_path.?, allocator, .limited(512 * 1024)) catch |err| {
             cli.failWithHint("cannot read cert file '{s}': {s}", .{ cert_path.?, cli.fileErrText(err) }, "check the path and permissions", .{});

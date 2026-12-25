@@ -308,7 +308,7 @@ pub fn parseSslMode(v: []const u8) ?pg.SslMode {
     if (std.ascii.eqlIgnoreCase(v, "disable")) return .disable;
     if (std.ascii.eqlIgnoreCase(v, "verify-full") or
         std.ascii.eqlIgnoreCase(v, "verify_full")) return .verify_full;
-    // libpq's require/prefer/verify-ca are not expressible on BearSSL: the
+    // libpq's require/prefer/verify-ca are not expressible here: the
     // client must validate the chain to obtain the key that verifies the
     // handshake. Refuse rather than pretend.
     return null;
@@ -333,7 +333,7 @@ fn checkLoadedTlsRootCert(
 
 fn configureTls(cfg: *const pg.Config) !void {
     if (cfg.sslmode != .verify_full) return;
-    if (!tls_client.available) return error.NoBearssl;
+    if (!tls_client.available) return error.NoTls;
     if (cfg.sslrootcert.len == 0) return error.MissingSslRootCert;
 
     // A CA path from the DSN/JS is a file read like any other.

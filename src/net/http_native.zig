@@ -314,7 +314,7 @@ var req_hdr_end: []usize = &.{};
 var req_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 pub var stat_req_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_req_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
-// ── TLS (https/wss): pooled BearSSL engine + bidirectional iobuf ──
+// ── TLS (https/wss): pooled BoringSSL engine + bidirectional iobuf ──
 var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = undefined;
 var tls_iobuf_pool: [MAX_TLS_CONN][tls_mod.IOBUF_LEN]u8 = undefined;
 var tls_slot: []u16 = &.{};
@@ -325,14 +325,20 @@ inline fn acquireTlsSlot(id: usize) bool {
     if (tls_slot[id] != POOL_NONE) return true;
     const s = tls_pool.acquire() orelse return false;
     tls_slot[id] = s;
-    tls_mod.slotInit(&tls_ctx_pool[s], &tls_iobuf_pool[s]);
+    if (!tls_mod.slotInit(&tls_ctx_pool[s], &tls_iobuf_pool[s])) {
+        tls_pool.release(s);
+        tls_slot[id] = POOL_NONE;
+        return false;
+    }
     return true;
 }
 
 inline fn releaseTlsSlot(id: usize) void {
     assert(id < max_conn);
     if (tls_slot[id] != POOL_NONE) {
-        tls_pool.release(tls_slot[id]);
+        const s = tls_slot[id];
+        tls_mod.slotDeinit(&tls_ctx_pool[s]);
+        tls_pool.release(s);
         tls_slot[id] = POOL_NONE;
     }
 }
@@ -1266,10 +1272,9 @@ pub fn armWrite(id: usize, l: *xev.Loop) void {
     states[id] = .writing;
     fds[id].write(l, &write_comps[id], .{ .slice = w[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
 }
-/// Drive the BearSSL engine. br_ssl_engine_current_state() returns a
-/// COMBINATION of bitmask flags (bearssl_ssl.h: BR_SSL_CLOSED=0x0001,
-/// SENDREC=0x0002, RECVREC=0x0004, SENDAPP=0x0008, RECVAPP=0x0010), so
-/// dispatch with & (like BearSSL's own run_until in ssl_io.c), never ==.
+/// Drive the BoringSSL engine. curState() returns a COMBINATION of bitmask
+/// flags (ST_CLOSED=0x0001, SENDREC=0x0002, RECVREC=0x0004, SENDAPP=0x0008,
+/// RECVAPP=0x0010), so dispatch with &, never ==.
 /// Priority per pass: SENDREC > RECVAPP > SENDAPP > RECVREC.
 /// Called from readCb (after recvRecAck) and from writeCb (after ciphertext drained).
 fn tlsPump(id: usize, l: *xev.Loop) void {

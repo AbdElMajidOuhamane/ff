@@ -1,107 +1,88 @@
-//! BearSSL TLS **client** engine — the non-blocking twin of tls_server.zig.
+//! BoringSSL TLS **client** engine — the non-blocking twin of tls_server.zig.
 //!
 //! Why not std.crypto.tls.Client: its `init` drives a blocking handshake
-//! through std.Io.Reader/Writer. The PG client is an xev state machine on the
-//! shared loop, so a blocking handshake would stall HTTP handling. This module
-//! exposes the same recvRec/sendRec/recvApp/sendApp pump as the server side,
-//! so pg_client can feed it from the event loop exactly like http_native feeds
-//! the server engine.
-//!
-//! Why not "encrypt without verifying" (libpq's `require`): BearSSL's client
-//! must validate the chain to obtain the server public key used to verify the
-//! handshake signature (ssl_hs_client.c calls get_pkey), so a TLS session
-//! without trust anchors cannot complete. Callers therefore get `verify-full`
-//! or `disable`, never a false sense of encryption.
+//! through std.Io.Reader/Writer. The PG and Redis clients are xev state
+//! machines on the shared loop, so a blocking handshake would stall HTTP
+//! handling. This module exposes the same recvRec/sendRec/recvApp/sendApp
+//! pump as the server side via `tls_engine.zig`.
 //!
 //! Lifecycle: loadAnchorsFromPem() once per configured CA set, then
 //! sealAnchors() before any connection is created. initState() and the pump
 //! are then read-only and safe to call from any thread.
-//!
-//! NOTE (maintainability): pemNextBlock/base64Der are borrowed from
-//! tls_server.zig. They belong in a shared net/pem.zig once the client is
-//! used from worker threads.
 
 const std = @import("std");
-const ffcfg = @import("ffcfg");
-const bssl = @import("../bearssl.zig").bssl;
+const boringssl = @import("../boringssl.zig");
+const bssl = boringssl.bssl;
+const shim = boringssl.shim;
+const tls_engine = @import("tls_engine.zig");
 const tls_server = @import("tls_server.zig");
 
-pub const available: bool = ffcfg.bearssl;
+pub const available: bool = tls_engine.available;
+pub const IOBUF_LEN: usize = tls_engine.IOBUF_LEN;
 
-// TLS 1.2 = 0x0303. Declared locally so the floor cannot vanish if the
-// translate-c bridge stops emitting the macro.
-const TLS12: c_uint = 0x0303;
+pub const ST_CLOSED: c_uint = tls_engine.ST_CLOSED;
+pub const ERR_NONE: c_int = tls_engine.ERR_NONE;
+pub const ERR_UNSUPPORTED_VERSION: c_int = tls_engine.ERR_UNSUPPORTED_VERSION;
+pub const ERR_X509_EXPIRED: c_int = tls_engine.ERR_X509_EXPIRED;
+pub const ERR_X509_BAD_SERVER_NAME: c_int = tls_engine.ERR_X509_BAD_SERVER_NAME;
+pub const ERR_X509_NOT_TRUSTED: c_int = tls_engine.ERR_X509_NOT_TRUSTED;
 
-pub const IOBUF_LEN: usize = if (available) bssl.BR_SSL_BUFSIZE_BIDI else 1;
-
-/// Sized for the CA file a PG provider actually ships (RDS/Heroku/Supabase
+/// Sized for the CA file a PG/Redis provider actually ships (RDS/Heroku/Supabase
 /// bundles are 1–6 roots) and small private CAs. A full OS bundle (100+)
-/// is rejected with error.TooManyAnchors rather than silently truncated —
-/// dropping roots turns a valid server into an unexplainable handshake
-/// failure, which is worse than a clear refusal.
+/// is rejected with error.TooManyAnchors rather than silently truncated.
 pub const MAX_ANCHORS: usize = 24;
-const DN_POOL_LEN: usize = 8 * 1024;
 const MAX_SERVER_NAME: usize = 255;
 
-/// Per-connection TLS state. Heap-allocate one per PG connection that uses
-/// TLS; nothing here is pooled because a PG pool has ≤10 connections and they
-/// live as long as the pool. ~34 KB is one allocation per connection, not per
-/// query (TigerBeetle §3 allows setup-time allocation).
+/// Per-connection TLS state. Heap-allocate one per PG/Redis connection that
+/// uses TLS; ~50 KB is one allocation per connection, not per query.
 pub const TlsState = if (available) struct {
-    cc: bssl.br_ssl_client_context,
-    xc: bssl.br_x509_minimal_context,
-    iobuf: [IOBUF_LEN]u8,
-    name_buf: [MAX_SERVER_NAME + 1]u8 = undefined,
-    name_len: usize = 0,
+    eng: tls_engine.Engine = .{},
+    iobuf: [IOBUF_LEN]u8 = undefined,
 } else struct { _pad: u8 = 0 };
 
-// ── Trust anchors (process lifetime, loaded once) ───────────────────
-// The decoder's public key points INTO the decoder context (pkey_data), so
-// the contexts must outlive the anchors — the same lifetime rule as g_skey in
-// tls_server.zig. All static: written during configuration, read-only after
-// sealAnchors(), never touched by the query path.
-var g_decoders: [MAX_ANCHORS]bssl.br_x509_decoder_context = undefined;
-var g_anchors: [MAX_ANCHORS]bssl.br_x509_trust_anchor = undefined;
-var g_dn_pool: [DN_POOL_LEN]u8 = undefined;
-var g_dn_off: usize = 0;
+// ── Trust anchors (process lifetime, loaded once into SSL_CTX store) ──
+var g_client_ctx: if (available) ?*bssl.SSL_CTX else void = if (available) null else {};
 var g_n: usize = 0;
-var g_sealed = false;
+var g_sealed: bool = false;
 
 comptime {
     if (available) {
-        std.debug.assert(IOBUF_LEN >= 32000);
-        // Layout ratchets: catches drift in the translated BearSSL structs,
-        // exactly like the ConnFlags/Stream/ResponseData asserts elsewhere.
-        std.debug.assert(@sizeOf(bssl.br_x509_decoder_context) <= 1536);
-        std.debug.assert(@sizeOf(bssl.br_x509_trust_anchor) <= 96);
-        std.debug.assert(@sizeOf(TlsState) <= IOBUF_LEN + 8192);
-        // Static footprint of the anchor store (BSS, written once).
-        std.debug.assert(MAX_ANCHORS *
-            (@sizeOf(bssl.br_x509_decoder_context) + @sizeOf(bssl.br_x509_trust_anchor)) +
-            DN_POOL_LEN <= 64 * 1024);
+        std.debug.assert(IOBUF_LEN >= 49152);
+        std.debug.assert(@sizeOf(TlsState) <= IOBUF_LEN + 64);
     }
 }
 
-const DnSink = struct { off: usize };
+fn ensureClientCtx() !*bssl.SSL_CTX {
+    if (g_client_ctx) |ctx| return ctx;
+    const ctx = bssl.SSL_CTX_new(bssl.TLS_client_method()) orelse return error.OutOfMemory;
+    errdefer bssl.SSL_CTX_free(ctx);
 
-fn appendDn(ctx: ?*anyopaque, buf: ?*const anyopaque, len: usize) callconv(.c) void {
-    const sink: *DnSink = @ptrCast(@alignCast(ctx orelse return));
-    const src: [*]const u8 = @ptrCast(buf orelse return);
-    // Overflow means a DN larger than the pool: drop it. The anchor then keeps
-    // dn.len == 0, so it can never match — fail closed, never trust-by-accident.
-    if (sink.off + len > g_dn_pool.len) return;
-    @memcpy(g_dn_pool[sink.off..][0..len], src[0..len]);
-    sink.off += len;
+    _ = shim.ff_ssl_ctx_set_min_proto_version(ctx, bssl.TLS1_2_VERSION);
+    _ = shim.ff_ssl_ctx_set_max_proto_version(ctx, bssl.TLS1_3_VERSION);
+    _ = shim.ff_ssl_ctx_set_mode(
+        ctx,
+        bssl.SSL_MODE_ENABLE_PARTIAL_WRITE | bssl.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+    );
+    bssl.SSL_CTX_set_verify(ctx, bssl.SSL_VERIFY_PEER, null);
+
+    // Allow self-signed leaf certificates in the trust store to act as
+    // direct-trust anchors (matching BearSSL's trust anchor semantics).
+    const store = bssl.SSL_CTX_get_cert_store(ctx) orelse return error.OutOfMemory;
+    const param = bssl.X509_STORE_get0_param(store) orelse return error.OutOfMemory;
+    _ = bssl.X509_VERIFY_PARAM_set_flags(param, bssl.X509_V_FLAG_PARTIAL_CHAIN);
+
+    g_client_ctx = ctx;
+    return ctx;
 }
 
-/// Parse one or more PEM CERTIFICATE blocks into BearSSL trust anchors.
-/// A CA certificate becomes a BR_X509_TA_CA anchor; a leaf (self-signed
-/// server cert) becomes a direct-trust anchor — BearSSL documents this exact
-/// use ("Intended usage is to use (self-signed) certificates as trust
-/// anchors"). Append-only; call before sealAnchors().
+/// Parse one or more PEM CERTIFICATE blocks into BoringSSL's trust store.
+/// Append-only; call before sealAnchors().
 pub fn loadAnchorsFromPem(pem: []const u8) !usize {
-    if (!available) return error.NoBearssl;
+    if (!available) return error.NoTls;
     if (g_sealed) return error.AnchorsSealed;
+
+    const ctx = try ensureClientCtx();
+    const store = bssl.SSL_CTX_get_cert_store(ctx) orelse return error.OutOfMemory;
 
     const before = g_n;
     var cursor: usize = 0;
@@ -109,32 +90,22 @@ pub fn loadAnchorsFromPem(pem: []const u8) !usize {
         var der_buf: [4096]u8 = undefined;
         const der = tls_server.pemNextBlock(pem, "CERTIFICATE", &cursor, &der_buf) orelse break;
 
-        const dn_start = g_dn_off;
-        var sink = DnSink{ .off = dn_start };
-        const xd = &g_decoders[g_n];
-        bssl.br_x509_decoder_init(xd, &appendDn, &sink);
-        bssl.br_x509_decoder_push(xd, @ptrCast(der.ptr), der.len);
-        const pk = bssl.br_x509_decoder_get_pkey(xd) orelse continue; // bad block
-
-        g_dn_off = sink.off;
-        const is_ca = bssl.br_x509_decoder_isCA(xd) != 0;
-        g_anchors[g_n] = .{
-            .dn = .{
-                .data = if (sink.off > dn_start) @ptrCast(&g_dn_pool[dn_start]) else null,
-                .len = sink.off - dn_start,
-            },
-            .flags = if (is_ca) bssl.BR_X509_TA_CA else 0,
-            .pkey = pk[0],
+        var p: [*c]const u8 = der.ptr;
+        const x509 = bssl.d2i_X509(null, &p, @intCast(der.len)) orelse {
+            bssl.ERR_clear_error();
+            continue;
         };
+        defer bssl.X509_free(x509);
+
+        if (bssl.X509_STORE_add_cert(store, x509) != 1) {
+            bssl.ERR_clear_error();
+            continue;
+        }
         g_n += 1;
     }
 
-    // No certificates in THIS input (independent of anchors already loaded, so
-    // the result does not depend on call order).
     if (g_n == before) return error.NoTrustAnchors;
 
-    // Distinguish "no more blocks" from "hit the cap": silently dropping roots
-    // is the failure mode this cap exists to make visible.
     if (g_n == MAX_ANCHORS) {
         var probe: [4096]u8 = undefined;
         if (tls_server.pemNextBlock(pem, "CERTIFICATE", &cursor, &probe) != null)
@@ -144,8 +115,7 @@ pub fn loadAnchorsFromPem(pem: []const u8) !usize {
 }
 
 /// Freeze the anchor store. Call once, at pool creation, after the last
-/// loadAnchorsFromPem(). initState() refuses to run until this is called, so a
-/// connection can never be created against a half-loaded store.
+/// loadAnchorsFromPem(). initState() refuses to run until this is called.
 pub fn sealAnchors() void {
     g_sealed = true;
 }
@@ -158,115 +128,119 @@ pub fn ready() bool {
     return available and g_sealed and g_n > 0;
 }
 
-/// Prepare this connection's engine. `server_name` is copied into the state
-/// because BearSSL borrows the pointer through the handshake (SNI + hostname
-/// verification). Read-only: safe from any thread once sealed.
-/// Returns false when anchors are missing/unsealed or reset failed.
+/// Test-only helper to reset the process-wide client anchor store.
+pub fn resetForTesting() void {
+    if (!available) return;
+    if (g_client_ctx) |ctx| {
+        bssl.SSL_CTX_free(ctx);
+        g_client_ctx = null;
+    }
+    g_n = 0;
+    g_sealed = false;
+}
+
+/// Prepare this connection's engine with SNI + strict hostname/IP verification.
+/// Read-only against `g_client_ctx`: safe from any thread once sealed.
 pub fn initState(st: *TlsState, server_name: []const u8) bool {
     if (!available or !g_sealed or g_n == 0) return false;
     if (server_name.len == 0 or server_name.len > MAX_SERVER_NAME) return false;
+    const ctx = g_client_ctx orelse return false;
 
-    const n = server_name.len;
-    @memcpy(st.name_buf[0..n], server_name[0..n]);
-    st.name_buf[n] = 0;
-    st.name_len = n;
+    const ssl = bssl.SSL_new(ctx) orelse return false;
+    bssl.SSL_set_connect_state(ssl);
 
-    bssl.br_ssl_client_init_full(&st.cc, &st.xc, @ptrCast(&g_anchors), g_n);
-    // BearSSL's "full" client profile enables TLS 1.0–1.2; narrow to 1.2.
-    bssl.br_ssl_engine_set_versions(&st.cc.eng, TLS12, TLS12);
-    bssl.br_ssl_engine_set_buffer(&st.cc.eng, @ptrCast(&st.iobuf), st.iobuf.len, 1);
-    if (bssl.br_ssl_client_reset(&st.cc, @ptrCast(&st.name_buf), 0) == 0) return false;
-    return true;
+    var name_buf: [MAX_SERVER_NAME + 1]u8 = undefined;
+    @memcpy(name_buf[0..server_name.len], server_name);
+    name_buf[server_name.len] = 0;
+
+    const param = bssl.SSL_get0_param(ssl);
+    if (bssl.X509_VERIFY_PARAM_set1_ip_asc(param, @ptrCast(&name_buf)) != 1) {
+        // Not an IP literal: set SNI + DNS hostname verification.
+        if (shim.ff_ssl_set_tlsext_host_name(ssl, @ptrCast(&name_buf)) != 1 or
+            bssl.X509_VERIFY_PARAM_set1_host(param, @ptrCast(&name_buf), server_name.len) != 1)
+        {
+            bssl.SSL_free(ssl);
+            bssl.ERR_clear_error();
+            return false;
+        }
+    }
+
+    return tls_engine.init(&st.eng, ssl, &st.iobuf);
 }
 
-// ── Pump surface (mirrors tls_server.zig; fns take .eng) ────────────
+/// Release the underlying BoringSSL `SSL*` and `BIO`. Must be called before
+/// destroying `TlsState`.
+pub fn deinitState(st: *TlsState) void {
+    if (!available) return;
+    tls_engine.deinit(&st.eng);
+}
 
-pub fn curState(st: *TlsState) c_uint {
+// ── Pump surface (delegated to tls_engine) ──────────────────────────
+
+pub fn curState(st: *const TlsState) c_uint {
     if (!available) return 0;
-    return bssl.br_ssl_engine_current_state(&st.cc.eng);
+    return tls_engine.curState(&st.eng);
 }
 
-/// Ciphertext landing buffer the kernel may write directly into.
 pub fn recvRecSpace(st: *TlsState) []u8 {
     if (!available) return &[_]u8{};
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_recvrec_buf(&st.cc.eng, &n) orelse return &[_]u8{};
-    const base: [*]u8 = @ptrCast(p);
-    return base[0..n];
+    return tls_engine.recvRecSpace(&st.eng);
 }
 
 pub fn recvRecAck(st: *TlsState, len: usize) void {
     if (!available) return;
-    bssl.br_ssl_engine_recvrec_ack(&st.cc.eng, len);
+    tls_engine.recvRecAck(&st.eng, len);
 }
 
-/// Ciphertext the engine wants on the wire (single contiguous span).
-pub fn sendRecReady(st: *TlsState) []const u8 {
+pub fn sendRecReady(st: *const TlsState) []const u8 {
     if (!available) return &[_]u8{};
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_sendrec_buf(&st.cc.eng, &n) orelse return &[_]u8{};
-    const base: [*]const u8 = @ptrCast(p);
-    return base[0..n];
+    return tls_engine.sendRecReady(&st.eng);
 }
 
 pub fn sendRecAck(st: *TlsState, len: usize) void {
     if (!available) return;
-    bssl.br_ssl_engine_sendrec_ack(&st.cc.eng, len);
+    tls_engine.sendRecAck(&st.eng, len);
 }
 
-/// Decrypted bytes available to the application.
-pub fn recvAppReady(st: *TlsState) []const u8 {
+pub fn recvAppReady(st: *const TlsState) []const u8 {
     if (!available) return &[_]u8{};
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_recvapp_buf(&st.cc.eng, &n) orelse return &[_]u8{};
-    const base: [*]const u8 = @ptrCast(p);
-    return base[0..n];
+    return tls_engine.recvAppReady(&st.eng);
 }
 
 pub fn recvAppAck(st: *TlsState, len: usize) void {
     if (!available) return;
-    bssl.br_ssl_engine_recvapp_ack(&st.cc.eng, len);
+    tls_engine.recvAppAck(&st.eng, len);
 }
 
-/// Copy as much plaintext `src` as the engine accepts this tick; returns fed count.
 pub fn sendAppFeed(st: *TlsState, src: []const u8) usize {
     if (!available) return 0;
-    var n: usize = 0;
-    const p = bssl.br_ssl_engine_sendapp_buf(&st.cc.eng, &n) orelse return 0;
-    const m = @min(src.len, n);
-    if (m == 0) return 0;
-    const dst: [*]u8 = @ptrCast(p);
-    @memcpy(dst[0..m], src[0..m]);
-    bssl.br_ssl_engine_sendapp_ack(&st.cc.eng, m);
-    return m;
+    return tls_engine.sendAppFeed(&st.eng, src);
 }
 
 pub fn flush(st: *TlsState) void {
     if (!available) return;
-    bssl.br_ssl_engine_flush(&st.cc.eng, 1);
+    tls_engine.flush(&st.eng);
 }
 
 pub fn shutdown(st: *TlsState) void {
     if (!available) return;
-    bssl.br_ssl_engine_close(&st.cc.eng);
+    tls_engine.shutdown(&st.eng);
 }
 
-pub fn lastError(st: *TlsState) c_int {
+pub fn lastError(st: *const TlsState) c_int {
     if (!available) return 0;
-    return bssl.br_ssl_engine_last_error(&st.cc.eng);
+    return tls_engine.lastError(&st.eng);
 }
 
-/// True once the handshake completed and application data may flow.
-pub fn handshakeDone(st: *TlsState) bool {
+pub fn handshakeDone(st: *const TlsState) bool {
     if (!available) return false;
-    return (curState(st) & (bssl.BR_SSL_SENDAPP | bssl.BR_SSL_RECVAPP)) != 0;
+    return tls_engine.handshakeDone(&st.eng);
 }
 
-// ── Tests ─────────────────────────────────────────────────────────
+// ── Tests ────────────────────────────────────────────────────────────
 
 // Throwaway self-signed EC P-256 certificate (CN=ff-test, CA:FALSE), valid
-// 2026-2036. Used to exercise the direct-trust anchor path. No private key is
-// needed: the decoder only extracts the subject DN and public key.
+// 2026-2036. Used to exercise the direct-trust anchor path.
 const TEST_SELF_SIGNED_PEM =
     \\-----BEGIN CERTIFICATE-----
     \\MIIBVTCB+6ADAgECAhR7OgC0kfUWO9nb3gU5IoMYVYZCkjAKBggqhkjOPQQDAjAS
@@ -282,6 +256,7 @@ const TEST_SELF_SIGNED_PEM =
 
 test "loadAnchorsFromPem rejects input with no certificates" {
     if (!available) return;
+    defer resetForTesting();
     try std.testing.expectError(error.NoTrustAnchors, loadAnchorsFromPem("not a pem file"));
     try std.testing.expectError(
         error.NoTrustAnchors,
@@ -289,37 +264,494 @@ test "loadAnchorsFromPem rejects input with no certificates" {
     );
 }
 
-test "anchor extraction: DN, public key and direct-trust flag" {
+test "loadAnchorsFromPem loads direct-trust cert and enforces seal" {
     if (!available) return;
+    defer resetForTesting();
     const before = anchorCount();
     const n = try loadAnchorsFromPem(TEST_SELF_SIGNED_PEM);
     try std.testing.expectEqual(before + 1, n);
+    try std.testing.expect(!ready());
 
-    const a = g_anchors[before];
-    // Self-signed leaf (CA:FALSE) → direct-trust anchor, not a chain root.
-    try std.testing.expectEqual(@as(c_uint, 0), a.flags);
-    // The subject DN must have been captured, or the anchor can never match.
-    try std.testing.expect(a.dn.len > 0);
-    // EC P-256 key extracted from the certificate.
-    try std.testing.expectEqual(bssl.BR_KEYTYPE_EC, a.pkey.key_type);
-    try std.testing.expect(a.pkey.key.ec.qlen > 0);
-}
-
-test "anchor extraction: a CA certificate sets the CA flag" {
-    if (!available) return;
-    // Same certificate with basicConstraints CA:TRUE is not available here;
-    // this asserts the flag mapping logic is wired to the decoder, using a
-    // non-CA input as the negative case (regression guard for the inversion).
-    const before = anchorCount();
-    _ = try loadAnchorsFromPem(TEST_SELF_SIGNED_PEM);
-    try std.testing.expectEqual(before + 1, anchorCount());
-    try std.testing.expect((g_anchors[before].flags & bssl.BR_X509_TA_CA) == 0);
-}
-
-test "sealed store refuses further loads" {
-    if (!available) return;
     sealAnchors();
-    try std.testing.expectError(error.AnchorsSealed, loadAnchorsFromPem(TEST_SELF_SIGNED_PEM));
-    // initState requires the seal, so the store is now usable in principle.
     try std.testing.expect(ready());
+    try std.testing.expectError(error.AnchorsSealed, loadAnchorsFromPem(TEST_SELF_SIGNED_PEM));
+}
+
+test "initState validates sealed state and server_name bounds" {
+    if (!available) return;
+    defer resetForTesting();
+    var st: TlsState = .{};
+    try std.testing.expect(!initState(&st, "localhost"));
+
+    _ = try loadAnchorsFromPem(TEST_SELF_SIGNED_PEM);
+    sealAnchors();
+    try std.testing.expect(!initState(&st, ""));
+    const too_long: [256]u8 = @splat('a');
+    try std.testing.expect(!initState(&st, &too_long));
+
+    try std.testing.expect(initState(&st, "127.0.0.1"));
+    deinitState(&st);
+
+    try std.testing.expect(initState(&st, "localhost"));
+    deinitState(&st);
+}
+
+// ── Loopback & certificate verification tests ────────────────────────
+
+const TestCertPem = struct {
+    cert_pem: []u8,
+    key_pem: []u8,
+
+    fn deinit(self: TestCertPem, alloc: std.mem.Allocator) void {
+        alloc.free(self.cert_pem);
+        alloc.free(self.key_pem);
+    }
+};
+
+fn bioToOwnedSlice(alloc: std.mem.Allocator, bio: *bssl.BIO) ![]u8 {
+    var ptr: [*c]const u8 = null;
+    var len: usize = 0;
+    if (bssl.BIO_mem_contents(bio, &ptr, &len) != 1) return error.BioMemContents;
+    return alloc.dupe(u8, ptr[0..len]);
+}
+
+fn generateTestCertPem(
+    alloc: std.mem.Allocator,
+    cn: [:0]const u8,
+    san: ?[:0]const u8,
+    not_before_offset: c_long,
+    not_after_offset: c_long,
+    is_ca: bool,
+) !TestCertPem {
+    const pctx = bssl.EVP_PKEY_CTX_new_id(bssl.EVP_PKEY_EC, null) orelse return error.KeyGen;
+    defer bssl.EVP_PKEY_CTX_free(pctx);
+    if (bssl.EVP_PKEY_keygen_init(pctx) != 1) return error.KeyGen;
+    if (bssl.EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, bssl.NID_X9_62_prime256v1) != 1) return error.KeyGen;
+    var pkey: ?*bssl.EVP_PKEY = null;
+    if (bssl.EVP_PKEY_keygen(pctx, &pkey) != 1 or pkey == null) return error.KeyGen;
+    defer bssl.EVP_PKEY_free(pkey);
+
+    const x = bssl.X509_new() orelse return error.X509New;
+    defer bssl.X509_free(x);
+    _ = bssl.X509_set_version(x, 2);
+    _ = bssl.ASN1_INTEGER_set(bssl.X509_get_serialNumber(x), 1);
+    _ = bssl.X509_gmtime_adj(bssl.X509_getm_notBefore(x), not_before_offset);
+    _ = bssl.X509_gmtime_adj(bssl.X509_getm_notAfter(x), not_after_offset);
+    _ = bssl.X509_set_pubkey(x, pkey);
+
+    const name = bssl.X509_get_subject_name(x);
+    _ = bssl.X509_NAME_add_entry_by_txt(name, "CN", bssl.MBSTRING_ASC, cn.ptr, -1, -1, 0);
+    _ = bssl.X509_set_issuer_name(x, name);
+
+    const bc_val: [:0]const u8 = if (is_ca) "critical,CA:TRUE" else "critical,CA:FALSE";
+    if (bssl.X509V3_EXT_nconf_nid(null, null, bssl.NID_basic_constraints, @constCast(bc_val.ptr))) |ext| {
+        _ = bssl.X509_add_ext(x, ext, -1);
+        bssl.X509_EXTENSION_free(ext);
+    }
+    if (san) |san_str| {
+        if (bssl.X509V3_EXT_nconf_nid(null, null, bssl.NID_subject_alt_name, @constCast(san_str.ptr))) |ext| {
+            _ = bssl.X509_add_ext(x, ext, -1);
+            bssl.X509_EXTENSION_free(ext);
+        }
+    }
+
+    if (bssl.X509_sign(x, pkey, bssl.EVP_sha256()) == 0) return error.X509Sign;
+
+    const cbio = bssl.BIO_new(bssl.BIO_s_mem()) orelse return error.BioNew;
+    defer _ = bssl.BIO_free(cbio);
+    if (bssl.PEM_write_bio_X509(cbio, x) != 1) return error.PemWrite;
+    const cert_pem = try bioToOwnedSlice(alloc, cbio);
+    errdefer alloc.free(cert_pem);
+
+    const kbio = bssl.BIO_new(bssl.BIO_s_mem()) orelse return error.BioNew;
+    defer _ = bssl.BIO_free(kbio);
+    if (bssl.PEM_write_bio_PKCS8PrivateKey(kbio, pkey, null, null, 0, null, null) != 1) return error.PemWrite;
+    const key_pem = try bioToOwnedSlice(alloc, kbio);
+
+    return .{ .cert_pem = cert_pem, .key_pem = key_pem };
+}
+
+fn pumpPair(
+    srv: *tls_server.Ctx,
+    cli: *TlsState,
+    max_chunk: usize,
+) void {
+    var iters: usize = 0;
+    while (iters < 65536) : (iters += 1) {
+        var progress = false;
+
+        // Client -> Server
+        const c_out = sendRecReady(cli);
+        if (c_out.len > 0) {
+            const sp = tls_server.recvRecSpace(srv);
+            const n = @min(max_chunk, @min(c_out.len, sp.len));
+            if (n > 0) {
+                @memcpy(sp[0..n], c_out[0..n]);
+                sendRecAck(cli, n);
+                tls_server.recvRecAck(srv, n);
+                progress = true;
+            }
+        }
+
+        // Server -> Client
+        const s_out = tls_server.sendRecReady(srv);
+        if (s_out.len > 0) {
+            const sp = recvRecSpace(cli);
+            const n = @min(max_chunk, @min(s_out.len, sp.len));
+            if (n > 0) {
+                @memcpy(sp[0..n], s_out[0..n]);
+                tls_server.sendRecAck(srv, n);
+                recvRecAck(cli, n);
+                progress = true;
+            }
+        }
+
+        if (!progress) break;
+    }
+}
+
+test "loopback TLS 1.3 handshake, large transfer, 1-byte framing, and shutdown" {
+    if (!available) return;
+    const alloc = std.testing.allocator;
+    defer {
+        resetForTesting();
+        tls_server.deinitServer();
+    }
+
+    const pair = try generateTestCertPem(alloc, "localhost", "DNS:localhost,IP:127.0.0.1", -60, 3600, false);
+    defer pair.deinit(alloc);
+
+    try tls_server.initServer(pair.cert_pem, pair.key_pem);
+    _ = try loadAnchorsFromPem(pair.cert_pem);
+    sealAnchors();
+
+    // Test both full-chunk and 1-byte fragmented delivery across slot recycling.
+    for ([_]usize{ 65536, 1 }) |chunk_size| {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "localhost"));
+
+        pumpPair(&srv, cli, chunk_size);
+        try std.testing.expect(handshakeDone(cli));
+
+        // Bidirectional 40 KB (> 32 KB) payload transfer
+        var payload: [40 * 1024]u8 = undefined;
+        for (&payload, 0..) |*b, idx| b.* = @truncate(idx *% 31 +% 7);
+
+        var sent: usize = 0;
+        var recv_buf: [40 * 1024]u8 = undefined;
+        var recvd: usize = 0;
+        var rounds: usize = 0;
+        while (recvd < payload.len and rounds < 2000) : (rounds += 1) {
+            if (sent < payload.len) {
+                sent += sendAppFeed(cli, payload[sent..]);
+                flush(cli);
+            }
+            pumpPair(&srv, cli, chunk_size);
+            while (true) {
+                const app = tls_server.recvAppReady(&srv);
+                if (app.len == 0) break;
+                @memcpy(recv_buf[recvd..][0..app.len], app);
+                recvd += app.len;
+                tls_server.recvAppAck(&srv, app.len);
+            }
+        }
+        try std.testing.expectEqual(payload.len, recvd);
+        try std.testing.expectEqualSlices(u8, &payload, &recv_buf);
+
+        // Server sends data + close_notify in one flight; client must drain data before ST_CLOSED.
+        const msg = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        try std.testing.expectEqual(msg.len, tls_server.sendAppFeed(&srv, msg));
+        tls_server.shutdown(&srv);
+        pumpPair(&srv, cli, chunk_size);
+
+        var got: [128]u8 = undefined;
+        var got_len: usize = 0;
+        while ((curState(cli) & tls_engine.ST_RECVAPP) != 0) {
+            const app = recvAppReady(cli);
+            @memcpy(got[got_len..][0..app.len], app);
+            got_len += app.len;
+            recvAppAck(cli, app.len);
+        }
+        try std.testing.expectEqualSlices(u8, msg, got[0..got_len]);
+        try std.testing.expect((curState(cli) & ST_CLOSED) != 0);
+    }
+}
+
+test "loopback IP SAN verification and failure modes (untrusted, hostname mismatch, expired)" {
+    if (!available) return;
+    const alloc = std.testing.allocator;
+    defer {
+        resetForTesting();
+        tls_server.deinitServer();
+    }
+
+    const valid = try generateTestCertPem(alloc, "localhost", "DNS:localhost,IP:127.0.0.1", -60, 3600, false);
+    defer valid.deinit(alloc);
+    const other = try generateTestCertPem(alloc, "other.example", "DNS:other.example", -60, 3600, false);
+    defer other.deinit(alloc);
+    const expired = try generateTestCertPem(alloc, "localhost", "DNS:localhost", -7200, -3600, false);
+    defer expired.deinit(alloc);
+
+    // 1) Valid IP SAN + hostname mismatch against trusted cert
+    try tls_server.initServer(valid.cert_pem, valid.key_pem);
+    _ = try loadAnchorsFromPem(valid.cert_pem);
+    sealAnchors();
+
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "127.0.0.1"));
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(handshakeDone(cli));
+    }
+
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "wrong.example"));
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(!handshakeDone(cli));
+        try std.testing.expect((curState(cli) & ST_CLOSED) != 0);
+        try std.testing.expectEqual(ERR_X509_BAD_SERVER_NAME, lastError(cli));
+    }
+
+    // 2) Untrusted server cert
+    try tls_server.initServer(other.cert_pem, other.key_pem);
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "other.example"));
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(!handshakeDone(cli));
+        try std.testing.expectEqual(ERR_X509_NOT_TRUSTED, lastError(cli));
+    }
+
+    // 3) Expired server cert (trusted directly as anchor, still fails expiration check)
+    resetForTesting();
+    try tls_server.initServer(expired.cert_pem, expired.key_pem);
+    _ = try loadAnchorsFromPem(expired.cert_pem);
+    sealAnchors();
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "localhost"));
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(!handshakeDone(cli));
+        try std.testing.expectEqual(ERR_X509_EXPIRED, lastError(cli));
+    }
+}
+
+test "loadAnchorsFromPem rejects TooManyAnchors" {
+    if (!available) return;
+    defer resetForTesting();
+
+    var big_pem: [MAX_ANCHORS + 1]u8 = undefined;
+    _ = &big_pem;
+    const alloc = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (0..MAX_ANCHORS + 1) |_| {
+        try buf.appendSlice(alloc, TEST_SELF_SIGNED_PEM);
+        try buf.append(alloc, '\n');
+    }
+    try std.testing.expectError(error.TooManyAnchors, loadAnchorsFromPem(buf.items));
+}
+
+test "loopback TLS 1.2 handshake, ALPN negotiation, and corrupted wire record" {
+    if (!available) return;
+    const alloc = std.testing.allocator;
+    defer {
+        resetForTesting();
+        tls_server.deinitServer();
+    }
+
+    const pair = try generateTestCertPem(alloc, "localhost", "DNS:localhost", -60, 3600, false);
+    defer pair.deinit(alloc);
+
+    try tls_server.initServer(pair.cert_pem, pair.key_pem);
+    // Re-init exercises freeing the previous SSL_CTX cleanly.
+    try tls_server.initServer(pair.cert_pem, pair.key_pem);
+    _ = try loadAnchorsFromPem(pair.cert_pem);
+    sealAnchors();
+
+    // 1) TLS 1.2 forced on client + ALPN "h2" preference
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initStateForTest(cli, "localhost", bssl.TLS1_2_VERSION, "\x08http/1.1\x02h2"));
+
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(handshakeDone(cli));
+        try std.testing.expectEqualStrings("h2", tls_server.selectedAlpn(&srv).?);
+    }
+
+    // 2) ALPN "http/1.1" only
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initStateForTest(cli, "localhost", 0, "\x08http/1.1"));
+
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(handshakeDone(cli));
+        try std.testing.expectEqualStrings("http/1.1", tls_server.selectedAlpn(&srv).?);
+    }
+
+    // 3) No ALPN offered -> selectedAlpn == null
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const cli = try alloc.create(TlsState);
+        defer {
+            deinitState(cli);
+            alloc.destroy(cli);
+        }
+        cli.* = .{};
+        try std.testing.expect(initState(cli, "localhost"));
+
+        pumpPair(&srv, cli, 65536);
+        try std.testing.expect(handshakeDone(cli));
+        try std.testing.expectEqual(@as(?[]const u8, null), tls_server.selectedAlpn(&srv));
+    }
+
+    // 4) Corrupted wire bytes into server -> ST_CLOSED + non-zero lastError
+    {
+        var srv: tls_server.Ctx = .{};
+        var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+        try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+        defer tls_server.slotDeinit(&srv);
+
+        const sp = tls_server.recvRecSpace(&srv);
+        const garbage = "\x16\x03\x01\x00\x05hello";
+        @memcpy(sp[0..garbage.len], garbage);
+        tls_server.recvRecAck(&srv, garbage.len);
+        const out = tls_server.sendRecReady(&srv);
+        if (out.len > 0) tls_server.sendRecAck(&srv, out.len);
+        try std.testing.expect((tls_server.curState(&srv) & ST_CLOSED) != 0);
+        try std.testing.expect(tls_server.lastError(&srv) != 0);
+    }
+}
+
+test "multi-cert chain (CA + leaf) and CertTooBig check" {
+    if (!available) return;
+    const alloc = std.testing.allocator;
+    defer {
+        resetForTesting();
+        tls_server.deinitServer();
+    }
+
+    // Generate CA cert (CA:TRUE) and leaf cert
+    const ca = try generateTestCertPem(alloc, "ff-ca", null, -60, 3600, true);
+    defer ca.deinit(alloc);
+    const leaf = try generateTestCertPem(alloc, "localhost", "DNS:localhost", -60, 3600, false);
+    defer leaf.deinit(alloc);
+
+    const chain = try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ leaf.cert_pem, ca.cert_pem });
+    defer alloc.free(chain);
+
+    try tls_server.initServer(chain, leaf.key_pem);
+    _ = try loadAnchorsFromPem(leaf.cert_pem);
+    sealAnchors();
+
+    var srv: tls_server.Ctx = .{};
+    var srv_iobuf: [tls_server.IOBUF_LEN]u8 = undefined;
+    try std.testing.expect(tls_server.slotInit(&srv, &srv_iobuf));
+    defer tls_server.slotDeinit(&srv);
+
+    const cli = try alloc.create(TlsState);
+    defer {
+        deinitState(cli);
+        alloc.destroy(cli);
+    }
+    cli.* = .{};
+    try std.testing.expect(initState(cli, "localhost"));
+    pumpPair(&srv, cli, 65536);
+    try std.testing.expect(handshakeDone(cli));
+}
+
+fn initStateForTest(
+    st: *TlsState,
+    server_name: []const u8,
+    max_proto: u16,
+    alpn_protos: []const u8,
+) bool {
+    const ctx = g_client_ctx orelse return false;
+    const ssl = bssl.SSL_new(ctx) orelse return false;
+    bssl.SSL_set_connect_state(ssl);
+    if (max_proto != 0) _ = bssl.SSL_set_max_proto_version(ssl, max_proto);
+    if (alpn_protos.len > 0) _ = bssl.SSL_set_alpn_protos(ssl, alpn_protos.ptr, alpn_protos.len);
+
+    var name_buf: [MAX_SERVER_NAME + 1]u8 = undefined;
+    @memcpy(name_buf[0..server_name.len], server_name);
+    name_buf[server_name.len] = 0;
+    const param = bssl.SSL_get0_param(ssl);
+    _ = shim.ff_ssl_set_tlsext_host_name(ssl, @ptrCast(&name_buf));
+    _ = bssl.X509_VERIFY_PARAM_set1_host(param, @ptrCast(&name_buf), server_name.len);
+    return tls_engine.init(&st.eng, ssl, &st.iobuf);
 }

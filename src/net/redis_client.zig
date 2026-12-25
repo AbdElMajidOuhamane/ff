@@ -34,11 +34,11 @@ const RBUF_INIT_CAP: usize = 16 * 1024;
 const ARENA_RETAIN_LIMIT: usize = 32 * 1024;
 const PARSE_ARENA_RETAIN: usize = 16 * 1024;
 
-const TLS_CLOSED: c_uint = if (tls_client.available) 0x0001 else 0;
-const BR_ERR_UNSUPPORTED_VERSION: c_int = 3;
-const BR_ERR_X509_EXPIRED: c_int = 54;
-const BR_ERR_X509_BAD_SERVER_NAME: c_int = 56;
-const BR_ERR_X509_NOT_TRUSTED: c_int = 62;
+const TLS_CLOSED: c_uint = tls_client.ST_CLOSED;
+const TLS_ERR_UNSUPPORTED_VERSION: c_int = tls_client.ERR_UNSUPPORTED_VERSION;
+const TLS_ERR_X509_EXPIRED: c_int = tls_client.ERR_X509_EXPIRED;
+const TLS_ERR_X509_BAD_SERVER_NAME: c_int = tls_client.ERR_X509_BAD_SERVER_NAME;
+const TLS_ERR_X509_NOT_TRUSTED: c_int = tls_client.ERR_X509_NOT_TRUSTED;
 
 pub var pending: std.atomic.Value(u32) = .{ .raw = 0 };
 pub var stat_submit: std.atomic.Value(u32) = .{ .raw = 0 };
@@ -206,6 +206,7 @@ pub const Conn = struct {
             self.flags.fd_open = false;
         }
         if (self.tls) |st| {
+            tls_client.deinitState(st);
             gpa.destroy(st);
             self.tls = null;
         }
@@ -648,7 +649,7 @@ fn readCb(
     return .disarm;
 }
 
-// ── BearSSL TLS Pump ─────────────────────────────────────────────────────────
+// ── BoringSSL TLS Pump ───────────────────────────────────────────────────────
 
 fn startTls(conn: *Conn, l: *xev.Loop) void {
     const st = gpa.create(tls_client.TlsState) catch {
@@ -680,11 +681,11 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         const code = tls_client.lastError(st);
         var buf: [96]u8 = undefined;
         const msg: []const u8 = switch (code) {
-            BR_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted",
-            BR_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match hostname",
-            BR_ERR_X509_EXPIRED => "TLS: server certificate has expired",
-            BR_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common",
-            else => std.fmt.bufPrint(&buf, "TLS handshake failed (bearssl error {d})", .{code}) catch "TLS handshake failed",
+            TLS_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted",
+            TLS_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match hostname",
+            TLS_ERR_X509_EXPIRED => "TLS: server certificate has expired",
+            TLS_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common",
+            else => std.fmt.bufPrint(&buf, "TLS handshake failed (tls error {d})", .{code}) catch "TLS handshake failed",
         };
         failConn(conn, msg);
         return;

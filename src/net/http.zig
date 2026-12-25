@@ -82,7 +82,7 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
         return true; // no tls requested — plain http
     }
     if (!tls_server.available) {
-        throwTypeError(ctx, "built without TLS (rebuild without -Dbearssl=false)");
+        throwTypeError(ctx, "built without TLS (rebuild without -Dboringssl=false)");
         return false;
     }
     tls.init();
