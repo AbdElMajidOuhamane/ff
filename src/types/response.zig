@@ -839,8 +839,16 @@ fn responseStaticFile(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Val
     defer c.freeCString(ctx, cstr);
     const path = cstr[0..len];
 
-    if (perm.global().checkPath(.read, path) == .denied) {
-        return deny.throw(ctx, "Response.file", .read, path);
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch {
+        if (perm.global().checkPath(.read, path) == .denied) {
+            return deny.throw(ctx, "Response.file", .read, path);
+        }
+        _ = c.throwTypeError(ctx, "could not read file");
+        return c.JS_EXCEPTION;
+    };
+    if (perm.global().checkPath(.read, canon) == .denied) {
+        return deny.throw(ctx, "Response.file", .read, canon);
     }
 
     const data = acquireInitialized(ctx) orelse return c.JS_EXCEPTION;
@@ -848,9 +856,9 @@ fn responseStaticFile(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Val
     data.setStatusText("OK") catch |err|
         return failResponse(ctx, data, err);
 
-    const file_bytes = safe_open.readFilePinned(
+    const file_bytes = safe_open.readFileCanon(
         gpa,
-        path,
+        canon,
         50 * 1024 * 1024,
     ) catch |err| {
         releaseData(data);

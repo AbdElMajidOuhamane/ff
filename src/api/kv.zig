@@ -241,21 +241,30 @@ fn jsKvOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callco
     }
 
     const is_memory = std.mem.eql(u8, path, ":memory:");
-    if (!is_memory) {
-        if (perm.global().checkPath(.read, path) == .denied)
-            return deny.throw(ctx, "KV.open", .read, path);
-        if (perm.global().checkPath(.write, path) == .denied)
-            return deny.throw(ctx, "KV.open", .write, path);
-        const parent = std.fs.path.dirname(path) orelse ".";
-        if (perm.global().checkPath(.write, parent) == .denied)
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const open_path: []const u8 = if (is_memory) path else blk: {
+        const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+            if (perm.global().checkPath(.read, path) == .denied)
+                return deny.throw(ctx, "KV.open", .read, path);
+            if (perm.global().checkPath(.write, path) == .denied)
+                return deny.throw(ctx, "KV.open", .write, path);
+            return throwKvErr(ctx, err);
+        };
+        if (perm.global().checkPathCanon(.read, canon) == .denied)
+            return deny.throw(ctx, "KV.open", .read, canon);
+        if (perm.global().checkPathCanon(.write, canon) == .denied)
+            return deny.throw(ctx, "KV.open", .write, canon);
+        const parent = std.fs.path.dirname(canon) orelse "/";
+        if (perm.global().checkPathCanon(.write, parent) == .denied)
             return deny.throw(ctx, "KV.open", .write, parent);
-    }
+        break :blk canon;
+    };
 
     const store = gpa.create(KvStore) catch return c.throwOutOfMemory(ctx);
     store.* = (if (is_memory)
         KvStore.openMemory(gpa, opts)
     else
-        KvStore.openFileAt(gpa, path, opts, nowMs())) catch |err| {
+        KvStore.openFileCanonAt(gpa, open_path, opts, nowMs())) catch |err| {
         gpa.destroy(store);
         return throwKvErr(ctx, err);
     };

@@ -6,18 +6,11 @@ const perm = @import("../security/permissions.zig");
 const safe_open = @import("../security/safe_open.zig");
 const deny = @import("../security/deny.zig");
 
-const Io = std.Io;
-const Dir = Io.Dir;
-
 const gpa = std.heap.smp_allocator;
 const text_utils = @import("text_utils.zig");
 
 const MAX_PATH = std.fs.max_path_bytes;
 const MAX_READ = 10 * 1024 * 1024;
-
-fn getIo() Io {
-    return std.Io.Threaded.global_single_threaded.io();
-}
 
 fn argFail(ctx: ?*c.Context) c.Value {
     return if (c.hasException(ctx)) c.JS_EXCEPTION else c.JS_UNDEFINED;
@@ -60,10 +53,17 @@ fn readFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
     var path_buf: [MAX_PATH]u8 = undefined;
     const path = jsPathArg(ctx, argc, argv, 0, &path_buf) orelse return argFail(ctx);
 
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.readFile", .read, path);
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+        if (perm.global().checkPath(.read, path) == .denied)
+            return deny.throw(ctx, "fs.readFile", .read, path);
+        throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
+    };
+    if (perm.global().checkPath(.read, canon) == .denied)
+        return deny.throw(ctx, "fs.readFile", .read, canon);
 
-    const content = safe_open.readFilePinned(gpa, path, MAX_READ) catch |err| {
+    const content = safe_open.readFileCanon(gpa, canon, MAX_READ) catch |err| {
         throwErr(ctx, @errorName(err));
         return c.JS_UNDEFINED;
     };
@@ -107,7 +107,17 @@ fn writeFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c
         return c.JS_UNDEFINED;
     }
 
-    safe_open.writeFilePinned(path, str_ptr[0..str_len]) catch |err| {
+    // Re-canonicalize and re-check after toCStringLen so a toString() hook
+    // calling process.chdir() or permissions.revoke() cannot escape scope.
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+        throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
+    };
+    if (perm.global().checkPath(.write, canon) == .denied)
+        return deny.throw(ctx, "fs.writeFile", .write, canon);
+
+    safe_open.writeFileCanon(canon, str_ptr[0..str_len]) catch |err| {
         throwErr(ctx, @errorName(err));
         return c.JS_UNDEFINED;
     };
@@ -119,12 +129,16 @@ fn existsCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     var path_buf: [MAX_PATH]u8 = undefined;
     const path = jsPathArg(ctx, argc, argv, 0, &path_buf) orelse return argFail(ctx);
 
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.exists", .read, path);
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch {
+        if (perm.global().checkPath(.read, path) == .denied)
+            return deny.throw(ctx, "fs.exists", .read, path);
+        return c.JS_FALSE;
+    };
+    if (perm.global().checkPath(.read, canon) == .denied)
+        return deny.throw(ctx, "fs.exists", .read, canon);
 
-    const io = getIo();
-    const found = if (Dir.cwd().access(io, path, .{})) true else |_| false;
-    return if (found) c.JS_TRUE else c.JS_FALSE;
+    return if (safe_open.existsCanon(canon)) c.JS_TRUE else c.JS_FALSE;
 }
 
 fn mkdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -132,21 +146,20 @@ fn mkdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
     var path_buf: [MAX_PATH]u8 = undefined;
     const path = jsPathArg(ctx, argc, argv, 0, &path_buf) orelse return argFail(ctx);
 
-    if (perm.global().checkPath(.write, path) == .denied)
-        return deny.throw(ctx, "fs.mkdir", .write, path);
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+        if (perm.global().checkPath(.write, path) == .denied)
+            return deny.throw(ctx, "fs.mkdir", .write, path);
+        throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
+    };
+    if (perm.global().checkPath(.write, canon) == .denied)
+        return deny.throw(ctx, "fs.mkdir", .write, canon);
 
     const recursive = jsBoolArg(ctx, argc, argv, 1);
-    const io = getIo();
-
-    if (recursive) {
-        Dir.cwd().createDirPath(io, path) catch |err| {
-            throwErr(ctx, @errorName(err));
-        };
-    } else {
-        Dir.cwd().createDir(io, path, .default_dir) catch |err| {
-            throwErr(ctx, @errorName(err));
-        };
-    }
+    safe_open.mkdirCanon(canon, recursive) catch |err| {
+        throwErr(ctx, @errorName(err));
+    };
     return c.JS_UNDEFINED;
 }
 
@@ -155,23 +168,20 @@ fn rmCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
     var path_buf: [MAX_PATH]u8 = undefined;
     const path = jsPathArg(ctx, argc, argv, 0, &path_buf) orelse return argFail(ctx);
 
-    if (perm.global().checkPath(.write, path) == .denied)
-        return deny.throw(ctx, "fs.rm", .write, path);
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInputNoFollowLeaf(path, &canon_buf) catch |err| {
+        if (perm.global().checkPath(.write, path) == .denied)
+            return deny.throw(ctx, "fs.rm", .write, path);
+        throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
+    };
+    if (perm.global().checkPathCanon(.write, canon) == .denied)
+        return deny.throw(ctx, "fs.rm", .write, canon);
 
     const recursive = jsBoolArg(ctx, argc, argv, 1);
-    const io = getIo();
-
-    if (recursive) {
-        Dir.cwd().deleteTree(io, path) catch |err| {
-            throwErr(ctx, @errorName(err));
-        };
-    } else {
-        Dir.cwd().deleteFile(io, path) catch {
-            Dir.cwd().deleteDir(io, path) catch |err| {
-                throwErr(ctx, @errorName(err));
-            };
-        };
-    }
+    safe_open.rmCanon(canon, recursive) catch |err| {
+        throwErr(ctx, @errorName(err));
+    };
     return c.JS_UNDEFINED;
 }
 
@@ -181,30 +191,27 @@ fn readdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
     var path_buf: [MAX_PATH]u8 = undefined;
     const path = jsPathArg(ctx, argc, argv, 0, &path_buf) orelse return argFail(ctx);
 
-    if (perm.global().checkPath(.read, path) == .denied)
-        return deny.throw(ctx, "fs.readdir", .read, path);
-
-    const io = getIo();
-    var dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+        if (perm.global().checkPath(.read, path) == .denied)
+            return deny.throw(ctx, "fs.readdir", .read, path);
         throwErr(ctx, @errorName(err));
         return c.JS_UNDEFINED;
     };
-    defer dir.close(io);
+    if (perm.global().checkPath(.read, canon) == .denied)
+        return deny.throw(ctx, "fs.readdir", .read, canon);
 
-    var names = std.ArrayList([:0]const u8).empty;
+    const names = safe_open.readdirCanon(gpa, canon) catch |err| {
+        throwErr(ctx, @errorName(err));
+        return c.JS_UNDEFINED;
+    };
     defer {
-        for (names.items) |n| gpa.free(n);
-        names.deinit(gpa);
-    }
-
-    var iter = dir.iterate();
-    while (iter.next(io) catch null) |entry| {
-        const name = gpa.dupeSentinel(u8, entry.name, 0) catch continue;
-        names.append(gpa, name) catch continue;
+        for (names) |n| gpa.free(n);
+        gpa.free(names);
     }
 
     const arr = c.newArray(ctx);
-    for (names.items, 0..) |name, i| {
+    for (names, 0..) |name, i| {
         const js_name = c.newStringLen(ctx, name.ptr, name.len);
         _ = c.setPropertyUint32(ctx, arr, @intCast(i), js_name);
     }
@@ -367,11 +374,10 @@ fn jobFail(job: *FsJob, err: anyerror) void {
 /// Result bytes land in the reusable per-job `result` buffer (grows only
 /// to high-water); `data` was staged at submit (static or heap spill).
 fn runOp(job: *FsJob) void {
-    const io = getIo();
     const path = job.path[0..job.path_len];
     switch (job.op) {
         .read_file => {
-            const bytes = safe_open.readFilePinned(gpa, path, MAX_READ) catch |err| {
+            const bytes = safe_open.readFileCanon(gpa, path, MAX_READ) catch |err| {
                 jobFail(job, if (err == error.FileTooBig) error.FileTooLarge else err);
                 return;
             };
@@ -390,60 +396,45 @@ fn runOp(job: *FsJob) void {
                 jobFail(job, error.FileTooLarge);
                 return;
             }
-            safe_open.writeFilePinned(path, job.data) catch |err| {
+            safe_open.writeFileCanon(path, job.data) catch |err| {
                 jobFail(job, err);
                 return;
             };
             job.ok = true;
         },
         .exists => {
-            job.found = if (Dir.cwd().access(io, path, .{})) true else |_| false;
+            job.found = safe_open.existsCanon(path);
             job.ok = true;
         },
         .mkdir => {
-            if (job.recursive) {
-                Dir.cwd().createDirPath(io, path) catch |err| {
-                    jobFail(job, err);
-                    return;
-                };
-            } else {
-                Dir.cwd().createDir(io, path, .default_dir) catch |err| {
-                    jobFail(job, err);
-                    return;
-                };
-            }
-            job.ok = true;
-        },
-        .rm => {
-            if (job.recursive) {
-                Dir.cwd().deleteTree(io, path) catch |err| {
-                    jobFail(job, err);
-                    return;
-                };
-            } else {
-                Dir.cwd().deleteFile(io, path) catch {
-                    Dir.cwd().deleteDir(io, path) catch |err| {
-                        jobFail(job, err);
-                        return;
-                    };
-                };
-            }
-            job.ok = true;
-        },
-        .readdir => {
-            var dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
+            safe_open.mkdirCanon(path, job.recursive) catch |err| {
                 jobFail(job, err);
                 return;
             };
-            defer dir.close(io);
-            var iter = dir.iterate();
-            var count: usize = 0;
-            while (iter.next(io) catch null) |entry| {
-                job.result.ensureUnusedCapacity(gpa, entry.name.len + 1) catch |err| {
+            job.ok = true;
+        },
+        .rm => {
+            safe_open.rmCanon(path, job.recursive) catch |err| {
+                jobFail(job, err);
+                return;
+            };
+            job.ok = true;
+        },
+        .readdir => {
+            const names = safe_open.readdirCanon(gpa, path) catch |err| {
+                jobFail(job, err);
+                return;
+            };
+            defer {
+                for (names) |n| gpa.free(n);
+                gpa.free(names);
+            }
+            for (names) |name| {
+                job.result.ensureUnusedCapacity(gpa, name.len + 1) catch |err| {
                     jobFail(job, err);
                     return;
                 };
-                job.result.appendSlice(gpa, entry.name) catch |err| {
+                job.result.appendSlice(gpa, name) catch |err| {
                     jobFail(job, err);
                     return;
                 };
@@ -451,9 +442,8 @@ fn runOp(job: *FsJob) void {
                     jobFail(job, err);
                     return;
                 };
-                count += 1;
             }
-            job.name_count = count;
+            job.name_count = names.len;
             job.ok = true;
         },
     }
@@ -665,9 +655,10 @@ fn writeFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
         return c.JS_EXCEPTION;
     };
 
-    var abs_buf: [MAX_PATH]u8 = undefined;
-    const abs_path = resolveCheckedAsyncPath(ctx, "fs.writeFileAsync", .write, path, &abs_buf) orelse
+    if (perm.global().checkPath(.write, path) == .denied) {
+        _ = deny.throw(ctx, "fs.writeFileAsync", .write, path);
         return c.JS_EXCEPTION;
+    }
 
     if (argc < 2) {
         _ = c.throwTypeError(ctx, "fs.writeFileAsync requires data");
@@ -682,6 +673,12 @@ fn writeFileAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
         _ = c.throwTypeError(ctx, "fs.writeFileAsync: data exceeds the 10 MiB limit");
         return c.JS_EXCEPTION;
     }
+
+    // Re-canonicalize and re-check after toCStringLen so a toString() hook
+    // calling process.chdir() or permissions.revoke() cannot bypass policy.
+    var abs_buf: [MAX_PATH]u8 = undefined;
+    const abs_path = resolveCheckedAsyncPath(ctx, "fs.writeFileAsync", .write, path, &abs_buf) orelse
+        return c.JS_EXCEPTION;
     return submitJob(ctx, .write_file, abs_path, 0, false, str_ptr[0..str_len]);
 }
 
@@ -713,6 +710,26 @@ fn mkdirAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     return submitJob(ctx, .mkdir, abs_path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
 }
 
+fn resolveCheckedAsyncRmPath(
+    ctx: ?*c.Context,
+    raw_path: []const u8,
+    abs_buf: *[MAX_PATH]u8,
+) ?[]const u8 {
+    const abs_path = perm.canonicalizeInputNoFollowLeaf(raw_path, abs_buf) catch {
+        if (perm.global().checkPath(.write, raw_path) == .denied) {
+            _ = deny.throw(ctx, "fs.rmAsync", .write, raw_path);
+            return null;
+        }
+        _ = c.throwTypeError(ctx, "fs: invalid path");
+        return null;
+    };
+    if (perm.global().checkPathCanon(.write, abs_path) == .denied) {
+        _ = deny.throw(ctx, "fs.rmAsync", .write, abs_path);
+        return null;
+    }
+    return abs_path;
+}
+
 fn rmAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
     var path_buf: [MAX_PATH]u8 = undefined;
@@ -722,7 +739,7 @@ fn rmAsyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
         return c.JS_EXCEPTION;
     };
     var abs_buf: [MAX_PATH]u8 = undefined;
-    const abs_path = resolveCheckedAsyncPath(ctx, "fs.rmAsync", .write, path, &abs_buf) orelse
+    const abs_path = resolveCheckedAsyncRmPath(ctx, path, &abs_buf) orelse
         return c.JS_EXCEPTION;
     return submitJob(ctx, .rm, abs_path, 0, jsBoolArg(ctx, argc, argv, 1), &.{});
 }
@@ -768,29 +785,30 @@ fn globCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) ca
         root_path = free_root.?;
     }
 
-    const io = getIo();
-    if (perm.global().checkPath(.read, root_path) == .denied) {
-        return deny.throw(ctx, "fs.glob", .read, root_path);
-    }
-
-    var dir = std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch {
+    var canon_buf: [MAX_PATH]u8 = undefined;
+    const canon = perm.canonicalizeInput(root_path, &canon_buf) catch {
+        if (perm.global().checkPath(.read, root_path) == .denied) {
+            return deny.throw(ctx, "fs.glob", .read, root_path);
+        }
         return c.throwTypeError(ctx, "fs.glob: cannot open directory");
     };
-    defer dir.close(io);
+    if (perm.global().checkPath(.read, canon) == .denied) {
+        return deny.throw(ctx, "fs.glob", .read, canon);
+    }
 
-    var walker = dir.walk(gpa) catch return c.throwOutOfMemory(ctx);
-    defer walker.deinit();
+    const matches = safe_open.globCanon(gpa, canon, pattern, MAX_GLOB_RESULTS, text_utils.matchGlob) catch |err| {
+        if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
+        return c.throwTypeError(ctx, "fs.glob: cannot open directory");
+    };
+    defer {
+        for (matches) |m| gpa.free(m);
+        gpa.free(matches);
+    }
 
     const arr = c.newArray(ctx);
-    var idx: u32 = 0;
-    while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        if (text_utils.matchGlob(pattern, entry.path)) {
-            if (idx >= MAX_GLOB_RESULTS) break;
-            const s = c.newStringLen(ctx, entry.path.ptr, entry.path.len);
-            _ = c.definePropertyValueUint32(ctx, arr, idx, s, c.PROP_C_W_E);
-            idx += 1;
-        }
+    for (matches, 0..) |m, i| {
+        const s = c.newStringLen(ctx, m.ptr, m.len);
+        _ = c.definePropertyValueUint32(ctx, arr, @intCast(i), s, c.PROP_C_W_E);
     }
     return arr;
 }

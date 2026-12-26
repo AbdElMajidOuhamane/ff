@@ -425,19 +425,31 @@ fn jsQueueOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
     }
 
     const is_memory = std.mem.eql(u8, path, ":memory:");
-    if (!is_memory) {
-        if (perm.global().checkPath(.read, path) == .denied)
-            return deny.throw(ctx, "Queue.open", .read, path);
-        if (perm.global().checkPath(.write, path) == .denied)
-            return deny.throw(ctx, "Queue.open", .write, path);
-        const parent = std.fs.path.dirname(path) orelse ".";
-        if (perm.global().checkPath(.write, parent) == .denied)
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const open_path: []const u8 = if (is_memory) path else blk: {
+        const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+            if (perm.global().checkPath(.read, path) == .denied)
+                return deny.throw(ctx, "Queue.open", .read, path);
+            if (perm.global().checkPath(.write, path) == .denied)
+                return deny.throw(ctx, "Queue.open", .write, path);
+            return throwQueueErr(ctx, err);
+        };
+        if (perm.global().checkPathCanon(.read, canon) == .denied)
+            return deny.throw(ctx, "Queue.open", .read, canon);
+        if (perm.global().checkPathCanon(.write, canon) == .denied)
+            return deny.throw(ctx, "Queue.open", .write, canon);
+        const parent = std.fs.path.dirname(canon) orelse "/";
+        if (perm.global().checkPathCanon(.write, parent) == .denied)
             return deny.throw(ctx, "Queue.open", .write, parent);
-    }
+        break :blk canon;
+    };
 
     const wrap = gpa.create(QueueWrap) catch return c.throwOutOfMemory(ctx);
     wrap.* = .{
-        .store = QueueStore.open(gpa, path, opts) catch |err| {
+        .store = (if (is_memory)
+            QueueStore.open(gpa, ":memory:", opts)
+        else
+            QueueStore.openCanon(gpa, open_path, opts)) catch |err| {
             gpa.destroy(wrap);
             return throwQueueErr(ctx, err);
         },

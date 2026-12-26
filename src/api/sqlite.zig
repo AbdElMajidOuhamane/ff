@@ -3,6 +3,101 @@ const c = @import("../c.zig").c;
 const sqlite_c = @import("sqlite_c");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const safe_open = @import("../security/safe_open.zig");
+
+// ── Symlink-rejecting SQLite VFS wrapper ─────────────────────────
+// Rejects symlinks on main DB and sibling -wal/-shm/-journal paths before
+// delegating to the default OS VFS.
+pub const SAFE_VFS_NAME: [*:0]const u8 = "ff_safe_vfs";
+var safe_vfs_mu: std.atomic.Mutex = .unlocked;
+var safe_vfs_ready: bool = false;
+var safe_vfs: sqlite_c.sqlite3_vfs = undefined;
+
+fn baseVfsOf(vfs: [*c]sqlite_c.sqlite3_vfs) ?*sqlite_c.sqlite3_vfs {
+    const p = vfs[0].pAppData orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+fn checkVfsPath(z_name: [*c]const u8) bool {
+    if (z_name == null or z_name[0] == 0) return true;
+    const name = std.mem.span(z_name);
+    if (name.len == 0 or name[0] != '/') return true;
+    safe_open.verifyPathNoSymlinks(name) catch return false;
+    return true;
+}
+
+fn safeVfsOpen(
+    vfs: [*c]sqlite_c.sqlite3_vfs,
+    z_name: sqlite_c.sqlite3_filename,
+    file: [*c]sqlite_c.sqlite3_file,
+    flags: c_int,
+    p_out_flags: [*c]c_int,
+) callconv(.c) c_int {
+    const base = baseVfsOf(vfs) orelse return sqlite_c.SQLITE_CANTOPEN;
+    if (!checkVfsPath(z_name)) return sqlite_c.SQLITE_CANTOPEN;
+    const open_fn = base.xOpen orelse return sqlite_c.SQLITE_CANTOPEN;
+    return open_fn(base, z_name, file, flags, p_out_flags);
+}
+
+fn safeVfsDelete(
+    vfs: [*c]sqlite_c.sqlite3_vfs,
+    z_name: [*c]const u8,
+    sync_dir: c_int,
+) callconv(.c) c_int {
+    const base = baseVfsOf(vfs) orelse return sqlite_c.SQLITE_IOERR_DELETE;
+    if (!checkVfsPath(z_name)) return sqlite_c.SQLITE_IOERR_DELETE;
+    const del_fn = base.xDelete orelse return sqlite_c.SQLITE_IOERR_DELETE;
+    return del_fn(base, z_name, sync_dir);
+}
+
+fn safeVfsAccess(
+    vfs: [*c]sqlite_c.sqlite3_vfs,
+    z_name: [*c]const u8,
+    flags: c_int,
+    p_res_out: [*c]c_int,
+) callconv(.c) c_int {
+    const base = baseVfsOf(vfs) orelse return sqlite_c.SQLITE_IOERR_ACCESS;
+    if (!checkVfsPath(z_name)) {
+        if (p_res_out != null) p_res_out.* = 0;
+        return sqlite_c.SQLITE_OK;
+    }
+    const acc_fn = base.xAccess orelse return sqlite_c.SQLITE_IOERR_ACCESS;
+    return acc_fn(base, z_name, flags, p_res_out);
+}
+
+fn safeVfsFullPathname(
+    vfs: [*c]sqlite_c.sqlite3_vfs,
+    z_name: [*c]const u8,
+    n_out: c_int,
+    z_out: [*c]u8,
+) callconv(.c) c_int {
+    const base = baseVfsOf(vfs) orelse return sqlite_c.SQLITE_CANTOPEN;
+    if (!checkVfsPath(z_name)) return sqlite_c.SQLITE_CANTOPEN;
+    const fp_fn = base.xFullPathname orelse return sqlite_c.SQLITE_CANTOPEN;
+    const rc = fp_fn(base, z_name, n_out, z_out);
+    if (rc == sqlite_c.SQLITE_OK and z_out != null) {
+        if (!checkVfsPath(z_out)) return sqlite_c.SQLITE_CANTOPEN;
+    }
+    return rc;
+}
+
+pub fn registerSafeVfs() ?[*:0]const u8 {
+    while (!safe_vfs_mu.tryLock()) std.atomic.spinLoopHint();
+    defer safe_vfs_mu.unlock();
+    if (safe_vfs_ready) return SAFE_VFS_NAME;
+    const base = sqlite_c.sqlite3_vfs_find(null) orelse return null;
+    safe_vfs = base.*;
+    safe_vfs.zName = SAFE_VFS_NAME;
+    safe_vfs.pAppData = @ptrCast(base);
+    safe_vfs.pNext = null;
+    safe_vfs.xOpen = safeVfsOpen;
+    safe_vfs.xDelete = safeVfsDelete;
+    safe_vfs.xAccess = safeVfsAccess;
+    safe_vfs.xFullPathname = safeVfsFullPathname;
+    if (sqlite_c.sqlite3_vfs_register(&safe_vfs, 0) != sqlite_c.SQLITE_OK) return null;
+    safe_vfs_ready = true;
+    return SAFE_VFS_NAME;
+}
 
 const gpa = std.heap.smp_allocator;
 
@@ -58,6 +153,7 @@ fn throwSqliteErr(ctx: ?*c.Context, db: ?*sqlite_c.sqlite3) void {
 fn getDbOpaque(ctx: ?*c.Context, this_val: c.Value) ?*Db {
     const ptr = c.getOpaque2(ctx, this_val, db_class_id) orelse return null;
     const db: *Db = @ptrCast(@alignCast(ptr));
+    if (db.closed) return null;
     return db;
 }
 
@@ -74,9 +170,21 @@ const Db = struct {
     handle: *sqlite_c.sqlite3,
     // Zig 0.16: managed hash maps are gone — unmanaged only (like ArrayList).
     cache: std.StringArrayHashMapUnmanaged(*sqlite_c.sqlite3_stmt),
+    active_ops: u32 = 0,
+    closed: bool = false,
 
     fn init(handle: *sqlite_c.sqlite3) Db {
         return .{ .handle = handle, .cache = .{} };
+    }
+
+    fn enter(self: *Db) void {
+        self.active_ops += 1;
+    }
+
+    fn leave(self: *Db) void {
+        std.debug.assert(self.active_ops > 0);
+        self.active_ops -= 1;
+        if (self.active_ops == 0 and self.closed) destroyDb(self);
     }
 
     fn lookup(self: *Db, sql: []const u8) ?*sqlite_c.sqlite3_stmt {
@@ -245,15 +353,17 @@ fn bindJsParams(
     params_val: c.Value,
 ) !void {
     const len_val = c.getPropertyStr(ctx, params_val, "length");
-    if (c.isException(len_val) != 0) return error.BindFailed;
+    if (c.isException(len_val) != 0) return error.JsException;
     defer c.freeValue(ctx, len_val);
 
     var arr_len: i32 = 0;
-    if (c.toInt32(ctx, &arr_len, len_val) != 0) return error.BindFailed;
+    if (c.toInt32(ctx, &arr_len, len_val) != 0) return error.JsException;
+    if (arr_len < 0) return error.BindFailed;
 
     var i: i32 = 0;
     while (i < arr_len) : (i += 1) {
         const elem = c.getPropertyUint32(ctx, params_val, @intCast(i));
+        if (c.isException(elem) != 0) return error.JsException;
         defer c.freeValue(ctx, elem);
         try jsValueToBind(ctx, stmt, i + 1, elem); // SQLite uses 1-based index.
     }
@@ -353,10 +463,13 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         _ = c.throwTypeError(ctx, "exec: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     var sql_len: usize = 0;
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
         throwSqliteErr(ctx, db.handle);
@@ -365,10 +478,12 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     defer db.finish(stmt);
 
     if (argc >= 2) {
-        bindJsParams(ctx, stmt, argv[1]) catch {
+        bindJsParams(ctx, stmt, argv[1]) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
+        if (db.closed) return c.throwTypeError(ctx, "database is closed");
     }
 
     for (0..10_000_000) |_| {
@@ -397,10 +512,13 @@ fn jsRow(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
         _ = c.throwTypeError(ctx, "row: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     var sql_len: usize = 0;
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
         throwSqliteErr(ctx, db.handle);
@@ -409,10 +527,12 @@ fn jsRow(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
     defer db.finish(stmt);
 
     if (argc >= 2) {
-        bindJsParams(ctx, stmt, argv[1]) catch {
+        bindJsParams(ctx, stmt, argv[1]) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
+        if (db.closed) return c.throwTypeError(ctx, "database is closed");
     }
 
     const cols = columnNamesAlloc(ctx, stmt) orelse return c.throwOutOfMemory(ctx); // ◀ FIX-2
@@ -445,10 +565,13 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         _ = c.throwTypeError(ctx, "rows: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     var sql_len: usize = 0;
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
         throwSqliteErr(ctx, db.handle);
@@ -457,10 +580,12 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     defer db.finish(stmt);
 
     if (argc >= 2) {
-        bindJsParams(ctx, stmt, argv[1]) catch {
+        bindJsParams(ctx, stmt, argv[1]) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
+        if (db.closed) return c.throwTypeError(ctx, "database is closed");
     }
 
     const cols = columnNamesAlloc(ctx, stmt) orelse return c.throwOutOfMemory(ctx); // ◀ FIX-2
@@ -502,8 +627,9 @@ fn jsClose(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) 
         return c.JS_EXCEPTION;
     };
 
-    destroyDb(db);
+    db.closed = true;
     c.setOpaque(this_val, null);
+    if (db.active_ops == 0) destroyDb(db);
     return c.JS_UNDEFINED;
 }
 
@@ -541,10 +667,14 @@ fn jsBusyTimeout(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
         _ = c.throwTypeError(ctx, "busyTimeout: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     var ms: i64 = 0;
-    _ = c.toInt64(ctx, &ms, argv[0]);
-    _ = sqlite_c.sqlite3_busy_timeout(db.handle, @intCast(ms));
+    if (c.toInt64(ctx, &ms, argv[0]) != 0) return c.JS_EXCEPTION;
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
+    const clamped: c_int = @intCast(std.math.clamp(ms, 0, std.math.maxInt(c_int)));
+    _ = sqlite_c.sqlite3_busy_timeout(db.handle, clamped);
     return c.JS_UNDEFINED;
 }
 
@@ -560,6 +690,8 @@ fn jsTransaction(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
         _ = c.throwTypeError(ctx, "transaction: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     {
         var err: [*c]u8 = null;
@@ -573,6 +705,11 @@ fn jsTransaction(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
     }
 
     const ret = c.call(ctx, argv[0], this_val, 0, null);
+    if (db.closed) {
+        if (c.isException(ret) != 0) return ret;
+        c.freeValue(ctx, ret);
+        return c.throwTypeError(ctx, "database is closed");
+    }
 
     if (c.isException(ret) != 0) {
         var err: [*c]u8 = null;
@@ -608,10 +745,13 @@ fn jsExecNoArgs(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
         _ = c.throwTypeError(ctx, "execNoArgs: invalid database");
         return c.JS_EXCEPTION;
     };
+    db.enter();
+    defer db.leave();
 
     var sql_len: usize = 0;
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     // B2c FIX: toCStringLen's buffer is already NUL-terminated — the old
     // allocSentinel copy existed only to terminate. Pass through directly.
@@ -637,7 +777,8 @@ fn dbFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
     const ptr = c.getOpaque(val, db_class_id);
     if (ptr != null) {
         const d: *Db = @ptrCast(@alignCast(ptr));
-        destroyDb(d);
+        d.closed = true;
+        if (d.active_ops == 0) destroyDb(d);
     }
 }
 
@@ -697,26 +838,43 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         _ = c.throwTypeError(ctx, "Database.open: URI filenames are not supported");
         return c.JS_EXCEPTION;
     }
-    if (!std.mem.eql(u8, path, ":memory:")) {
-        if (perm.global().checkPath(.read, path) == .denied)
-            return deny.throw(ctx, "Database.open", .read, path);
-        if (perm.global().checkPath(.write, path) == .denied)
-            return deny.throw(ctx, "Database.open", .write, path);
+    const is_memory = std.mem.eql(u8, path, ":memory:");
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const open_path: []const u8 = if (is_memory) path else blk: {
+        const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
+            if (perm.global().checkPath(.read, path) == .denied)
+                return deny.throw(ctx, "Database.open", .read, path);
+            if (perm.global().checkPath(.write, path) == .denied)
+                return deny.throw(ctx, "Database.open", .write, path);
+            throwErr(ctx, @errorName(err));
+            return c.JS_EXCEPTION;
+        };
+        if (perm.global().checkPath(.read, canon) == .denied)
+            return deny.throw(ctx, "Database.open", .read, canon);
+        if (perm.global().checkPath(.write, canon) == .denied)
+            return deny.throw(ctx, "Database.open", .write, canon);
 
         // WAL/-shm siblings are written by SQLite directly, so the containing
         // directory must be writable too, not just the database file.
-        const parent = std.fs.path.dirname(path) orelse ".";
+        const parent = std.fs.path.dirname(canon) orelse "/";
         if (perm.global().checkPath(.write, parent) == .denied)
             return deny.throw(ctx, "Database.open", .write, parent);
-    }
 
-    const path_z = gpa.allocSentinel(u8, path_len, 0) catch return c.throwOutOfMemory(ctx);
+        safe_open.verifyPathNoSymlinks(canon) catch |err| {
+            throwErr(ctx, @errorName(err));
+            return c.JS_EXCEPTION;
+        };
+        break :blk canon;
+    };
+
+    const path_z = gpa.allocSentinel(u8, open_path.len, 0) catch return c.throwOutOfMemory(ctx);
     defer gpa.free(path_z);
-    @memcpy(path_z[0..path_len], path_ptr[0..path_len]);
+    @memcpy(path_z[0..open_path.len], open_path);
 
     var db: ?*sqlite_c.sqlite3 = null;
     const flags = sqlite_c.SQLITE_OPEN_READWRITE | sqlite_c.SQLITE_OPEN_CREATE | sqlite_c.SQLITE_OPEN_EXRESCODE;
-    const rc = sqlite_c.sqlite3_open_v2(path_z.ptr, &db, flags, null);
+    const vfs_name: ?[*:0]const u8 = if (is_memory) null else registerSafeVfs();
+    const rc = sqlite_c.sqlite3_open_v2(path_z.ptr, &db, flags, if (vfs_name) |v| v else null);
     if (rc != sqlite_c.SQLITE_OK) {
         if (db) |d| {
             throwSqliteErr(ctx, d);
@@ -736,7 +894,6 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const obj = c.newObjectClass(ctx, db_class_id);
     c.setOpaque(obj, @ptrCast(wrap));
 
-    const is_memory = std.mem.eql(u8, path, ":memory:");
     if (is_memory) {
         _ = execSimple(db, "PRAGMA temp_store=MEMORY");
     }
@@ -821,4 +978,31 @@ test "sqlite blocks ATTACH DATABASE and VACUUM INTO on :memory:" {
 
     try std.testing.expectError(error.PrepareFailed, wrap.prepare("ATTACH DATABASE '/tmp/ff-should-not-exist.db' AS x"));
     try std.testing.expectError(error.PrepareFailed, wrap.prepare("VACUUM INTO '/tmp/ff-should-not-exist.db'"));
+}
+
+test "ff_safe_vfs opens regular files and rejects symlinks" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = "/tmp/ff_safe_vfs_test";
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon_base = try perm.canonicalizeInput(base, &canon_buf);
+    const db_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/ok.db", .{canon_base}, 0);
+    defer std.testing.allocator.free(db_path);
+    const link_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/link.db", .{canon_base}, 0);
+    defer std.testing.allocator.free(link_path);
+
+    const vfs_name = registerSafeVfs() orelse return error.VfsRegisterFailed;
+    const flags = sqlite_c.SQLITE_OPEN_READWRITE | sqlite_c.SQLITE_OPEN_CREATE | sqlite_c.SQLITE_OPEN_EXRESCODE;
+    var db: ?*sqlite_c.sqlite3 = null;
+    try std.testing.expectEqual(sqlite_c.SQLITE_OK, sqlite_c.sqlite3_open_v2(db_path.ptr, &db, flags, vfs_name));
+    try std.testing.expectEqual(sqlite_c.SQLITE_OK, sqlite_c.sqlite3_close_v2(db));
+
+    try std.Io.Dir.cwd().symLink(io, db_path, link_path, .{});
+    var link_db: ?*sqlite_c.sqlite3 = null;
+    const rc = sqlite_c.sqlite3_open_v2(link_path.ptr, &link_db, flags, vfs_name);
+    if (link_db) |d| _ = sqlite_c.sqlite3_close_v2(d);
+    try std.testing.expect(rc != sqlite_c.SQLITE_OK);
 }

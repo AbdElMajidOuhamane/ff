@@ -1,6 +1,9 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sqlite_c = @import("sqlite_c");
+const perm = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
+const sqlite_api = @import("sqlite.zig");
 
 // ── TigerStyle Compile-Time Limits ───────────────────────────────────────
 
@@ -240,6 +243,15 @@ pub const QueueStore = struct {
     closed: bool = false,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions) !QueueStore {
+        return openImpl(allocator, path, opts, false);
+    }
+
+    /// Open a pre-canonicalized absolute path without re-resolving symlinks.
+    pub fn openCanon(allocator: std.mem.Allocator, canon_path: []const u8, opts: OpenOptions) !QueueStore {
+        return openImpl(allocator, canon_path, opts, true);
+    }
+
+    fn openImpl(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions, already_canon: bool) !QueueStore {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
         if (opts.default_max_retries > MAX_RETRIES_HARD) return error.InvalidOptions;
         if (opts.base_backoff_ms < 1 or opts.base_backoff_ms > MAX_BASE_BACKOFF_MS) return error.InvalidOptions;
@@ -247,13 +259,26 @@ pub const QueueStore = struct {
         if (opts.visibility_timeout_ms < MIN_VISIBILITY_TIMEOUT_MS or opts.visibility_timeout_ms > MAX_VISIBILITY_TIMEOUT_MS) return error.InvalidOptions;
         if (opts.poll_interval_ms < MIN_POLL_INTERVAL_MS or opts.poll_interval_ms > MAX_POLL_INTERVAL_MS) return error.InvalidOptions;
 
-        const path_z = try allocator.allocSentinel(u8, path.len, 0);
+        const is_memory = std.mem.eql(u8, path, ":memory:");
+        var canon_buf: [perm.max_path]u8 = undefined;
+        const open_path: []const u8 = if (is_memory) path else blk: {
+            const canon = if (already_canon)
+                path
+            else
+                perm.canonicalizeInput(path, &canon_buf) catch return error.OpenFailed;
+            if (canon.len == 0 or canon[0] != '/') return error.InvalidPath;
+            safe_open.verifyPathNoSymlinks(canon) catch return error.OpenFailed;
+            break :blk canon;
+        };
+
+        const path_z = try allocator.allocSentinel(u8, open_path.len, 0);
         defer allocator.free(path_z);
-        @memcpy(path_z, path);
+        @memcpy(path_z, open_path);
 
         var db_opt: ?*sqlite_c.sqlite3 = null;
         const flags = sqlite_c.SQLITE_OPEN_READWRITE | sqlite_c.SQLITE_OPEN_CREATE | sqlite_c.SQLITE_OPEN_EXRESCODE;
-        if (sqlite_c.sqlite3_open_v2(path_z.ptr, &db_opt, flags, null) != sqlite_c.SQLITE_OK) {
+        const vfs_name: ?[*:0]const u8 = if (is_memory) null else sqlite_api.registerSafeVfs();
+        if (sqlite_c.sqlite3_open_v2(path_z.ptr, &db_opt, flags, if (vfs_name) |v| v else null) != sqlite_c.SQLITE_OK) {
             if (db_opt) |d| _ = sqlite_c.sqlite3_close_v2(d);
             return error.OpenFailed;
         }
@@ -958,4 +983,26 @@ test "queue_store: empty payload bind and FailingAllocator cleanup" {
             }
         } else |_| {}
     }
+}
+
+test "queue_store: openCanon rejects symlink without re-resolving" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = "/tmp/ff_queue_canon_symlink_test";
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    var canon_base_buf: [perm.max_path]u8 = undefined;
+    const canon_base = try perm.canonicalizeInput(base, &canon_base_buf);
+    const target_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/target.qdb", .{canon_base});
+    defer std.testing.allocator.free(target_path);
+    const link_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/link.qdb", .{canon_base});
+    defer std.testing.allocator.free(link_path);
+
+    {
+        var real_store = try QueueStore.openCanon(std.testing.allocator, target_path, .{});
+        real_store.close();
+    }
+    try std.Io.Dir.cwd().symLink(io, target_path, link_path, .{});
+    try std.testing.expectError(error.OpenFailed, QueueStore.openCanon(std.testing.allocator, link_path, .{}));
 }

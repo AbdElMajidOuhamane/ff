@@ -354,29 +354,48 @@ pub const SimDisk = struct {
     }
 };
 
+const safe_open = @import("../security/safe_open.zig");
+const perm = @import("../security/permissions.zig");
+
 const FileBackend = struct {
+    dir_fd: std.posix.fd_t,
     fd: std.posix.fd_t,
-    path_z: [:0]u8,
-    tmp_path_z: [:0]u8,
+    leaf_z: [:0]u8,
+    tmp_leaf_z: [:0]u8,
 
     fn open(allocator: std.mem.Allocator, path: []const u8) !FileBackend {
-        const path_z = try allocator.allocSentinel(u8, path.len, 0);
-        errdefer allocator.free(path_z);
-        @memcpy(path_z, path);
+        var canon_buf: [perm.max_path]u8 = undefined;
+        const canon = perm.canonicalizeInput(path, &canon_buf) catch return error.OpenFailed;
+        return openCanon(allocator, canon);
+    }
 
-        const tmp_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp", .{path}, 0);
-        errdefer allocator.free(tmp_path_z);
+    /// Open a pre-canonicalized absolute path without re-resolving symlinks.
+    fn openCanon(allocator: std.mem.Allocator, canon: []const u8) !FileBackend {
+        if (canon.len == 0 or canon[0] != '/') return error.InvalidPath;
+        var parent = safe_open.openParentDirPinned(canon) catch return error.OpenFailed;
+        errdefer parent.close();
 
-        const flags: std.c.O = .{
+        const leaf = parent.leaf();
+        if (leaf.len + 4 > safe_open.MAX_COMPONENT_LEN) return error.NameTooLong;
+
+        const leaf_z = try allocator.allocSentinel(u8, leaf.len, 0);
+        errdefer allocator.free(leaf_z);
+        @memcpy(leaf_z, leaf);
+
+        const tmp_leaf_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp", .{leaf}, 0);
+        errdefer allocator.free(tmp_leaf_z);
+
+        const fd = try openatRetry(parent.dir_fd, leaf_z.ptr, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
+            .NOFOLLOW = true,
             .CLOEXEC = true,
-        };
-        const fd = try openRetry(path_z.ptr, flags, 0o600);
+        }, 0o600);
         return .{
+            .dir_fd = parent.dir_fd,
             .fd = fd,
-            .path_z = path_z,
-            .tmp_path_z = tmp_path_z,
+            .leaf_z = leaf_z,
+            .tmp_leaf_z = tmp_leaf_z,
         };
     }
 
@@ -385,8 +404,12 @@ const FileBackend = struct {
             _ = std.c.close(self.fd);
             self.fd = -1;
         }
-        allocator.free(self.path_z);
-        allocator.free(self.tmp_path_z);
+        if (self.dir_fd >= 0) {
+            _ = std.c.close(self.dir_fd);
+            self.dir_fd = -1;
+        }
+        allocator.free(self.leaf_z);
+        allocator.free(self.tmp_leaf_z);
     }
 
     fn fileSize(self: *const FileBackend) !u64 {
@@ -446,28 +469,28 @@ const FileBackend = struct {
         return error.IoFailed;
     }
 
-    fn openRetry(path: [*:0]const u8, flags: std.c.O, mode: std.c.mode_t) !std.posix.fd_t {
+    fn openatRetry(dir_fd: std.posix.fd_t, leaf: [*:0]const u8, flags: std.posix.O, mode: std.posix.mode_t) !std.posix.fd_t {
         for (0..64) |_| {
-            const rc = std.c.open(path, flags, mode);
-            if (rc >= 0) return rc;
-            if (std.posix.errno(rc) == .INTR) continue;
-            return error.OpenFailed;
+            return std.posix.openatZ(dir_fd, leaf, flags, mode) catch |err| switch (err) {
+                error.SymLinkLoop => return error.OpenFailed,
+                else => return error.OpenFailed,
+            };
         }
         return error.OpenFailed;
     }
 
     fn replaceViaTemp(self: *FileBackend, data: []const u8, sync_mode: SyncMode) !void {
-        _ = std.c.unlink(self.tmp_path_z.ptr);
-        const flags: std.c.O = .{
+        _ = std.c.unlinkat(self.dir_fd, self.tmp_leaf_z.ptr, 0);
+        const tmp_fd = try openatRetry(self.dir_fd, self.tmp_leaf_z.ptr, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
             .TRUNC = true,
+            .NOFOLLOW = true,
             .CLOEXEC = true,
-        };
-        const tmp_fd = try openRetry(self.tmp_path_z.ptr, flags, 0o600);
+        }, 0o600);
         errdefer {
             _ = std.c.close(tmp_fd);
-            _ = std.c.unlink(self.tmp_path_z.ptr);
+            _ = std.c.unlinkat(self.dir_fd, self.tmp_leaf_z.ptr, 0);
         }
         try writeAt(tmp_fd, 0, data);
         if (sync_mode == .full) {
@@ -475,14 +498,15 @@ const FileBackend = struct {
         }
         _ = std.c.close(tmp_fd);
 
-        if (std.c.rename(self.tmp_path_z.ptr, self.path_z.ptr) != 0) {
-            _ = std.c.unlink(self.tmp_path_z.ptr);
+        if (std.c.renameat(self.dir_fd, self.tmp_leaf_z.ptr, self.dir_fd, self.leaf_z.ptr) != 0) {
+            _ = std.c.unlinkat(self.dir_fd, self.tmp_leaf_z.ptr, 0);
             return error.IoFailed;
         }
         _ = std.c.close(self.fd);
-        self.fd = try openRetry(self.path_z.ptr, .{
+        self.fd = try openatRetry(self.dir_fd, self.leaf_z.ptr, .{
             .ACCMODE = .RDWR,
             .CREAT = true,
+            .NOFOLLOW = true,
             .CLOEXEC = true,
         }, 0o600);
     }
@@ -548,9 +572,21 @@ pub const KvStore = struct {
     }
 
     pub fn openFileAt(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions, now_ms: i64) !KvStore {
+        return openFileImpl(allocator, path, opts, now_ms, false);
+    }
+
+    /// Open a pre-canonicalized absolute path without re-resolving symlinks.
+    pub fn openFileCanonAt(allocator: std.mem.Allocator, canon_path: []const u8, opts: OpenOptions, now_ms: i64) !KvStore {
+        return openFileImpl(allocator, canon_path, opts, now_ms, true);
+    }
+
+    fn openFileImpl(allocator: std.mem.Allocator, path: []const u8, opts: OpenOptions, now_ms: i64, already_canon: bool) !KvStore {
         if (opts.max_entries == 0 or opts.max_entries > MAX_ENTRIES_HARD) return error.InvalidOptions;
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
-        const fb = try FileBackend.open(allocator, path);
+        const fb = if (already_canon)
+            try FileBackend.openCanon(allocator, path)
+        else
+            try FileBackend.open(allocator, path);
         var store = KvStore{
             .allocator = allocator,
             .backend = .{ .file = fb },
@@ -1757,4 +1793,27 @@ test "kv_store: WAL replay of delete, batch, and SimDisk compact" {
             KvStore.freeListItems(fa, items);
         } else |_| {}
     }
+}
+
+test "kv_store: openFileCanonAt rejects symlink without re-resolving" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = "/tmp/ff_kv_canon_symlink_test";
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    var canon_base_buf: [perm.max_path]u8 = undefined;
+    const canon_base = try perm.canonicalizeInput(base, &canon_base_buf);
+    const target_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/target.kv", .{canon_base});
+    defer std.testing.allocator.free(target_path);
+    const link_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/link.kv", .{canon_base});
+    defer std.testing.allocator.free(link_path);
+
+    {
+        var real_store = try KvStore.openFileCanonAt(std.testing.allocator, target_path, .{}, 100);
+        defer real_store.deinit();
+        _ = try real_store.setAt("k", "v", .string, 0, 100);
+    }
+    try std.Io.Dir.cwd().symLink(io, target_path, link_path, .{});
+    try std.testing.expectError(error.OpenFailed, KvStore.openFileCanonAt(std.testing.allocator, link_path, .{}, 100));
 }

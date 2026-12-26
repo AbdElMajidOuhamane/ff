@@ -3,10 +3,51 @@
 //! fails immediately with `error.SymLinkLoop` (`ELOOP`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const perm = @import("permissions.zig");
 
 pub const MAX_COMPONENTS: usize = 256;
 pub const MAX_COMPONENT_LEN: usize = 255;
+pub const MAX_RM_DEPTH: usize = 64;
+pub const MAX_GLOB_DEPTH: usize = 64;
+pub const MAX_DIR_ENTRIES: usize = 1_000_000;
+
+pub const PinnedParent = struct {
+    dir_fd: std.posix.fd_t,
+    leaf_buf: [MAX_COMPONENT_LEN + 1]u8,
+    leaf_len: usize,
+
+    pub fn leaf(self: *const PinnedParent) []const u8 {
+        return self.leaf_buf[0..self.leaf_len];
+    }
+
+    pub fn leafZ(self: *const PinnedParent) [*:0]const u8 {
+        return @ptrCast(self.leaf_buf[0..self.leaf_len :0]);
+    }
+
+    pub fn close(self: *PinnedParent) void {
+        if (self.dir_fd >= 0) {
+            closeFd(self.dir_fd);
+            self.dir_fd = -1;
+        }
+    }
+};
+
+fn errnoToFsError(e: std.posix.E) anyerror {
+    return switch (e) {
+        .ACCES, .PERM => error.AccessDenied,
+        .EXIST => error.PathAlreadyExists,
+        .NOENT => error.FileNotFound,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .LOOP => error.SymLinkLoop,
+        .NAMETOOLONG => error.NameTooLong,
+        .NOTEMPTY => error.DirNotEmpty,
+        .NOSPC => error.NoSpaceLeft,
+        .ROFS => error.ReadOnlyFileSystem,
+        else => error.Unexpected,
+    };
+}
 
 fn openRootDir() !std.posix.fd_t {
     return std.posix.openatZ(
@@ -96,11 +137,363 @@ pub fn openPinnedWrite(canon_path: []const u8) !std.posix.fd_t {
     return openPinnedImpl(canon_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o666);
 }
 
-/// Canonicalize `path` and read its contents via `openPinnedRead` up to `max_bytes`.
-pub fn readFilePinned(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
-    var canon_buf: [perm.max_path]u8 = undefined;
-    const canon = try perm.canonicalizeInput(path, &canon_buf);
-    const fd = try openPinnedRead(canon);
+/// Open the parent directory of `canon_path` using `O_NOFOLLOW` at every hop,
+/// returning the pinned parent fd and the validated final path component.
+pub fn openParentDirPinned(canon_path: []const u8) !PinnedParent {
+    try validateCanonPath(canon_path);
+
+    var dir_fd = try openRootDir();
+    var rest = canon_path[1..];
+    var parent: PinnedParent = .{
+        .dir_fd = -1,
+        .leaf_buf = undefined,
+        .leaf_len = 0,
+    };
+
+    while (rest.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+        const is_last = slash == null;
+        if (is_last) {
+            @memcpy(parent.leaf_buf[0..comp.len], comp);
+            parent.leaf_buf[comp.len] = 0;
+            parent.leaf_len = comp.len;
+            parent.dir_fd = dir_fd;
+            return parent;
+        }
+
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+
+        const next_fd = std.posix.openatZ(
+            dir_fd,
+            zname,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        ) catch |err| {
+            closeFd(dir_fd);
+            return err;
+        };
+        closeFd(dir_fd);
+        dir_fd = next_fd;
+        rest = rest[slash.? + 1 ..];
+    }
+
+    closeFd(dir_fd);
+    return error.InvalidPath;
+}
+
+/// Open a directory at `canon_path` using `O_NOFOLLOW` on every component.
+pub fn openPinnedDir(canon_path: []const u8) !std.posix.fd_t {
+    if (std.mem.eql(u8, canon_path, "/")) return openRootDir();
+    return openPinnedImpl(
+        canon_path,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+}
+
+const LeafStat = enum {
+    missing,
+    symlink,
+    non_symlink,
+    loop,
+};
+
+fn statLeafNoFollow(dir_fd: std.posix.fd_t, leaf: [*:0]const u8) LeafStat {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        const rc = linux.statx(
+            dir_fd,
+            leaf,
+            linux.AT.NO_AUTOMOUNT | linux.AT.SYMLINK_NOFOLLOW,
+            .{ .TYPE = true },
+            &stx,
+        );
+        return switch (linux.errno(rc)) {
+            .SUCCESS => if ((stx.mode & linux.S.IFMT) == linux.S.IFLNK) .symlink else .non_symlink,
+            .LOOP => .loop,
+            else => .missing,
+        };
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstatat(dir_fd, leaf, &st, std.c.AT.SYMLINK_NOFOLLOW);
+        if (rc == 0) {
+            return if ((st.mode & std.c.S.IFMT) == std.c.S.IFLNK) .symlink else .non_symlink;
+        }
+        return if (std.posix.errno(rc) == .LOOP) .loop else .missing;
+    }
+}
+
+/// Verify that every existing parent component and leaf of `canon_path` is not a symlink.
+/// Non-existent leaves are allowed (for CREATE operations).
+pub fn verifyPathNoSymlinks(canon_path: []const u8) !void {
+    if (std.mem.eql(u8, canon_path, "/")) return;
+    var parent = try openParentDirPinned(canon_path);
+    defer parent.close();
+    switch (statLeafNoFollow(parent.dir_fd, parent.leafZ())) {
+        .symlink, .loop => return error.SymLinkLoop,
+        .non_symlink, .missing => {},
+    }
+}
+
+/// Check existence of `canon_path` without following symlinks on any component.
+pub fn existsCanon(canon_path: []const u8) bool {
+    if (std.mem.eql(u8, canon_path, "/")) return true;
+    var parent = openParentDirPinned(canon_path) catch return false;
+    defer parent.close();
+    return switch (statLeafNoFollow(parent.dir_fd, parent.leafZ())) {
+        .symlink, .non_symlink => true,
+        .missing, .loop => false,
+    };
+}
+
+/// Create directory at `canon_path` using pinned `mkdirat` / `O_NOFOLLOW` walks.
+pub fn mkdirCanon(canon_path: []const u8, recursive: bool) !void {
+    if (std.mem.eql(u8, canon_path, "/")) {
+        if (recursive) return;
+        return error.PathAlreadyExists;
+    }
+    if (!recursive) {
+        var parent = try openParentDirPinned(canon_path);
+        defer parent.close();
+        const rc = std.c.mkdirat(parent.dir_fd, parent.leafZ(), 0o777);
+        if (rc != 0) return errnoToFsError(std.posix.errno(rc));
+        return;
+    }
+
+    try validateCanonPath(canon_path);
+    var dir_fd = try openRootDir();
+    defer closeFd(dir_fd);
+
+    var rest = canon_path[1..];
+    var steps: usize = 0;
+    while (rest.len > 0) : (steps += 1) {
+        if (steps >= MAX_COMPONENTS) return error.NameTooLong;
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+
+        const next_fd = std.posix.openatZ(
+            dir_fd,
+            zname,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        ) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                const rc = std.c.mkdirat(dir_fd, zname, 0o777);
+                if (rc != 0) {
+                    const e = std.posix.errno(rc);
+                    if (e != .EXIST) return errnoToFsError(e);
+                }
+                break :blk try std.posix.openatZ(
+                    dir_fd,
+                    zname,
+                    .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+                    0,
+                );
+            },
+            else => return err,
+        };
+        closeFd(dir_fd);
+        dir_fd = next_fd;
+
+        if (slash) |idx| {
+            rest = rest[idx + 1 ..];
+        } else break;
+    }
+}
+
+fn deleteDirContentsPinned(dir_fd: std.posix.fd_t, depth: usize) !void {
+    if (depth >= MAX_RM_DEPTH) return error.NameTooLong;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.Io.Dir{ .handle = dir_fd };
+
+    // Snapshot names first so unlinking never mutates an active directory cursor.
+    var entries: std.ArrayListUnmanaged(struct { name: [:0]u8, is_dir: bool }) = .empty;
+    defer {
+        for (entries.items) |it| std.heap.smp_allocator.free(it.name);
+        entries.deinit(std.heap.smp_allocator);
+    }
+
+    var iter = dir.iterate();
+    var count: usize = 0;
+    while (try iter.next(io)) |entry| {
+        count += 1;
+        if (count > MAX_DIR_ENTRIES) return error.Unexpected;
+        const name_z = try std.heap.smp_allocator.dupeSentinel(u8, entry.name, 0);
+        errdefer std.heap.smp_allocator.free(name_z);
+        try entries.append(std.heap.smp_allocator, .{
+            .name = name_z,
+            .is_dir = entry.kind == .directory,
+        });
+    }
+
+    for (entries.items) |it| {
+        if (!it.is_dir) {
+            const rc = std.c.unlinkat(dir_fd, it.name.ptr, 0);
+            if (rc == 0) continue;
+            const e = std.posix.errno(rc);
+            if (e != .ISDIR and e != .PERM) return errnoToFsError(e);
+        }
+        const child_fd = try std.posix.openatZ(
+            dir_fd,
+            it.name.ptr,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        );
+        {
+            defer closeFd(child_fd);
+            try deleteDirContentsPinned(child_fd, depth + 1);
+        }
+        const rm_rc = std.c.unlinkat(dir_fd, it.name.ptr, std.c.AT.REMOVEDIR);
+        if (rm_rc != 0) return errnoToFsError(std.posix.errno(rm_rc));
+    }
+}
+
+/// Remove a file, symlink, or directory at `canon_path` using pinned `unlinkat`.
+pub fn rmCanon(canon_path: []const u8, recursive: bool) !void {
+    if (std.mem.eql(u8, canon_path, "/")) return error.AccessDenied;
+    var parent = try openParentDirPinned(canon_path);
+    defer parent.close();
+
+    const rc = std.c.unlinkat(parent.dir_fd, parent.leafZ(), 0);
+    if (rc == 0) return;
+    const e = std.posix.errno(rc);
+    if (e != .ISDIR and e != .PERM) return errnoToFsError(e);
+
+    if (!recursive) {
+        const rm_rc = std.c.unlinkat(parent.dir_fd, parent.leafZ(), std.c.AT.REMOVEDIR);
+        if (rm_rc != 0) return errnoToFsError(std.posix.errno(rm_rc));
+        return;
+    }
+
+    const child_fd = try std.posix.openatZ(
+        parent.dir_fd,
+        parent.leafZ(),
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+    {
+        defer closeFd(child_fd);
+        try deleteDirContentsPinned(child_fd, 0);
+    }
+    const rm_rc = std.c.unlinkat(parent.dir_fd, parent.leafZ(), std.c.AT.REMOVEDIR);
+    if (rm_rc != 0) return errnoToFsError(std.posix.errno(rm_rc));
+}
+
+/// Read directory entry names at `canon_path` using an `O_NOFOLLOW` pinned fd.
+pub fn readdirCanon(alloc: std.mem.Allocator, canon_path: []const u8) ![][:0]u8 {
+    const dir_fd = try openPinnedDir(canon_path);
+    defer closeFd(dir_fd);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.Io.Dir{ .handle = dir_fd };
+
+    var names: std.ArrayListUnmanaged([:0]u8) = .empty;
+    errdefer {
+        for (names.items) |n| alloc.free(n);
+        names.deinit(alloc);
+    }
+
+    var iter = dir.iterate();
+    var count: usize = 0;
+    while (iter.next(io) catch |err| return err) |entry| {
+        count += 1;
+        if (count > MAX_DIR_ENTRIES) break;
+        const name = try alloc.dupeSentinel(u8, entry.name, 0);
+        names.append(alloc, name) catch |err| {
+            alloc.free(name);
+            return err;
+        };
+    }
+    return names.toOwnedSlice(alloc);
+}
+
+fn globWalkPinned(
+    alloc: std.mem.Allocator,
+    dir_fd: std.posix.fd_t,
+    prefix: []const u8,
+    pattern: []const u8,
+    max_results: usize,
+    match_fn: *const fn ([]const u8, []const u8) bool,
+    out: *std.ArrayListUnmanaged([]u8),
+    depth: usize,
+) !void {
+    if (depth >= MAX_GLOB_DEPTH) return;
+    if (out.items.len >= max_results) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.Io.Dir{ .handle = dir_fd };
+
+    var iter = dir.iterate();
+    var count: usize = 0;
+    while (iter.next(io) catch null) |entry| {
+        count += 1;
+        if (count > MAX_DIR_ENTRIES) break;
+        if (out.items.len >= max_results) break;
+        if (entry.kind == .sym_link) continue;
+
+        const rel = if (prefix.len == 0)
+            try alloc.dupe(u8, entry.name)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, entry.name });
+        defer alloc.free(rel);
+
+        if (entry.kind == .directory) {
+            var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+            if (entry.name.len == 0 or entry.name.len > MAX_COMPONENT_LEN) continue;
+            @memcpy(zbuf[0..entry.name.len], entry.name);
+            zbuf[entry.name.len] = 0;
+            const zname: [*:0]const u8 = @ptrCast(zbuf[0..entry.name.len :0]);
+            const child_fd = std.posix.openatZ(
+                dir_fd,
+                zname,
+                .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+                0,
+            ) catch continue;
+            defer closeFd(child_fd);
+            try globWalkPinned(alloc, child_fd, rel, pattern, max_results, match_fn, out, depth + 1);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        if (match_fn(pattern, rel)) {
+            const copy = try alloc.dupe(u8, rel);
+            errdefer alloc.free(copy);
+            try out.append(alloc, copy);
+        }
+    }
+}
+
+/// Walk `root_canon` using `O_NOFOLLOW` pinned directory fds and return matching relative file paths.
+pub fn globCanon(
+    alloc: std.mem.Allocator,
+    root_canon: []const u8,
+    pattern: []const u8,
+    max_results: usize,
+    match_fn: *const fn ([]const u8, []const u8) bool,
+) ![][]u8 {
+    const dir_fd = try openPinnedDir(root_canon);
+    defer closeFd(dir_fd);
+
+    var out: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (out.items) |it| alloc.free(it);
+        out.deinit(alloc);
+    }
+    try globWalkPinned(alloc, dir_fd, "", pattern, max_results, match_fn, &out, 0);
+    return out.toOwnedSlice(alloc);
+}
+
+/// Open `canon_path` (must already be canonicalized and checked against policy)
+/// via `openPinnedRead` and read up to `max_bytes`.
+pub fn readFileCanon(alloc: std.mem.Allocator, canon_path: []const u8, max_bytes: usize) ![]u8 {
+    const fd = try openPinnedRead(canon_path);
     defer closeFd(fd);
 
     var out: std.ArrayList(u8) = .empty;
@@ -115,11 +508,10 @@ pub fn readFilePinned(alloc: std.mem.Allocator, path: []const u8, max_bytes: usi
     return out.toOwnedSlice(alloc);
 }
 
-/// Canonicalize `path` and write `data` via `openPinnedWrite`.
-pub fn writeFilePinned(path: []const u8, data: []const u8) !void {
-    var canon_buf: [perm.max_path]u8 = undefined;
-    const canon = try perm.canonicalizeInput(path, &canon_buf);
-    const fd = try openPinnedWrite(canon);
+/// Open `canon_path` (must already be canonicalized and checked against policy)
+/// via `openPinnedWrite` and write all of `data`.
+pub fn writeFileCanon(canon_path: []const u8, data: []const u8) !void {
+    const fd = try openPinnedWrite(canon_path);
     defer closeFd(fd);
 
     var written: usize = 0;
@@ -134,6 +526,20 @@ pub fn writeFilePinned(path: []const u8, data: []const u8) !void {
     }
 }
 
+/// Canonicalize `path` and read its contents via `openPinnedRead` up to `max_bytes`.
+pub fn readFilePinned(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = try perm.canonicalizeInput(path, &canon_buf);
+    return readFileCanon(alloc, canon, max_bytes);
+}
+
+/// Canonicalize `path` and write `data` via `openPinnedWrite`.
+pub fn writeFilePinned(path: []const u8, data: []const u8) !void {
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = try perm.canonicalizeInput(path, &canon_buf);
+    return writeFileCanon(canon, data);
+}
+
 test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const base = "/tmp/ff_safe_open_test";
@@ -146,6 +552,13 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     const got = try readFilePinned(std.testing.allocator, file_path, 1024);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("pinned-hello", got);
+
+    var canon_file_buf: [perm.max_path]u8 = undefined;
+    const canon_file = try perm.canonicalizeInput(file_path, &canon_file_buf);
+    try writeFileCanon(canon_file, "canon-hello");
+    const got_canon = try readFileCanon(std.testing.allocator, canon_file, 1024);
+    defer std.testing.allocator.free(got_canon);
+    try std.testing.expectEqualStrings("canon-hello", got_canon);
 
     try std.testing.expectError(error.FileTooBig, readFilePinned(std.testing.allocator, file_path, 4));
     try std.testing.expectError(error.InvalidPath, openPinnedRead("relative/path"));
@@ -162,4 +575,49 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     try std.testing.expectError(error.SymLinkLoop, openPinnedWrite(link_canon));
     try std.testing.expectError(error.NotDir, openPinnedRead("/tmp/ff_no_such_dir_xyz/file"));
     try std.testing.expectError(error.InvalidPath, openPinnedRead("/"));
+
+    // Verify pinned directory operations: mkdirCanon, existsCanon, readdirCanon, globCanon, rmCanon, verifyPathNoSymlinks
+    const nested = try std.fmt.allocPrint(std.testing.allocator, "{s}/a/b/c", .{canon_base});
+    defer std.testing.allocator.free(nested);
+    try mkdirCanon(nested, true);
+    try std.testing.expect(existsCanon(nested));
+
+    const leaf_file = try std.fmt.allocPrint(std.testing.allocator, "{s}/a/b/c/hit.txt", .{canon_base});
+    defer std.testing.allocator.free(leaf_file);
+    try writeFileCanon(leaf_file, "ok");
+    try verifyPathNoSymlinks(leaf_file);
+    try std.testing.expectError(error.SymLinkLoop, verifyPathNoSymlinks(link_canon));
+
+    const names = try readdirCanon(std.testing.allocator, nested);
+    defer {
+        for (names) |n| std.testing.allocator.free(n);
+        std.testing.allocator.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("hit.txt", names[0]);
+
+    const match_all = struct {
+        fn f(_: []const u8, p: []const u8) bool {
+            return std.mem.endsWith(u8, p, ".txt");
+        }
+    }.f;
+    const matches = try globCanon(std.testing.allocator, canon_base, "*.txt", 16, match_all);
+    defer {
+        for (matches) |m| std.testing.allocator.free(m);
+        std.testing.allocator.free(matches);
+    }
+    try std.testing.expect(matches.len >= 2);
+
+    const rm_root = try std.fmt.allocPrint(std.testing.allocator, "{s}/a", .{canon_base});
+    defer std.testing.allocator.free(rm_root);
+    try rmCanon(rm_root, true);
+    try std.testing.expect(!existsCanon(rm_root));
+
+    // canonicalizeInputNoFollowLeaf + rmCanon must unlink the symlink, not its target.
+    var nofollow_buf: [perm.max_path]u8 = undefined;
+    const link_nf = try perm.canonicalizeInputNoFollowLeaf(base ++ "/link.txt", &nofollow_buf);
+    try std.testing.expectEqualStrings(link_canon, link_nf);
+    try rmCanon(link_nf, false);
+    try std.testing.expect(!existsCanon(link_canon));
+    try std.testing.expect(existsCanon(canon_file));
 }

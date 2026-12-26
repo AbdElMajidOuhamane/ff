@@ -17,7 +17,7 @@ pub const Kind = enum { read, write, net, env, run, ffi };
 pub const Decision = enum { allowed, denied };
 
 const PathScope = struct { path: []const u8 };
-const NetScope = struct { host: []const u8, port: ?u16 = null, wildcard: bool = false };
+pub const NetScope = struct { host: []const u8, port: ?u16 = null, wildcard: bool = false };
 const NameScope = struct { name: []const u8 };
 
 const PathRule = union(enum) { denied, all, scoped: []const PathScope };
@@ -151,6 +151,38 @@ pub const Config = struct {
                 return .denied;
             },
         }
+    }
+
+    pub fn checkPathCanon(self: *const Config, kind: Kind, canon: []const u8) Decision {
+        if (canon.len == 0 or canon.len >= max_path) return .denied;
+        if (canon[0] != '/') return .denied;
+        if (std.mem.indexOfScalar(u8, canon, 0) != null) return .denied;
+
+        const d_scopes = switch (kind) {
+            .read => self.deny_read_paths,
+            .write => self.deny_write_paths,
+            else => null,
+        };
+        if (d_scopes) |scopes| {
+            for (scopes) |scope| {
+                if (isWithin(scope.path, canon)) return .denied;
+            }
+        }
+        const rule = switch (kind) {
+            .read => self.read,
+            .write => self.write,
+            else => return .denied,
+        };
+        return switch (rule) {
+            .denied => .denied,
+            .all => .allowed,
+            .scoped => |scopes| blk: {
+                for (scopes) |scope| {
+                    if (isWithin(scope.path, canon)) break :blk .allowed;
+                }
+                break :blk .denied;
+            },
+        };
     }
 
     pub fn checkNet(self: *const Config, host_in: []const u8, port: u16) Decision {
@@ -1047,6 +1079,17 @@ fn isTrustedBinDir(canon_path: []const u8) bool {
 }
 
 pub fn canonicalizeInput(path: []const u8, out: []u8) ![]const u8 {
+    return canonicalizeInputEx(path, out, true);
+}
+
+/// Canonicalize parent directory components while preserving a final symlink
+/// leaf (unless a trailing slash forces resolution). Used by unlink/rm so
+/// `fs.rm(symlink)` deletes the symlink instead of its target.
+pub fn canonicalizeInputNoFollowLeaf(path: []const u8, out: []u8) ![]const u8 {
+    return canonicalizeInputEx(path, out, false);
+}
+
+fn canonicalizeInputEx(path: []const u8, out: []u8, follow_final_symlink: bool) ![]const u8 {
     if (path.len == 0 or out.len < max_path) return error.InvalidPath;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
 
@@ -1101,6 +1144,10 @@ pub fn canonicalizeInput(path: []const u8, out: []u8) ![]const u8 {
         if (cur_len + comp.len >= cur_buf.len) return error.PathTooLong;
         @memcpy(cur_buf[cur_len..][0..comp.len], comp);
         cur_len += comp.len;
+
+        const is_final_leaf = (w_pos == w_end);
+        const should_follow = follow_final_symlink or !is_final_leaf;
+        if (!should_follow) continue;
 
         if (std.Io.Dir.cwd().readLink(getIo(), cur_buf[0..cur_len], &link_buf)) |target_len| {
             hops += 1;

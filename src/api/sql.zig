@@ -348,7 +348,7 @@ fn configureTls(cfg: *const pg.Config) !void {
         canon,
     )) return;
 
-    const pem = safe_open.readFilePinned(gpa, canon, 512 * 1024) catch
+    const pem = safe_open.readFileCanon(gpa, canon, 512 * 1024) catch
         return error.SslRootCertUnreadable;
     defer gpa.free(pem);
     _ = try tls_client.loadAnchorsFromPem(pem);
