@@ -126,7 +126,7 @@ Rules:
 - `exec` and `execSync` always run `/bin/sh -c`. They need `/bin/sh` in scope,
   and granting `/bin/sh` permits any command string. `spawn` checks only
   `argv[0]`, so spawning a shell has the same effect.
-- `options.cwd` is **always** validated against `--allow-read` (under both bare and scoped `--allow-run`). Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` also filter inherited parent environment variables to `PATH` + `--allow-env` keys when `--allow-env` is scoped, and block explicit `env` keys that fail `--allow-env` or match the dangerous
+- `options.cwd` is **always** validated against `--allow-read` (under both bare and scoped `--allow-run`). Under scoped `--allow-run`, `spawn`, `exec`, and `execSync` also filter inherited parent environment variables (always excluding dangerous loader/toolchain keys even under bare `--allow-env`, and keeping only `PATH` + `--allow-env` keys when `--allow-env` is scoped), and block explicit `env` keys that fail `--allow-env` or match the dangerous
   loader/toolchain blocklist (`PATH`, `LD_*`, `DYLD_*`, `BASH_FUNC_*`, `GIT_*`,
   `PYTHON*`, `PERL5*`, `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `JAVA_TOOL_OPTIONS`,
   `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `OPENSSL_CONF`, `OPENSSL_ENGINES`,
@@ -263,20 +263,10 @@ runtime APIs. They are not gated by these flags.
 
 Permission flags alone are an **in-process policy layer, not an OS sandbox**.
 
-- `fs.readFile`, `fs.writeFile`, `Response.file`, `http.serve` TLS cert/key
-  loads, `tls` CA bundle loads, and Postgres `sslrootcert` reads are pinned
-  through `safe_open` (`O_NOFOLLOW` descriptor walks), and `http.serve` caches
-  validated PEM bytes in memory (`addCaPem`) so later outbound TLS setup never
-  re-opens a saved path.
-- `fs.*Async()` and `new Worker()` canonicalize relative paths at submission
-  time so a subsequent `process.chdir()` cannot redirect the operation outside
-  the checked scope.
-- Residual symlink-swap TOCTOU remains on path-based directory operations
-  (`fs.exists`/`mkdir`/`rm`/`readdir`/`glob`) and third-party database opens
-  (`Database.open`, `KV.open`, `Queue.open`) when another process mutates the
-  filesystem concurrently.
-- `run` and `ffi` are trust-equivalent to full access; native code and child
-  processes are not confined unless OS sandboxing is enabled.
+- All `fs` operations (`readFile`, `writeFile`, `exists`, `mkdir`, `rm`, `readdir`, `glob`, and `*Async`), `KV.open`/`compact`, `Response.file`, `http.serve` TLS cert/key loads, `tls` CA bundle loads, and Postgres `sslrootcert` reads are pinned through `safe_open` (`O_NOFOLLOW` descriptor walks and `*at` syscalls). `http.serve` caches validated PEM bytes in memory (`addCaPem`) so later outbound TLS setup never re-opens a saved path.
+- `Database.open` and `Queue.open` canonicalize paths once, verify no symlink components, and open through the `ff_safe_vfs` SQLite VFS wrapper, which rejects symlinks on main DB and sibling `-wal`/`-shm`/`-journal` paths.
+- `fs.*Async()` and `new Worker()` canonicalize relative paths at submission time so a subsequent `process.chdir()` cannot redirect the operation outside the checked scope.
+- `run` and `ffi` are trust-equivalent to full access; native code and child processes are not confined unless OS sandboxing is enabled.
 - Module loading inside `entry_dir` is a carve-out (still subject to
   `--deny-read`). Importing untrusted code gives that code the permissions of
   the process.
@@ -285,16 +275,18 @@ Permission flags alone are an **in-process policy layer, not an OS sandbox**.
 For OS-level isolation on Linux and SSRF hardening:
 
 - **`--simple-sandbox`** enables kernel-level confinement (`PR_SET_NO_NEW_PRIVS` +
-  Landlock LSM ABI v1–v3 matching your `--allow-read`/`--allow-write` scopes,
+  Landlock LSM ABI v1–v4+ matching your `--allow-read`/`--allow-write` scopes,
   failing closed on ABI `< 3` when write restrictions are active so
-  `LANDLOCK_ACCESS_FS_TRUNCATE` is enforced + a 25-syscall seccomp-bpf denylist
-  blocking `io_uring_setup`, `io_uring_register`, `execve`, `execveat`,
-  `ptrace`, `mount`, `umount2`, `bpf`, `init_module`, `finit_module`,
-  `delete_module`, `kexec_load`, `kexec_file_load`, `reboot`, `unshare`,
-  `setns`, `open_by_handle_at`, `process_vm_readv`, `process_vm_writev`,
-  `pidfd_open`, `pidfd_getfd`, `userfaultfd`, `perf_event_open`, `pivot_root`,
-  and `chroot` while keeping `io_uring_enter` fast); it fails closed on
-  non-Linux OSes.
+  `LANDLOCK_ACCESS_FS_TRUNCATE` is enforced, and adding TCP port rules on
+  ABI v4+ when `--allow-net` is denied or every scope names an explicit port +
+  seccomp-bpf blocking 25 dangerous syscalls including `io_uring_setup`,
+  `io_uring_register`, `execve`, `execveat`, `ptrace`, `mount`, `umount2`,
+  `bpf`, `init_module`, `finit_module`, `delete_module`, `kexec_load`,
+  `kexec_file_load`, `reboot`, `unshare`, `setns`, `open_by_handle_at`,
+  `process_vm_readv`, `process_vm_writev`, `pidfd_open`, `pidfd_getfd`,
+  `userfaultfd`, `perf_event_open`, `pivot_root`, and `chroot`, returning
+  `ENOSYS` on `clone3`, and rejecting `clone` with namespace flags while
+  keeping `io_uring_enter` fast); it fails closed on non-Linux OSes.
 - **`--deny-private-net`** performs post-DNS IP checks to block loopback,
   RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private
   IPv6 addresses even when DNS resolves an external hostname to an internal IP.

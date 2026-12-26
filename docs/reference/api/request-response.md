@@ -203,7 +203,7 @@ res.headers.forEach((v, k) => console.log(k, v));
   neither case does it block subsequent reads, so don't use it to guard against
   re-reading.
 - **Status code range (100–999)** — `status` is bounded to valid 3-digit HTTP status codes. Out-of-range numbers (negative, `< 100`, or `> 999`) fall back to default (`200`, or `302` for `Response.redirect`).
-- **Stream body borrow** — In HTTP/1.1 chunked streaming, oversized binary chunks (>16 KB) are emitted one slice per write, copied into the write buffer, and the `Uint8Array` / `ArrayBuffer` backing buffer is retained until the last slice drains. If the producer mutates the buffer in-place while streaming, not-yet-written slices reflect the mutation.
+- **Stream binary chunks** — In HTTP/1.1 chunked streaming, oversized binary chunks (`> 16352` bytes, up to 10 MiB) copy their remaining unsent suffix into owned runtime storage so detaching (`ArrayBuffer.transfer(0)`) or mutating the JS buffer mid-stream does not affect pending slices.
 - **HTTP/2 stream responses** — Returning a `ReadableStream` body over HTTP/2 returns `501 Not Implemented`.
 - **`headers.size` is a method** — `h.size` evaluates to a function, not a
   number; call `h.size()` for the count (same for `FormData.size()`, whereas `URLSearchParams.size` is a getter property).

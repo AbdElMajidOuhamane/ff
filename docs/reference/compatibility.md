@@ -106,7 +106,7 @@ These are the ones that bite during a port:
 | `WebSocket` | Single `on…` handler per event; no `addEventListener` |
 | Worker files | Evaluated as **classic scripts** — `import`/`export` throws |
 | `child_process` | No streams/events — use `wait()` + captured `stdout`/`stderr`; children are not killed on exit |
-| Stream binary chunk borrow | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (> `16352` bytes) are sliced zero-copy across consecutive HTTP chunk writes by borrowing the backing memory rather than copying/transferring. In-place mutations made to the buffer mid-stream are reflected in subsequent slices. |
+| Stream binary chunk ownership | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (`> 16352` bytes, up to 10 MiB) copy their remaining suffix into owned runtime memory, so detaching or mutating the JS buffer mid-stream cannot corrupt pending HTTP slices. |
 | HTTP/2 stream body | Stream response bodies over HTTP/2 return `501 Not Implemented` (HTTP/1.1 chunked streaming is fully supported). |
 | `EventTarget` | Fully functional standalone class, but dispatch invokes listeners on the target only — no capture/bubble tree propagation. Listener exceptions are swallowed. |
 | `URLPattern` | Pathname matcher built on the radix `Router` (`:param`, `*`); it is **not** the full WHATWG URLPattern (no hostname/search/hash patterns or regex groups). |

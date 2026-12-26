@@ -189,7 +189,7 @@ ff test --allow-all
 | `--allow-run`, `--allow-ffi`, `--allow-all` | Subprocesses & external `process.kill`; native `ffi`; or all categories |
 | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` | Explicitly block paths or hosts even when covered by an `--allow-*` grant |
 | `--deny-private-net` | Post-DNS SSRF blocking (loopback, RFC1918, CGNAT, link-local / `169.254.169.254`, private IPv6) across `fetch`, `WebSocket`, `tcp.connect`, `udp`, `dns`, Postgres, `Redis`, and `S3Client`; pins proxy `CONNECT` targets to validated IPs |
-| `--simple-sandbox` | Linux kernel sandbox (Landlock LSM ABI v1–v3, failing closed below v3 on write restrictions, + 25-syscall seccomp-bpf keeping `io_uring_enter` allowed; fails closed on non-Linux) |
+| `--simple-sandbox` | Linux kernel sandbox (Landlock LSM ABI v1–v4+, failing closed below v3 on write restrictions, TCP port rules on v4+ + seccomp-bpf blocking 25 syscalls, `clone3`, and `clone` namespace flags; fails closed on non-Linux) |
 | `--max-heap`, `--worker-heap`, `--max-stack` | Memory & stack caps (`64MB` default heap, `min(32MB, max-heap)` worker heap, `1MB` JS stack) |
 | `--cpu-budget`, `--wall-timeout`, `--max-log-bytes`, `--max-connections`, `--env-file` | Sync JS CPU interrupt (ms), process timeout (exits `124`), `console.*` byte cap, HTTP/WS connection cap, `.env` loader |
 

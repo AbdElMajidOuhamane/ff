@@ -265,7 +265,7 @@ http.serve({ port: 3000 }, (url, method, body, headers) => {
 
 Return `new Response(stream, init?)` or `{ status, body: stream }` with a [`ReadableStream`](/docs/reference/api/streams):
 
-- **HTTP/1.1**: emits `Transfer-Encoding: chunked` (default `content-type: text/plain` if unset). Accepts `string`, `Uint8Array`, and `ArrayBuffer` chunks; chunks `> 16352` bytes are copied into the write buffer one slice per write, and the JS buffer is retained until its last slice drains (mutating a `Uint8Array` before then affects the not-yet-written slices). Supports both `controller.enqueue()` push and `pull(controller)`. `controller.close()` writes `0\r\n\r\n` and keeps keep-alive; `controller.error()` closes the connection. `HEAD`/`204`/`304` suppress the body.
+- **HTTP/1.1**: emits `Transfer-Encoding: chunked` (default `content-type: text/plain` if unset). Accepts `string`, `Uint8Array`, and `ArrayBuffer` chunks (up to 10 MiB per chunk); oversized binary chunks (`> 16352` bytes) copy their remaining unsent suffix into owned runtime memory so detaching or mutating the JS buffer mid-stream cannot corrupt or invalidate pending slices. Supports both `controller.enqueue()` push and `pull(controller)`. `controller.close()` writes `0\r\n\r\n` and keeps keep-alive; `controller.error()` closes the connection. `HEAD`/`204`/`304` suppress the body.
 - **HTTP/2**: returns `501` status only (chunked streaming is HTTP/1.1 only).
 
 Async handlers work — the 30s watchdog still applies:
