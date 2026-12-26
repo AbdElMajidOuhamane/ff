@@ -727,7 +727,9 @@ fn buildScopedParentEnv(alloc: std.mem.Allocator) !std.process.Environ.Map {
         const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
         const k = s[0..eq];
         const v = s[eq + 1 ..];
-        if (std.mem.eql(u8, k, "PATH") or policy.checkEnv(k)) {
+        if (std.mem.eql(u8, k, "PATH")) {
+            try map.put(k, v);
+        } else if (policy.checkEnv(k) and !isDangerousRunEnvKey(k)) {
             try map.put(k, v);
         }
     }
@@ -768,7 +770,9 @@ fn validatePlanPermissions(
                     return false;
                 }
             }
-        } else if (policy.env != .all) {
+        } else {
+            // Always filter dangerous loader/toolchain keys from inherited parent
+            // env under scoped --allow-run, even when --allow-env is bare.
             filtered_env_out.* = buildScopedParentEnv(gpa) catch {
                 _ = c.throwOutOfMemory(ctx);
                 return false;

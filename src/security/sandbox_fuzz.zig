@@ -28,10 +28,13 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         const expected_arch = if (use_arm) sandbox.AUDIT_ARCH_AARCH64 else sandbox.AUDIT_ARCH_X86_64;
         const wrong_arch = if (use_arm) sandbox.AUDIT_ARCH_X86_64 else sandbox.AUDIT_ARCH_AARCH64;
         const nr = rand.intRangeLessThan(u32, 0, 500);
+        const arg0: u32 = if (rand.boolean()) sandbox.CLONE_NEW_MASK else 0x003D_0F00;
 
-        const res = sandbox.evalSeccompBpf(prog, expected_arch, nr);
-        assert(res == sandbox.SECCOMP_RET_ALLOW or res == sandbox.SECCOMP_RET_ERRNO_EPERM);
-        assert(sandbox.evalSeccompBpf(prog, wrong_arch, nr) == sandbox.SECCOMP_RET_KILL_PROCESS);
+        const res = sandbox.evalSeccompBpfWithArg0(prog, expected_arch, nr, arg0);
+        assert(res == sandbox.SECCOMP_RET_ALLOW or
+            res == sandbox.SECCOMP_RET_ERRNO_EPERM or
+            res == sandbox.SECCOMP_RET_ERRNO_ENOSYS);
+        assert(sandbox.evalSeccompBpfWithArg0(prog, wrong_arch, nr, arg0) == sandbox.SECCOMP_RET_KILL_PROCESS);
 
         const abi = rand.intRangeLessThan(u32, 0, 8);
         const mask = sandbox.landlockHandledMask(abi);

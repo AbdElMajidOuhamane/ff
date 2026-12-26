@@ -54,14 +54,21 @@ const BPF_RET: u16 = 0x06;
 
 const BPF_LD_W_ABS: u16 = BPF_LD | BPF_W | BPF_ABS;
 const BPF_JMP_JEQ_K: u16 = BPF_JMP | BPF_JEQ | BPF_K;
+const BPF_JMP_JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
 const BPF_RET_K: u16 = BPF_RET | BPF_K;
 
 pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
+pub const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026; // SECCOMP_RET_ERRNO | ENOSYS(38)
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 
 const SECCOMP_DATA_NR_OFFSET: u32 = 0;
 const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
+
+// Linux namespace flags rejected on SYS_clone:
+// CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET
+pub const CLONE_NEW_MASK: u32 = 0x7E02_0000;
 
 pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -136,19 +143,44 @@ fn auditArchFor(comptime arch: std.Target.Cpu.Arch) ?u32 {
     };
 }
 
+fn cloneSyscallFor(comptime arch: std.Target.Cpu.Arch) ?u32 {
+    return switch (arch) {
+        .aarch64 => 220,
+        .x86_64 => 56,
+        else => null,
+    };
+}
+
+const SYS_CLONE3: u32 = 435;
+
 /// Builds a static seccomp-bpf program that blocks dangerous syscalls
-/// (including `io_uring_setup` and `io_uring_register` after startup)
-/// while keeping `io_uring_enter` (426) and normal I/O syscalls allowed.
+/// (including `io_uring_setup` and `io_uring_register` after startup),
+/// returns ENOSYS for `clone3`, rejects `clone` with namespace flags,
+/// and keeps `io_uring_enter` (426) and normal I/O syscalls allowed.
 pub fn buildSeccompProgram(
     comptime arch: std.Target.Cpu.Arch,
     out: *[MAX_BPF_INSNS]SockFilter,
 ) SandboxError!usize {
     const expected_arch = auditArchFor(arch) orelse return error.SandboxUnsupportedArch;
     const blocked = blockedSyscallsForArch(arch) orelse return error.SandboxUnsupportedArch;
+    const clone_nr = cloneSyscallFor(arch) orelse return error.SandboxUnsupportedArch;
     const m = blocked.len;
-    const total_len = 4 + m + 2;
+    // Layout:
+    //   0..2:   arch check (kill on mismatch)
+    //   3:      load nr
+    //   4..4+m-1: blocked syscalls -> ret_deny
+    //   4+m:    jeq clone3 -> ret_enosys
+    //   4+m+1:  jeq clone -> clone_check (else ret_allow)
+    //   4+m+2:  ret_allow
+    //   4+m+3:  ret_deny (EPERM)
+    //   4+m+4:  ret_enosys (ENOSYS)
+    //   4+m+5:  ld args[0] lo
+    //   4+m+6:  jset CLONE_NEW_MASK -> ret_deny (else ret_allow)
+    //   4+m+7:  ret_allow
+    //   4+m+8:  ret_deny (EPERM)
+    const total_len = 4 + m + 9;
     comptime std.debug.assert(total_len <= MAX_BPF_INSNS);
-    comptime std.debug.assert(m <= 255);
+    comptime std.debug.assert(m + 4 <= 255);
 
     // 0..2: validate seccomp_data.arch
     out[0] = .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = SECCOMP_DATA_ARCH_OFFSET };
@@ -156,14 +188,26 @@ pub fn buildSeccompProgram(
     out[2] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_KILL_PROCESS };
     // 3: load syscall number
     out[3] = .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = SECCOMP_DATA_NR_OFFSET };
-    // 4..4+m-1: compare against each blocked syscall; match jumps to ret_deny (4 + m + 1)
+    // 4..4+m-1: compare against each blocked syscall; match jumps to ret_deny (4 + m + 3)
     for (blocked, 0..) |nr, i| {
-        const jump_to_deny: u8 = @intCast(m - i);
+        const jump_to_deny: u8 = @intCast((4 + m + 3) - (4 + i + 1));
         out[4 + i] = .{ .code = BPF_JMP_JEQ_K, .jt = jump_to_deny, .jf = 0, .k = nr };
     }
-    // 4+m: allow; 4+m+1: deny with EPERM
-    out[4 + m] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
-    out[4 + m + 1] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO_EPERM };
+    // 4+m: clone3 -> ENOSYS (4+m+4)
+    out[4 + m] = .{ .code = BPF_JMP_JEQ_K, .jt = 3, .jf = 0, .k = SYS_CLONE3 };
+    // 4+m+1: clone -> clone_check (4+m+5)
+    out[4 + m + 1] = .{ .code = BPF_JMP_JEQ_K, .jt = 3, .jf = 0, .k = clone_nr };
+    // 4+m+2: allow
+    out[4 + m + 2] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
+    // 4+m+3: deny with EPERM
+    out[4 + m + 3] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO_EPERM };
+    // 4+m+4: deny clone3 with ENOSYS
+    out[4 + m + 4] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO_ENOSYS };
+    // 4+m+5..4+m+8: inspect clone flags (args[0] low 32 bits)
+    out[4 + m + 5] = .{ .code = BPF_LD_W_ABS, .jt = 0, .jf = 0, .k = SECCOMP_DATA_ARG0_LO_OFFSET };
+    out[4 + m + 6] = .{ .code = BPF_JMP_JSET_K, .jt = 1, .jf = 0, .k = CLONE_NEW_MASK };
+    out[4 + m + 7] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ALLOW };
+    out[4 + m + 8] = .{ .code = BPF_RET_K, .jt = 0, .jf = 0, .k = SECCOMP_RET_ERRNO_EPERM };
     return total_len;
 }
 
@@ -171,6 +215,16 @@ pub fn buildSeccompProgram(
 
 pub const LandlockRulesetAttr = extern struct {
     handled_access_fs: u64,
+};
+
+pub const LandlockRulesetAttrV4 = extern struct {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+};
+
+pub const LandlockNetPortAttr = extern struct {
+    allowed_access: u64 align(1),
+    port: u64 align(1),
 };
 
 // Linux UAPI `struct landlock_path_beneath_attr` uses `__attribute__((packed))`
@@ -182,6 +236,8 @@ pub const LandlockPathBeneathAttr = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(LandlockRulesetAttr) == 8);
+    std.debug.assert(@sizeOf(LandlockRulesetAttrV4) == 16);
+    std.debug.assert(@sizeOf(LandlockNetPortAttr) == 16);
     std.debug.assert(@sizeOf(LandlockPathBeneathAttr) == 12);
     std.debug.assert(@offsetOf(LandlockPathBeneathAttr, "allowed_access") == 0);
     std.debug.assert(@offsetOf(LandlockPathBeneathAttr, "parent_fd") == 8);
@@ -189,6 +245,10 @@ comptime {
 
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
 const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
+const LANDLOCK_RULE_NET_PORT: usize = 2;
+
+const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
 
 const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
 const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
@@ -264,6 +324,37 @@ pub fn landlockSupportsPolicy(abi: u32, write_restricted: bool) bool {
     return true;
 }
 
+/// Landlock ABI v4+ can confine TCP ports when `--allow-net` is denied or
+/// every scope names an explicit port.
+pub fn canConfineNetPorts(cfg: *const perm.Config) bool {
+    return switch (cfg.net) {
+        .all => false,
+        .denied => true,
+        .scoped => |scopes| blk: {
+            if (scopes.len == 0) break :blk true;
+            for (scopes) |s| {
+                if (s.port == null) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn addLandlockNetPort(ruleset_fd: i32, port: u16) void {
+    if (comptime builtin.os.tag != .linux) return;
+    const rule = LandlockNetPortAttr{
+        .allowed_access = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+        .port = @intCast(port),
+    };
+    _ = std.os.linux.syscall4(
+        .landlock_add_rule,
+        @as(usize, @bitCast(@as(isize, ruleset_fd))),
+        LANDLOCK_RULE_NET_PORT,
+        @intFromPtr(&rule),
+        0,
+    );
+}
+
 fn addLandlockPath(ruleset_fd: i32, path: []const u8, dir_access: u64, file_access: u64) void {
     if (comptime builtin.os.tag != .linux) return;
     if (path.len == 0 or path.len >= std.fs.max_path_bytes) return;
@@ -313,13 +404,35 @@ fn applyLandlock(cfg: *const perm.Config) SandboxError!void {
     if (cfg.read != .all) handled |= LANDLOCK_READ_DIR_ACCESS | LANDLOCK_ACCESS_FS_EXECUTE;
     if (cfg.write != .all) handled |= LANDLOCK_WRITE_DIR_ACCESS;
     handled &= abi_mask;
-    if (handled == 0) return;
+    const confine_net = abi >= 4 and canConfineNetPorts(cfg);
+    if (handled == 0 and !confine_net) return;
 
-    const attr = LandlockRulesetAttr{ .handled_access_fs = handled };
-    const rs_rc = std.os.linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(LandlockRulesetAttr), 0);
-    if (std.os.linux.errno(rs_rc) != .SUCCESS) return error.LandlockFailed;
-    const ruleset_fd: i32 = @intCast(rs_rc);
+    const ruleset_fd: i32 = if (confine_net) blk: {
+        const attr4 = LandlockRulesetAttrV4{
+            .handled_access_fs = handled,
+            .handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP,
+        };
+        const rc = std.os.linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr4), @sizeOf(LandlockRulesetAttrV4), 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.LandlockFailed;
+        break :blk @intCast(rc);
+    } else blk: {
+        const attr = LandlockRulesetAttr{ .handled_access_fs = handled };
+        const rc = std.os.linux.syscall3(.landlock_create_ruleset, @intFromPtr(&attr), @sizeOf(LandlockRulesetAttr), 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.LandlockFailed;
+        break :blk @intCast(rc);
+    };
     defer _ = std.os.linux.close(ruleset_fd);
+
+    if (confine_net) {
+        switch (cfg.net) {
+            .scoped => |scopes| {
+                for (scopes) |s| {
+                    if (s.port) |p| addLandlockNetPort(ruleset_fd, p);
+                }
+            },
+            .denied, .all => {},
+        }
+    }
 
     switch (cfg.read) {
         .scoped => |scopes| {
@@ -416,6 +529,10 @@ pub fn applyIfRequested() void {
 // ── Tests ──────────────────────────────────────────────────────────
 
 pub fn evalSeccompBpf(program: []const SockFilter, arch: u32, nr: u32) u32 {
+    return evalSeccompBpfWithArg0(program, arch, nr, 0);
+}
+
+pub fn evalSeccompBpfWithArg0(program: []const SockFilter, arch: u32, nr: u32, arg0: u32) u32 {
     var pc: usize = 0;
     var acc: u32 = 0;
     while (pc < program.len) {
@@ -425,12 +542,17 @@ pub fn evalSeccompBpf(program: []const SockFilter, arch: u32, nr: u32) u32 {
                 acc = switch (insn.k) {
                     SECCOMP_DATA_NR_OFFSET => nr,
                     SECCOMP_DATA_ARCH_OFFSET => arch,
+                    SECCOMP_DATA_ARG0_LO_OFFSET => arg0,
                     else => 0,
                 };
                 pc += 1;
             },
             BPF_JMP_JEQ_K => {
                 const jump: usize = if (acc == insn.k) insn.jt else insn.jf;
+                pc += 1 + jump;
+            },
+            BPF_JMP_JSET_K => {
+                const jump: usize = if ((acc & insn.k) != 0) insn.jt else insn.jf;
                 pc += 1 + jump;
             },
             BPF_RET_K => return insn.k,
@@ -461,8 +583,24 @@ test "seccomp BPF filter blocks io_uring_setup/register and execve but allows io
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 41)); // pivot_root
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 51)); // chroot
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 294)); // kexec_file_load
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_ENOSYS, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, SYS_CLONE3)); // clone3 fallback
+    try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpfWithArg0(arm, AUDIT_ARCH_AARCH64, 220, 0x003D_0F00)); // normal thread clone
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpfWithArg0(arm, AUDIT_ARCH_AARCH64, 220, 0x1000_0000)); // CLONE_NEWUSER
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpfWithArg0(arm, AUDIT_ARCH_AARCH64, 220, 0x0002_0000)); // CLONE_NEWNS
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 63)); // read
     try std.testing.expectEqual(SECCOMP_RET_KILL_PROCESS, evalSeccompBpf(arm, AUDIT_ARCH_X86_64, 63)); // wrong arch
+
+    // canConfineNetPorts checks
+    const net_denied: perm.Config = .{ .net = .denied };
+    try std.testing.expect(canConfineNetPorts(&net_denied));
+    const net_all: perm.Config = .{ .net = .all };
+    try std.testing.expect(!canConfineNetPorts(&net_all));
+    const scoped_port = [_]perm.NetScope{.{ .host = "127.0.0.1", .port = 8080, .wildcard = false }};
+    const net_port_ok: perm.Config = .{ .net = .{ .scoped = &scoped_port } };
+    try std.testing.expect(canConfineNetPorts(&net_port_ok));
+    const scoped_any_port = [_]perm.NetScope{.{ .host = "example.com", .port = null, .wildcard = false }};
+    const net_any_port: perm.Config = .{ .net = .{ .scoped = &scoped_any_port } };
+    try std.testing.expect(!canConfineNetPorts(&net_any_port));
 
     var x64_prog: [MAX_BPF_INSNS]SockFilter = undefined;
     const x64_len = try buildSeccompProgram(.x86_64, &x64_prog);
