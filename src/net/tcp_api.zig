@@ -261,11 +261,9 @@ fn socketReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
 
 fn socketWriteCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     if (argc < 1) return c.JS_UNDEFINED;
-    const slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
-    if (states[slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
-    if (write_resolves[slot] != null) return c.throwTypeError(ctx, "concurrent write already in progress");
-
-    const loop_ptr = engine.getEventLoop() orelse return c.throwTypeError(ctx, "no event loop");
+    const initial_slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
+    if (states[initial_slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
+    if (write_resolves[initial_slot] != null) return c.throwTypeError(ctx, "concurrent write already in progress");
 
     var slice: []const u8 = undefined;
     var u8_len: usize = 0;
@@ -273,13 +271,22 @@ fn socketWriteCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
     defer if (cstr_to_free) |cs| c.freeCString(ctx, cs);
 
     if (c.getUint8Array(ctx, &u8_len, argv[0])) |u8_ptr| {
+        if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
         slice = u8_ptr[0..u8_len];
     } else {
+        if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
         var str_len: usize = 0;
         const cstr = c.toCStringLen(ctx, &str_len, argv[0]) orelse return c.JS_EXCEPTION;
         cstr_to_free = cstr;
         slice = cstr[0..str_len];
     }
+
+    // Re-validate handle and state after argument coercion in case toString()
+    // closed or recycled this socket slot.
+    const slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
+    if (states[slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
+    if (write_resolves[slot] != null) return c.throwTypeError(ctx, "concurrent write already in progress");
+    const loop_ptr = engine.getEventLoop() orelse return c.throwTypeError(ctx, "no event loop");
 
     if (slice.len > write_bufs[slot].len) {
         return c.throwTypeError(ctx, "write payload exceeds buffer size (16KB)");

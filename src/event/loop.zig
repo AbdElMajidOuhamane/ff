@@ -162,6 +162,14 @@ pub const EventLoop = struct {
         var idle_delay_ns: u64 = IDLE_MIN_NS;
 
         while (true) {
+            pubsub_api.arm(&self.loop);
+            if (pubsub_api.hasPendingMain()) {
+                pubsub_api.drainMain(ctx);
+                microtasks.pumpMicrotasks(ctx);
+                if (self.loop.stopped()) break;
+                if (!hasRelevantWork(&self.loop)) break;
+                continue;
+            }
             var did_work = false;
             if ((self.loop.active -| unrefArmed()) > 0) {
                 // Real work armed (referenced timers, sockets, fetch…):
