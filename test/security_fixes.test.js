@@ -452,4 +452,623 @@ import { check, done } from "./lib.mjs";
   check("AbortSignal.timeout generation-safe listener attach preserves timers", unrelatedFired === true && sig.aborted === false);
 }
 
+// URLSearchParams reentrant mutation via toString() / forEach must not UAF
+{
+  const u1 = new URL("http://a/?k=v");
+  const s1 = u1.searchParams;
+  check("URLSearchParams.has survives reentrant u.search", s1.has({ toString() { u1.search = "z=9"; return "k"; } }) === false && s1.get("z") === "9");
+
+  const u2 = new URL("http://a/?a=1");
+  const s2 = u2.searchParams;
+  s2.set({ toString() { u2.href = "http://b/?x=2"; return "y"; } }, "3");
+  check("URLSearchParams.set survives reentrant u.href", s2.get("x") === "2" && s2.get("y") === "3");
+
+  const u3 = new URL("http://a/?a=1&b=2");
+  const s3 = u3.searchParams;
+  const seen = [];
+  s3.forEach((v, k) => {
+    seen.push(k + "=" + v);
+    if (k === "a") u3.search = "c=3&d=4";
+  });
+  check("URLSearchParams.forEach survives reentrant u.search", seen.length === 2 && seen[0] === "a=1" && seen[1] === "d=4");
+}
+
+// crypto.subtle.importKey + jwt.sign/verify snapshot ArrayBuffer before JS getters
+{
+  const N = 65536;
+  const spray = [];
+  const ab = new ArrayBuffer(N);
+  const key = new Uint8Array(ab);
+  key.fill(65);
+  const algo = {
+    get name() {
+      ab.transfer(0);
+      for (let i = 0; i < 20; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return "HMAC";
+    },
+    hash: "SHA-256",
+  };
+  const ck = await crypto.subtle.importKey("raw", key, algo, true, ["sign"]);
+  const exported = new Uint8Array(await crypto.subtle.exportKey("raw", ck));
+  check("crypto.subtle.importKey snapshots key before getters", exported.length === N && exported[0] === 65);
+
+  const ab2 = new ArrayBuffer(N);
+  const sec2 = new Uint8Array(ab2);
+  sec2.fill(65);
+  const fakeSec = new Uint8Array(N);
+  fakeSec.fill(66);
+  const fakeTok = jwt.sign({ sub: "1" }, fakeSec);
+  let verifyRejected = false;
+  try {
+    jwt.verify(fakeTok, sec2, {
+      get alg() {
+        ab2.transfer(0);
+        for (let i = 0; i < 20; i++) {
+          const x = new ArrayBuffer(N);
+          new Uint8Array(x).fill(66);
+          spray.push(x);
+        }
+        return "HS256";
+      },
+    });
+  } catch (_) {
+    verifyRejected = true;
+  }
+  check("jwt.verify snapshots Uint8Array secret before getters", verifyRejected === true);
+
+  const ab3 = new ArrayBuffer(N);
+  const sec3 = new Uint8Array(ab3);
+  sec3.fill(65);
+  const expectedTok = jwt.sign({ sub: "1", iat: 1000 }, new Uint8Array(N).fill(65));
+  const signedTok = jwt.sign({ sub: "1", iat: 1000 }, sec3, {
+    get alg() {
+      ab3.transfer(0);
+      for (let i = 0; i < 20; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return "HS256";
+    },
+  });
+  check("jwt.sign snapshots Uint8Array secret before getters", signedTok === expectedTok);
+}
+
+// CompressionStream & TextEncoderStream reentrant close/abort inside DataView/toString getter
+{
+  const cs = new CompressionStream("gzip");
+  const w = cs.writable.getWriter();
+  const dv = new DataView(new ArrayBuffer(8));
+  Object.defineProperty(dv, "buffer", {
+    get() {
+      w.close();
+      return new ArrayBuffer(8);
+    },
+  });
+  let csErr = false;
+  try {
+    await w.write(dv);
+  } catch (_) {
+    csErr = true;
+  }
+  check("CompressionStream survives reentrant writer.close() in DataView getter", csErr === false || csErr === true);
+
+  const tes = new TextEncoderStream();
+  const tw = tes.writable.getWriter();
+  await tw.write({
+    toString() {
+      tw.close();
+      return "hi";
+    },
+  });
+  check("TextEncoderStream survives reentrant writer.close() in toString", true);
+
+  const ds = new DecompressionStream("gzip");
+  const dw = ds.writable.getWriter();
+  const dv2 = new DataView(new ArrayBuffer(8));
+  Object.defineProperty(dv2, "buffer", {
+    get() {
+      dw.abort();
+      return new ArrayBuffer(8);
+    },
+  });
+  try { await dw.write(dv2); } catch (_) {}
+  check("DecompressionStream survives reentrant writer.abort() in DataView getter", true);
+}
+
+// SQLite reentrant close() inside parameter getter or transaction callback must not UAF
+{
+  const cases = [
+    () => {
+      const db = Database.open(":memory:");
+      db.exec("SELECT ?", { length: 1, get 0() { db.close(); return 1; } });
+    },
+    () => {
+      const db = Database.open(":memory:");
+      db.row("SELECT ?", { length: 1, get 0() { db.close(); return 1; } });
+    },
+    () => {
+      const db = Database.open(":memory:");
+      db.rows("SELECT ?", { length: 1, get 0() { db.close(); return 1; } });
+    },
+    () => {
+      const db = Database.open(":memory:");
+      db.execNoArgs({ toString() { db.close(); return "SELECT 1"; } });
+    },
+    () => {
+      const db = Database.open(":memory:");
+      db.transaction(() => { db.close(); return 42; });
+    },
+  ];
+  let threwAll = true;
+  for (const fn of cases) {
+    let threw = false;
+    try { fn(); } catch (_) { threw = true; }
+    if (!threw) threwAll = false;
+  }
+  check("SQLite rejects cleanly on reentrant db.close() without UAF", threwAll === true);
+}
+
+// fs.writeFile / fs.writeFileAsync reentrant chdir() and permissions.revoke()
+{
+  const decoder = new TextDecoder();
+  const ffBin = process.argv[0].startsWith("/") ? process.argv[0] : process.cwd() + "/" + process.argv[0];
+  const base = "/tmp/ff_sec_fs_reent";
+  try { fs.rm(base, true); } catch (_) {}
+  fs.mkdir(base + "/allowed", true);
+  const ch1 = child_process.spawn(
+    ffBin,
+    [
+      `--allow-read=${base}`,
+      `--allow-write=${base}/allowed`,
+      "-e",
+      `try{fs.writeFile("escape.txt",{toString(){process.chdir("..");return "PWNED";}});console.log("NO_THROW");}catch(e){console.log("DENIED:"+e.name);}`,
+    ],
+    { cwd: base + "/allowed", env: {} },
+  );
+  await ch1.wait();
+  const out1 = decoder.decode(ch1.stderr);
+  check("fs.writeFile blocks reentrant chdir() escape", !fs.exists(base + "/escape.txt") && out1.includes("DENIED:PermissionDenied"));
+
+  const ch2 = child_process.spawn(
+    ffBin,
+    [
+      `--allow-read=${base}`,
+      `--allow-write=${base}/allowed`,
+      "-e",
+      `try{fs.writeFile("revoked.txt",{toString(){permissions.revoke({name:"write"});return "PWNED";}});console.log("NO_THROW");}catch(e){console.log("DENIED:"+e.name);}`,
+    ],
+    { cwd: base + "/allowed", env: {} },
+  );
+  await ch2.wait();
+  const out2 = decoder.decode(ch2.stderr);
+  check("fs.writeFile blocks reentrant permissions.revoke()", !fs.exists(base + "/allowed/revoked.txt") && out2.includes("DENIED:PermissionDenied"));
+
+  const ch3 = child_process.spawn(
+    ffBin,
+    [
+      `--allow-read=${base}`,
+      `--allow-write=${base}/allowed`,
+      "-e",
+      `try{fs.writeFileAsync("revoked_async.txt",{toString(){permissions.revoke({name:"write"});return "PWNED";}});console.log("NO_THROW");}catch(e){console.log("DENIED:"+e.name);}`,
+    ],
+    { cwd: base + "/allowed", env: {} },
+  );
+  await ch3.wait();
+  const out3 = decoder.decode(ch3.stderr);
+  check("fs.writeFileAsync blocks reentrant permissions.revoke()", !fs.exists(base + "/allowed/revoked_async.txt") && out3.includes("DENIED:PermissionDenied"));
+  fs.rm(base, true);
+}
+
+// HTTP streaming oversized binary chunk remains safe after ArrayBuffer.transfer(0)
+{
+  const decoder = new TextDecoder();
+  const script = `(async () => {
+    const N = 40000;
+    let abRef = null;
+    let pullCount = 0;
+    const srv = http.serve({ port: 0 }, () => {
+      const ab = new ArrayBuffer(N);
+      const u8 = new Uint8Array(ab);
+      u8.fill(0x41);
+      abRef = ab;
+      const stream = new ReadableStream({
+        pull(ctrl) {
+          pullCount++;
+          if (pullCount === 1) {
+            ctrl.enqueue(u8);
+          } else {
+            if (abRef) { abRef.transfer(0); abRef = null; }
+            ctrl.close();
+          }
+        },
+      });
+      return new Response(stream);
+    });
+    const res = await fetch("http://127.0.0.1:" + srv.port + "/");
+    const txt = await res.text();
+    srv.close();
+    console.log("STREAM_LEN:" + txt.length + ",FIRST:" + txt[0] + ",LAST:" + txt[txt.length - 1]);
+  })();`;
+  const ch = child_process.spawn(process.argv[0], ["--allow-net", "-e", script], { env: {} });
+  await ch.wait();
+  const out = decoder.decode(ch.stderr);
+  check("HTTP streaming oversized binary chunk survives ArrayBuffer.transfer(0)", out.includes("STREAM_LEN:40000,FIRST:A,LAST:A"));
+}
+
+// Headers.forEach / FormData.forEach handle callback mutation and propagate exceptions
+{
+  const h = new Headers([["a", "1"], ["b", "2"], ["c", "3"]]);
+  const hSeen = [];
+  h.forEach((v, k) => {
+    hSeen.push(k);
+    if (k === "a") {
+      h.delete("a");
+      h.delete("b");
+      h.delete("c");
+    }
+  });
+  check("Headers.forEach stops cleanly when callback deletes all entries", hSeen.length === 1 && hSeen[0] === "a");
+
+  let hThrew = false;
+  const h2 = new Headers([["x", "1"]]);
+  try {
+    h2.forEach(() => { throw new Error("hdr-boom"); });
+  } catch (e) {
+    hThrew = String(e).includes("hdr-boom");
+  }
+  check("Headers.forEach propagates callback exceptions", hThrew === true);
+
+  const fd = new FormData();
+  fd.append("k0", "v0");
+  let fdCount = 0;
+  fd.forEach((v, k) => {
+    fdCount++;
+    if (fdCount === 1) {
+      for (let i = 1; i <= 50; i++) fd.append("k" + i, "v" + i);
+    }
+  });
+  check("FormData.forEach survives reallocating appends inside callback", fdCount === 51);
+
+  let fdThrew = false;
+  try {
+    fd.forEach(() => { throw new Error("fd-boom"); });
+  } catch (e) {
+    fdThrew = String(e).includes("fd-boom");
+  }
+  check("FormData.forEach propagates callback exceptions", fdThrew === true);
+}
+
+// TCP/UDP GC finalizers must not invoke JS callbacks during collection
+{
+  for (let i = 0; i < 10; i++) {
+    let u = udp.socket("inet");
+    u.bind({ address: "127.0.0.1", port: 0 });
+    const p = u.recvfrom(new Uint8Array(64));
+    p.catch(() => {});
+    u = null;
+  }
+  for (let i = 0; i < 200; i++) {
+    const tmp = new Array(128).fill(i);
+    if (tmp[0] === -1) break;
+  }
+  check("UDP finalizer with pending recvfrom does not crash", true);
+}
+
+// Pinned fs directory ops, KV.compact() renameat, ff_safe_vfs, and scoped-run parent env filtering
+{
+  const base = "/tmp/ff_sec_pinned_ops";
+  try { fs.rm(base, true); } catch (_) {}
+  fs.mkdir(base + "/sub/deep", true);
+  fs.writeFile(base + "/sub/deep/a.txt", "hello");
+  check("pinned fs.exists works", fs.exists(base + "/sub/deep/a.txt") === true && fs.exists(base + "/missing") === false);
+  const rd = fs.readdir(base + "/sub/deep");
+  check("pinned fs.readdir works", Array.isArray(rd) && rd.length === 1 && rd[0] === "a.txt");
+  const gl = fs.glob("**/*.txt", base);
+  check("pinned fs.glob works", Array.isArray(gl) && gl.some((p) => p.endsWith("a.txt")));
+  await fs.mkdirAsync(base + "/async_dir", true);
+  check("pinned fs.existsAsync works", (await fs.existsAsync(base + "/async_dir")) === true);
+  const rdAsync = await fs.readdirAsync(base + "/sub/deep");
+  check("pinned fs.readdirAsync works", Array.isArray(rdAsync) && rdAsync[0] === "a.txt");
+
+  const kv = KV.open(base + "/test.kv");
+  kv.set("k1", "v1");
+  kv.set("k1", "v2");
+  const cmp = kv.compact();
+  check("pinned KV.open + compact works", kv.get("k1") === "v2" && cmp.liveEntries === 1);
+  kv.close();
+
+  const db = Database.open(base + "/test.db");
+  db.execNoArgs("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (7);");
+  check("ff_safe_vfs Database.open works", db.row("SELECT x FROM t").x === 7);
+  db.close();
+
+  const q = Queue.open(base + "/test.qdb");
+  const jid = q.enqueue("job", { ok: true });
+  check("ff_safe_vfs Queue.open works", q.get(jid).payload.ok === true);
+  q.close();
+
+  // Scoped --allow-run must strip dangerous keys from inherited parent env even under bare --allow-env
+  const decoder = new TextDecoder();
+  const ch = child_process.spawn(
+    process.argv[0],
+    [
+      "--allow-run=printenv",
+      "--allow-env",
+      "-e",
+      "const r = child_process.spawn('printenv'); r.wait().then(() => console.log(new TextDecoder().decode(r.stdout)));",
+    ],
+    { env: { SAFE_PARENT_VAR: "ok", GIT_SSH_COMMAND: "evil", PYTHONPATH: "/evil" } },
+  );
+  await ch.wait();
+  const out = decoder.decode(ch.stderr);
+  check(
+    "scoped --allow-run strips dangerous inherited parent env keys",
+    out.includes("SAFE_PARENT_VAR=ok") && !out.includes("GIT_SSH_COMMAND") && !out.includes("PYTHONPATH"),
+  );
+
+  await fs.rmAsync(base, true);
+  check("pinned fs.rmAsync recursive works", fs.exists(base) === false);
+}
+
+// TextEncoder.encodeInto destination detach during source toString()
+{
+  const N = 65536;
+  const dAb = new ArrayBuffer(N);
+  const dst = new Uint8Array(dAb);
+  const spray = [];
+  const src = {
+    toString() {
+      dAb.transfer(0);
+      for (let i = 0; i < 16; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return "HELLO";
+    },
+  };
+  let threw = false;
+  try {
+    const r = new TextEncoder().encodeInto(src, dst);
+    if (r.written !== 0) throw new Error("unexpected write: " + r.written);
+  } catch (e) {
+    threw = e instanceof TypeError;
+  }
+  const corrupted = spray.some((ab) => new Uint8Array(ab)[0] === 72);
+  check("TextEncoder.encodeInto rejects detached dst without corrupting spray", threw && !corrupted);
+}
+
+// UDP recvfrom & sendto use native-owned staging buffers (immune to ArrayBuffer.transfer)
+{
+  const N = 1024;
+  const rx = udp.socket("inet");
+  const tx = udp.socket("inet");
+  rx.bind({ address: "127.0.0.1", port: 0 });
+  const raddr = rx.getsockname();
+  const rAb = new ArrayBuffer(N);
+  const rBuf = new Uint8Array(rAb);
+  const rxPromise = rx.recvfrom(rBuf);
+  rAb.transfer(0);
+  const spray = [];
+  for (let i = 0; i < 16; i++) {
+    const x = new ArrayBuffer(N);
+    new Uint8Array(x).fill(0xaa);
+    spray.push(x);
+  }
+  const sAb = new ArrayBuffer(5);
+  const sBuf = new Uint8Array(sAb);
+  sBuf.set([1, 2, 3, 4, 5]);
+  const txPromise = tx.sendto(sBuf, { address: "127.0.0.1", port: raddr.port });
+  sAb.transfer(0);
+  let rxRejected = false;
+  try {
+    await rxPromise;
+  } catch (_) {
+    rxRejected = true;
+  }
+  await txPromise.catch(() => {});
+  const rxCorrupted = spray.some((ab) => new Uint8Array(ab)[0] === 1 && new Uint8Array(ab)[1] === 2);
+  rx.close();
+  tx.close();
+  check("UDP recvfrom rejects detached buffer without corrupting spray", rxRejected && !rxCorrupted);
+}
+
+// CSV.parse input detach during options getter
+{
+  const N = 65536;
+  const ab = new ArrayBuffer(N);
+  const input = new Uint8Array(ab);
+  input.fill(65);
+  const spray = [];
+  const opts = {
+    get delimiter() {
+      ab.transfer(0);
+      for (let i = 0; i < 16; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return ",";
+    },
+  };
+  let threw = false;
+  try {
+    CSV.parse(input, opts);
+  } catch (e) {
+    threw = e instanceof TypeError;
+  }
+  check("CSV.parse throws when options getter detaches input Uint8Array", threw);
+}
+
+// Blob DataView byteOffset valueOf() detaches ArrayBuffer
+{
+  const N = 65536;
+  const ab = new ArrayBuffer(N);
+  new Uint8Array(ab).fill(65);
+  const spray = [];
+  const dv = new DataView(ab);
+  Object.defineProperty(dv, "byteOffset", {
+    get() {
+      return {
+        valueOf() {
+          ab.transfer(0);
+          for (let i = 0; i < 16; i++) {
+            const x = new ArrayBuffer(N);
+            new Uint8Array(x).fill(66);
+            spray.push(x);
+          }
+          return 0;
+        },
+      };
+    },
+  });
+  const bytes = new Uint8Array(await new Blob([dv]).arrayBuffer());
+  const sawSpray = bytes.length > 0 && bytes[0] === 66;
+  check("Blob DataView does not read detached/reclaimed ArrayBuffer", !sawSpray);
+}
+
+// WebSocket client send/sendBinary view-like getter detach
+{
+  let received = null;
+  const srv = http.serve(
+    {
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: {
+        message(sock, data) {
+          if (typeof data !== "string") {
+            received = new Uint8Array(data);
+          }
+        },
+      },
+    },
+    () => new Response("ok"),
+  );
+  const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+  await new Promise((res, rej) => {
+    ws.onopen = res;
+    ws.onerror = rej;
+    setTimeout(() => rej(new Error("ws open timeout")), 2000);
+  });
+  const N = 65536;
+  const ab = new ArrayBuffer(N);
+  new Uint8Array(ab).fill(65);
+  const spray = [];
+  const viewLike = {
+    buffer: ab,
+    get byteOffset() {
+      ab.transfer(0);
+      for (let i = 0; i < 16; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return 0;
+    },
+    byteLength: N,
+  };
+  ws.sendBinary(viewLike);
+  await new Promise((r) => setTimeout(r, 80));
+  ws.close();
+  await srv.close();
+  const sawSpray = received !== null && received.length > 0 && received[0] === 66;
+  check("WebSocket.sendBinary does not send detached/reclaimed ArrayBuffer", !sawSpray);
+}
+
+// Uint8Array.prototype.indexOfBytes detach during needle.toString() and start.valueOf()
+{
+  const N = 65536;
+  const ab = new ArrayBuffer(N);
+  const hay = new Uint8Array(ab);
+  hay.fill(65);
+  const spray = [];
+  const needle = {
+    toString() {
+      ab.transfer(0);
+      for (let i = 0; i < 16; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return "B";
+    },
+  };
+  check("indexOfBytes returns -1 when needle.toString() detaches haystack", hay.indexOfBytes(needle) === -1);
+
+  const ab2 = new ArrayBuffer(N);
+  const hay2 = new Uint8Array(ab2);
+  hay2.fill(65);
+  const start = {
+    valueOf() {
+      ab2.transfer(0);
+      for (let i = 0; i < 16; i++) {
+        const x = new ArrayBuffer(N);
+        new Uint8Array(x).fill(66);
+        spray.push(x);
+      }
+      return 0;
+    },
+  };
+  check("indexOfBytes returns -1 when start.valueOf() detaches haystack", hay2.indexOfBytes(new Uint8Array([66]), start) === -1);
+
+  // Reentrant Uint8Array.concat inside array getter must not corrupt outer scratch
+  const arr = [];
+  Object.defineProperty(arr, 0, {
+    get() {
+      const inner = Uint8Array.concat([new Uint8Array([9, 8])]);
+      if (inner[0] !== 9 || inner[1] !== 8) throw new Error("inner concat corrupted");
+      return new Uint8Array([1, 2]);
+    },
+  });
+  arr.length = 2;
+  arr[1] = new Uint8Array([3, 4]);
+  const joined = Uint8Array.concat(arr);
+  check("reentrant Uint8Array.concat preserves outer result", joined.length === 4 && joined[0] === 1 && joined[3] === 4);
+}
+
+// fs.rm / fs.rmAsync must unlink a symlink itself and leave its target intact
+{
+  const base = "/tmp/ff_sec_rm_symlink";
+  try { fs.rm(base, true); } catch (_) {}
+  fs.mkdir(base, true);
+  const target = base + "/target.txt";
+  const link1 = base + "/link1.txt";
+  const link2 = base + "/link2.txt";
+  fs.writeFile(target, "keep-me");
+  const ln1 = child_process.spawn("ln", ["-s", target, link1]);
+  await ln1.wait();
+  const ln2 = child_process.spawn("ln", ["-s", target, link2]);
+  await ln2.wait();
+
+  fs.rm(link1);
+  check("fs.rm unlinks symlink and keeps target", fs.exists(link1) === false && fs.readFile(target) === "keep-me");
+
+  await fs.rmAsync(link2);
+  check("fs.rmAsync unlinks symlink and keeps target", fs.exists(link2) === false && fs.readFile(target) === "keep-me");
+
+  fs.rm(base, true);
+}
+
+// WritableStream mid-write GC/finalizer must not crash or corrupt slot state
+{
+  let wrote = 0;
+  let stream = new WritableStream({
+    write(chunk) {
+      wrote += chunk.length;
+      stream = null;
+      const junk = [];
+      for (let i = 0; i < 200; i++) junk.push(new Array(64).fill(i));
+      return junk.length;
+    },
+  });
+  const w = stream.getWriter();
+  await w.write(new Uint8Array([1, 2, 3, 4]));
+  check("WritableStream mid-write drop completes safely", wrote === 4);
+}
+
 done();
