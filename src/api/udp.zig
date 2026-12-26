@@ -19,10 +19,9 @@ const SocketHandle = struct {
 };
 
 fn socketFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     if (c.getOpaque(val, udp_class_id)) |ptr| {
         const h: *SocketHandle = @ptrCast(@alignCast(ptr));
-        if (udp_native.isOwned(h.slot, h.gen)) udp_native.closeSock(h.slot, h.gen);
+        if (udp_native.isOwned(h.slot, h.gen)) udp_native.closeSockFromFinalizer(rt, h.slot, h.gen);
         gpa.destroy(h);
     }
 }

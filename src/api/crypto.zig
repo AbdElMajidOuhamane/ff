@@ -373,14 +373,28 @@ fn subtleImportKeyCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, arg
         return c.JS_EXCEPTION;
     }
 
-    const key_bytes = backingBytes(ctx, argv[1]) orelse {
+    const raw_key_bytes = backingBytes(ctx, argv[1]) orelse {
         _ = c.throwTypeError(ctx, "subtle.importKey: keyData must be ArrayBuffer or TypedArray");
         return c.JS_EXCEPTION;
     };
-    if (key_bytes.len == 0) {
+    if (raw_key_bytes.len == 0) {
         _ = c.throwTypeError(ctx, "subtle.importKey: keyData must not be empty");
         return c.JS_EXCEPTION;
     }
+
+    // Snapshot key bytes before reading algorithm/keyUsages properties so a
+    // getter calling ab.transfer(0) cannot invalidate or substitute the key.
+    var key_stack: [256]u8 = undefined;
+    var key_heap: ?[]u8 = null;
+    defer if (key_heap) |kh| gpa.free(kh);
+    const key_bytes: []const u8 = if (raw_key_bytes.len <= key_stack.len) blk: {
+        @memcpy(key_stack[0..raw_key_bytes.len], raw_key_bytes);
+        break :blk key_stack[0..raw_key_bytes.len];
+    } else blk: {
+        const dup = gpa.dupe(u8, raw_key_bytes) catch return c.throwOutOfMemory(ctx);
+        key_heap = dup;
+        break :blk dup;
+    };
 
     if (!checkHmacAlgo(ctx, argv[2])) {
         _ = c.throwTypeError(ctx, "subtle.importKey: algorithm must be 'HMAC' or { name: 'HMAC', hash: 'SHA-...' }");
@@ -542,9 +556,20 @@ fn subtleVerifyCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
         _ = c.throwTypeError(ctx, "subtle.verify: algorithm hash does not match key");
         return c.JS_EXCEPTION;
     }
-    const sig_bytes = backingBytes(ctx, argv[2]) orelse {
+    const raw_sig_bytes = backingBytes(ctx, argv[2]) orelse {
         _ = c.throwTypeError(ctx, "subtle.verify: signature must be ArrayBuffer or TypedArray");
         return c.JS_EXCEPTION;
+    };
+    var sig_stack: [128]u8 = undefined;
+    var sig_heap: ?[]u8 = null;
+    defer if (sig_heap) |sh| gpa.free(sh);
+    const sig_bytes: []const u8 = if (raw_sig_bytes.len <= sig_stack.len) blk: {
+        @memcpy(sig_stack[0..raw_sig_bytes.len], raw_sig_bytes);
+        break :blk sig_stack[0..raw_sig_bytes.len];
+    } else blk: {
+        const dup = gpa.dupe(u8, raw_sig_bytes) catch return c.throwOutOfMemory(ctx);
+        sig_heap = dup;
+        break :blk dup;
     };
     const data_bytes = backingBytes(ctx, argv[3]) orelse {
         _ = c.throwTypeError(ctx, "subtle.verify: data must be ArrayBuffer or TypedArray");

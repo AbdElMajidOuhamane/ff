@@ -365,11 +365,12 @@ fn requireSPData(ctx: ?*c.Context, this_val: c.Value) ?*URLSearchParamsData {
 // URLSearchParams callbacks
 // ============================================================
 fn spGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.get requires 1 argument");
     var name_buf: [128]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_EXCEPTION;
     defer name.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (data.getFirst(name.slice)) |v| {
         return zigStringToJS(ctx, v);
     }
@@ -377,11 +378,12 @@ fn spGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
 }
 
 fn spGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.getAll requires 1 argument");
     var name_buf: [128]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_EXCEPTION;
     defer name.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     const vals = data.getAllValues(name.slice);
     const arr = c.newArray(ctx);
     for (vals, 0..) |v, i| {
@@ -391,7 +393,7 @@ fn spGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 }
 
 fn spHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.has requires 1 argument");
     var name_buf: [128]u8 = undefined;
     var val_stack: [256]u8 = undefined;
@@ -404,6 +406,7 @@ fn spHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
         val = val_ex.?.slice;
     }
     defer if (val_ex) |ex| ex.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     return if (data.hasEntry(name.slice, val)) c.JS_TRUE else c.JS_FALSE;
 }
 
@@ -466,7 +469,7 @@ fn syncUrlFromSP(ctx: ?*c.Context, sp_val: c.Value, data: *URLSearchParamsData) 
 }
 
 fn spSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 2) return c.throwTypeError(ctx, "URLSearchParams.set requires 2 arguments");
     var name_buf: [128]u8 = undefined;
     var value_buf: [256]u8 = undefined;
@@ -474,13 +477,14 @@ fn spSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
     defer name.deinit();
     const value = extractStringAuto(ctx, argv[1], &value_buf) orelse return c.JS_EXCEPTION;
     defer value.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.setEntry(name.slice, value.slice);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
 }
 
 fn spAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 2) return c.throwTypeError(ctx, "URLSearchParams.append requires 2 arguments");
     var name_buf: [128]u8 = undefined;
     var value_buf: [256]u8 = undefined;
@@ -488,13 +492,14 @@ fn spAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
     defer name.deinit();
     const value = extractStringAuto(ctx, argv[1], &value_buf) orelse return c.JS_EXCEPTION;
     defer value.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.appendPair(name.slice, value.slice);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
 }
 
 fn spDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.delete requires 1 argument");
     var name_buf: [128]u8 = undefined;
     var val_stack: [256]u8 = undefined;
@@ -507,6 +512,7 @@ fn spDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
         val = val_ex.?.slice;
     }
     defer if (val_ex) |ex| ex.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.deleteEntry(name.slice, val);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
@@ -625,14 +631,19 @@ fn spValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callc
     return createSPIterator(ctx, this_val, .values);
 }
 
+const MAX_SP_FOREACH_ITERS: usize = 1_000_000;
+
 fn spForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.forEach requires a callback");
     const callback = argv[0];
     if (c.isFunction(ctx, callback) == 0) return c.throwTypeError(ctx, "URLSearchParams.forEach callback must be a function");
     const this_arg = if (argc > 1) argv[1] else c.JS_UNDEFINED;
     var i: usize = 0;
-    while (i < data.entries.items.len) : (i += 1) {
+    while (i < MAX_SP_FOREACH_ITERS) : (i += 1) {
+        // Re-read opaque each iteration: callback may mutate parent URL or entries.
+        const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+        if (i >= data.entries.items.len) break;
         const e = data.entries.items[i];
         const v = zigStringToJS(ctx, data.valueOf(e));
         const n = zigStringToJS(ctx, data.nameOf(e));

@@ -305,21 +305,27 @@ fn formDataValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value)
     return arrayToIterator(ctx, arr);
 }
 
+const MAX_FORMDATA_FOREACH_ITERS: usize = 1_000_000;
+
 fn formDataForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const fd = extractFormData(ctx, this_val) orelse return c.JS_UNDEFINED;
     if (argc < 1) return c.JS_UNDEFINED;
     const callback = argv[0];
-    for (fd.entries.items) |e| {
+    const this_arg = if (argc > 1) argv[1] else this_val;
+    var i: usize = 0;
+    while (i < fd.entries.items.len and i < MAX_FORMDATA_FOREACH_ITERS) : (i += 1) {
+        // Re-index entries.items each iteration: callback may append (realloc) or delete.
+        const e = fd.entries.items[i];
         var args = [_]c.Value{
             entryValueToJS(ctx, fd, e),
             zigStringToJS(ctx, fd.nameOf(e)),
             this_val,
         };
-        // FIX: JS_Call copies argv (JS_CALL_FLAG_COPY_ARGV), so these two
-        // fresh refs stay ours — they used to leak on every iteration.
-        defer c.freeValue(ctx, args[0]);
-        defer c.freeValue(ctx, args[1]);
-        _ = c.call(ctx, callback, this_val, 3, &args);
+        const ret = c.call(ctx, callback, this_arg, 3, &args);
+        c.freeValue(ctx, args[0]);
+        c.freeValue(ctx, args[1]);
+        if (c.isException(ret) != 0) return ret;
+        c.freeValue(ctx, ret);
     }
     return c.JS_UNDEFINED;
 }

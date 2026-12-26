@@ -695,22 +695,27 @@ pub fn headersValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Val
     return arr;
 }
 
+const MAX_HEADERS_FOREACH_ITERS: usize = 1_000_000;
+
 pub fn headersForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_UNDEFINED;
     if (argc < 1) return c.JS_UNDEFINED;
     const callback = argv[0];
-    for (0..data.len()) |i| {
+    const this_arg = if (argc > 1) argv[1] else this_val;
+    data.retain();
+    defer data.release();
+    var i: usize = 0;
+    while (i < data.len() and i < MAX_HEADERS_FOREACH_ITERS) : (i += 1) {
         const p = data.getPair(i);
-        // BUG-5 FIX: JS_Call borrows argv — it does not consume it. These
-        // two new values were never freed, so every forEach iteration leaked
-        // 2 JSValues on a hot path. Free after the call (the callback has
-        // already DupValue'd anything it kept); `this_val` is borrowed.
+        // JS_Call borrows argv — free after the call; `this_arg` is borrowed.
         const v = zigStringToJS(ctx, p.value);
         const n = zigStringToJS(ctx, p.name);
         var args = [_]c.Value{ v, n, this_val };
-        _ = c.call(ctx, callback, this_val, 3, &args);
+        const ret = c.call(ctx, callback, this_arg, 3, &args);
         c.freeValue(ctx, v);
         c.freeValue(ctx, n);
+        if (c.isException(ret) != 0) return ret;
+        c.freeValue(ctx, ret);
     }
     return c.JS_UNDEFINED;
 }

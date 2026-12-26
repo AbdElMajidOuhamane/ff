@@ -148,7 +148,10 @@ fn decodeB64Json(ctx: ?*c.Context, b64: []const u8) ?c.Value {
 fn extractBytesOrStr(ctx: ?*c.Context, val: c.Value, owned: *?[]u8) ?[]const u8 {
     var ab_len: usize = 0;
     if (c.getUint8Array(ctx, &ab_len, val)) |ptr| {
-        return ptr[0..ab_len];
+        if (ab_len == 0) return "";
+        const copy = gpa.dupe(u8, ptr[0..ab_len]) catch return null;
+        owned.* = copy;
+        return copy;
     }
     if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
     var slen: usize = 0;

@@ -472,9 +472,15 @@ fn readInputBytes(ctx: ?*c.Context, val: c.Value, owned_cstr: *?[*:0]const u8) ?
 
 fn jsParse(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     if (argc < 1) return c.throwTypeError(ctx, "CSV.parse: input required");
-    var cstr: ?[*:0]const u8 = null;
-    const input = readInputBytes(ctx, argv[0], &cstr) orelse return c.JS_EXCEPTION;
-    defer if (cstr) |p| c.freeCString(ctx, p);
+    // Validate input type before parsing options, without holding a borrowed
+    // Uint8Array pointer across option getters (which could detach it).
+    if (c.isString(argv[0]) == 0) {
+        var probe_len: usize = 0;
+        if (c.getUint8Array(ctx, &probe_len, argv[0]) == null) {
+            if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+            return c.throwTypeError(ctx, "CSV: expected string or Uint8Array");
+        }
+    }
 
     var custom_headers: std.ArrayList([]u8) = .empty;
     const opts = parseOptions(ctx, if (argc >= 2) argv[1] else c.JS_UNDEFINED, &custom_headers) orelse {
@@ -482,6 +488,14 @@ fn jsParse(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callcon
         custom_headers.deinit(gpa);
         return c.JS_EXCEPTION;
     };
+
+    var cstr: ?[*:0]const u8 = null;
+    const input = readInputBytes(ctx, argv[0], &cstr) orelse {
+        for (custom_headers.items) |h| gpa.free(h);
+        custom_headers.deinit(gpa);
+        return c.JS_EXCEPTION;
+    };
+    defer if (cstr) |p| c.freeCString(ctx, p);
 
     var sp = StreamParser.init(opts);
     sp.headers = custom_headers;

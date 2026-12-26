@@ -52,6 +52,9 @@ var wt_closed_reject: [MAX_WRITABLES]c.Value = undefined;
 var wt_native_write: [MAX_WRITABLES]?NativeWriteFn = @splat(null);
 var wt_native_close: [MAX_WRITABLES]?NativeCloseFn = @splat(null);
 var wt_native_ctx: [MAX_WRITABLES]?*anyopaque = @splat(null);
+var wt_in_write: [MAX_WRITABLES]u16 = @splat(0);
+var wt_deferred_close: [MAX_WRITABLES]u8 = @splat(0); // 0=none, 1=close, 2=abort
+var wt_finalized: [MAX_WRITABLES]bool = @splat(false);
 
 var wt_free: [MAX_WRITABLES]u16 = undefined;
 var wt_free_count: usize = 0;
@@ -115,6 +118,9 @@ pub fn init() void {
         wt_native_write[i] = null;
         wt_native_close[i] = null;
         wt_native_ctx[i] = null;
+        wt_in_write[i] = 0;
+        wt_deferred_close[i] = 0;
+        wt_finalized[i] = false;
     }
     wt_free_count = MAX_WRITABLES;
     checkPoolInvariants();
@@ -153,6 +159,9 @@ fn allocSlot() ?u16 {
     wt_native_write[idx] = null;
     wt_native_close[i_fix(idx)] = null;
     wt_native_ctx[idx] = null;
+    wt_in_write[idx] = 0;
+    wt_deferred_close[idx] = 0;
+    wt_finalized[idx] = false;
     checkPoolInvariants();
     return idx;
 }
@@ -185,6 +194,9 @@ fn releaseSlot(rt: ?*c.Runtime, idx: u16) void {
     wt_native_write[idx] = null;
     wt_native_close[idx] = null;
     wt_native_ctx[idx] = null;
+    wt_in_write[idx] = 0;
+    wt_deferred_close[idx] = 0;
+    wt_finalized[idx] = false;
     wt_state[idx] = .free;
     wt_gen[idx] +%= 1;
     if (wt_gen[idx] == 0) wt_gen[idx] = 1;
@@ -310,40 +322,97 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
                 failNativeSink(ctx, idx);
                 return false;
             };
-            if (!wfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], chunk)) {
+            const native_ctx = wt_native_ctx[idx] orelse {
+                failNativeSink(ctx, idx);
+                return false;
+            };
+            // Defer any reentrant close/abort/finalize until write hook returns
+            // so native_ctx and the slot cannot be freed while on the stack.
+            wt_in_write[idx] += 1;
+            const ok = wfn(ctx, native_ctx, wt_readable_slot[idx], chunk);
+            assert(wt_in_write[idx] > 0);
+            wt_in_write[idx] -= 1;
+
+            if (wt_in_write[idx] == 0) {
+                const was_finalized = wt_finalized[idx];
+                if (wt_deferred_close[idx] != 0) {
+                    const def_mode = wt_deferred_close[idx];
+                    wt_deferred_close[idx] = 0;
+                    if (wt_native_close[idx]) |cfn| {
+                        if (wt_native_ctx[idx]) |nctx| {
+                            wt_native_ctx[idx] = null;
+                            const is_abort = def_mode == 2 or !ok or was_finalized;
+                            const pass_ctx = if (ok and !was_finalized) ctx else null;
+                            _ = cfn(pass_ctx, nctx, wt_readable_slot[idx], is_abort);
+                        }
+                    }
+                }
+                if (was_finalized) {
+                    wt_finalized[idx] = false;
+                    releaseSlot(if (ctx) |cc| c.getRuntime(cc) else null, idx);
+                    if (!ok) {
+                        if (ctx) |cc| {
+                            if (!c.hasException(cc)) {
+                                _ = c.throwTypeError(cc, "Native stream sink failed");
+                            }
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            if (!ok) {
                 failNativeSink(ctx, idx);
                 return false;
             }
             return true;
         },
         .js_sink => {
+            var ok = true;
             if (c.isFunction(ctx, wt_write_fn[idx]) != 0) {
+                wt_in_write[idx] += 1;
                 var args = [_]c.Value{chunk};
                 const res = c.call(ctx, wt_write_fn[idx], wt_sink_obj[idx], 1, &args);
+                assert(wt_in_write[idx] > 0);
+                wt_in_write[idx] -= 1;
                 if (c.isException(res) != 0) {
                     wt_state[idx] = .errored;
-                    return false;
+                    ok = false;
+                } else {
+                    c.freeValue(ctx, res);
                 }
-                c.freeValue(ctx, res);
             }
-            return true;
+            if (wt_in_write[idx] == 0 and wt_finalized[idx]) {
+                wt_finalized[idx] = false;
+                releaseSlot(if (ctx) |cc| c.getRuntime(cc) else null, idx);
+            }
+            return ok;
         },
         .js_transform => {
+            var ok = true;
             if (c.isFunction(ctx, wt_write_fn[idx]) != 0) {
                 const ctrl = c.newObjectClass(ctx, @intCast(tf_controller_class_id));
                 c.setOpaque(ctrl, packHandle(idx, wt_gen[idx]));
                 defer c.freeValue(ctx, ctrl);
+                wt_in_write[idx] += 1;
                 var args = [_]c.Value{ chunk, ctrl };
                 const res = c.call(ctx, wt_write_fn[idx], wt_sink_obj[idx], 2, &args);
+                assert(wt_in_write[idx] > 0);
+                wt_in_write[idx] -= 1;
                 if (c.isException(res) != 0) {
                     wt_state[idx] = .errored;
-                    return false;
+                    ok = false;
+                } else {
+                    c.freeValue(ctx, res);
                 }
-                c.freeValue(ctx, res);
             } else {
                 _ = rs.pushChunk(ctx, wt_readable_slot[idx], chunk);
             }
-            return true;
+            if (wt_in_write[idx] == 0 and wt_finalized[idx]) {
+                wt_finalized[idx] = false;
+                releaseSlot(if (ctx) |cc| c.getRuntime(cc) else null, idx);
+            }
+            return ok;
         },
     }
 }
@@ -358,11 +427,21 @@ pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
     wt_state[idx] = .closed;
     switch (wt_kind[idx]) {
         .native_sink => {
+            if (wt_in_write[idx] > 0) {
+                if (wt_deferred_close[idx] == 0) wt_deferred_close[idx] = 1;
+                settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
+                return true;
+            }
             const cfn = wt_native_close[idx] orelse {
                 settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
                 return true;
             };
-            if (!cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], false)) {
+            const nctx = wt_native_ctx[idx] orelse {
+                settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
+                return true;
+            };
+            wt_native_ctx[idx] = null;
+            if (!cfn(ctx, nctx, wt_readable_slot[idx], false)) {
                 failNativeSink(ctx, idx);
                 return false;
             }
@@ -401,8 +480,14 @@ fn abortSlotSync(ctx: ?*c.Context, idx: u16, reason: c.Value) bool {
     wt_state[idx] = .errored;
     switch (wt_kind[idx]) {
         .native_sink => {
+            if (wt_in_write[idx] > 0) {
+                wt_deferred_close[idx] = 2;
+                return true;
+            }
             const cfn = wt_native_close[idx] orelse return true;
-            return cfn(ctx, wt_native_ctx[idx], wt_readable_slot[idx], true);
+            const nctx = wt_native_ctx[idx] orelse return true;
+            wt_native_ctx[idx] = null;
+            return cfn(ctx, nctx, wt_readable_slot[idx], true);
         },
         .js_sink => {
             if (c.isFunction(ctx, wt_abort_fn[idx]) != 0) {
@@ -442,9 +527,18 @@ fn writableFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
     const h = unpackHandle(ptr);
     if (h.slot >= MAX_WRITABLES) return;
     if (wt_gen[h.slot] != h.gen) return;
-    if (wt_kind[h.slot] == .native_sink and wt_state[h.slot] == .writable) {
-        if (wt_native_close[h.slot]) |cfn| {
-            _ = cfn(null, wt_native_ctx[h.slot], wt_readable_slot[h.slot], true);
+    if (wt_in_write[h.slot] > 0) {
+        // Defer teardown and slot release until writeChunkSync unwinds.
+        wt_finalized[h.slot] = true;
+        if (wt_kind[h.slot] == .native_sink) wt_deferred_close[h.slot] = 2;
+        return;
+    }
+    if (wt_kind[h.slot] == .native_sink) {
+        if (wt_native_ctx[h.slot]) |nctx| {
+            wt_native_ctx[h.slot] = null;
+            if (wt_native_close[h.slot]) |cfn| {
+                _ = cfn(null, nctx, wt_readable_slot[h.slot], true);
+            }
         }
     }
     releaseSlot(rt, h.slot);

@@ -300,35 +300,42 @@ fn socketWriteCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
     return promise;
 }
 
-fn cleanupSlot(ctx: ?*c.Context, slot: usize) void {
+fn cleanupSlotImpl(ctx: ?*c.Context, rt: ?*c.Runtime, slot: usize, from_finalizer: bool) void {
     if (slot >= MAX_TCP or states[slot] == .free) return;
 
-    // Reject in-flight reads
-    if (read_resolves[slot]) |rf| {
-        c.freeValue(ctx, rf);
-        if (read_rejects[slot]) |rej| {
-            defer c.freeValue(ctx, rej);
-            const err_str = c.newStringLen(ctx, "socket closed", 13);
-            var argv = [_]c.Value{err_str};
-            _ = c.call(ctx, rej, c.JS_UNDEFINED, 1, &argv);
-            c.freeValue(ctx, err_str);
+    // Settle or release pending connect/read/write promise handles.
+    // Never invoke JS callbacks during GC finalization.
+    const pending_pairs = [_]struct { res: *?c.Value, rej: *?c.Value }{
+        .{ .res = &connect_resolves[slot], .rej = &connect_rejects[slot] },
+        .{ .res = &read_resolves[slot], .rej = &read_rejects[slot] },
+        .{ .res = &write_resolves[slot], .rej = &write_rejects[slot] },
+    };
+    for (pending_pairs) |pair| {
+        if (pair.res.*) |rf| {
+            if (from_finalizer) {
+                if (rt) |r| c.freeValueRT(r, rf);
+            } else {
+                c.freeValue(ctx, rf);
+            }
+            pair.res.* = null;
         }
-        read_resolves[slot] = null;
-        read_rejects[slot] = null;
-    }
-
-    // Reject in-flight writes
-    if (write_resolves[slot]) |rf| {
-        c.freeValue(ctx, rf);
-        if (write_rejects[slot]) |rej| {
-            defer c.freeValue(ctx, rej);
-            const err_str = c.newStringLen(ctx, "socket closed", 13);
-            var argv = [_]c.Value{err_str};
-            _ = c.call(ctx, rej, c.JS_UNDEFINED, 1, &argv);
-            c.freeValue(ctx, err_str);
+        if (pair.rej.*) |rej| {
+            if (from_finalizer) {
+                if (rt) |r| c.freeValueRT(r, rej);
+            } else {
+                defer c.freeValue(ctx, rej);
+                const err_str = c.newStringLen(ctx, "socket closed", 13);
+                var argv = [_]c.Value{err_str};
+                const ret = c.call(ctx, rej, c.JS_UNDEFINED, 1, &argv);
+                if (c.isException(ret) != 0) {
+                    c.freeValue(ctx, c.getException(ctx));
+                } else {
+                    c.freeValue(ctx, ret);
+                }
+                c.freeValue(ctx, err_str);
+            }
+            pair.rej.* = null;
         }
-        write_resolves[slot] = null;
-        write_rejects[slot] = null;
     }
 
     // Fix: Cancel read, write, and connect watchers before close.
@@ -368,18 +375,17 @@ fn socketCloseCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
     _ = argc;
     _ = argv;
     const slot = liveSlot(ctx, this_val) orelse return c.JS_UNDEFINED;
-    cleanupSlot(ctx, slot);
+    cleanupSlotImpl(ctx, null, slot, false);
     return c.JS_UNDEFINED;
 }
 
 fn tcpFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     const opaque_ptr = c.getOpaque(val, tcp_class_id);
     if (opaque_ptr) |ptr| {
         const h = unpackHandle(ptr);
         const slot = h.slot;
         if (slot < MAX_TCP and gens[slot] == h.gen and states[slot] != .free) {
-            cleanupSlot(slot_ctx[slot], slot);
+            cleanupSlotImpl(null, rt, slot, true);
         }
     }
 }

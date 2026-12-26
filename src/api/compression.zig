@@ -217,7 +217,8 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
         defer c.freeValue(ctx, ab_val);
         var total_len: usize = 0;
         if (c.getArrayBuffer(ctx, &total_len, ab_val)) |ptr| {
-            return if (byte_len == 0) "" else ptr[byte_offset .. byte_offset + byte_len];
+            if (byte_offset > total_len or byte_len > total_len - byte_offset) return "";
+            return if (byte_len == 0) "" else ptr[byte_offset..][0..byte_len];
         }
     } else {
         clearPendingException(ctx);
@@ -233,16 +234,16 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
         defer c.freeValue(ctx, off_val);
         const len_val = c.getPropertyStr(ctx, chunk, "byteLength");
         defer c.freeValue(ctx, len_val);
-        var total_len: usize = 0;
-        if (c.getArrayBuffer(ctx, &total_len, inner_buf)) |ptr| {
-            var dv_off: i64 = 0;
-            var dv_len: i64 = 0;
-            if (c.toInt64(ctx, &dv_off, off_val) == 0 and c.toInt64(ctx, &dv_len, len_val) == 0 and
-                dv_off >= 0 and dv_len >= 0)
-            {
+        var dv_off: i64 = 0;
+        var dv_len: i64 = 0;
+        if (c.toInt64(ctx, &dv_off, off_val) == 0 and c.toInt64(ctx, &dv_len, len_val) == 0 and
+            dv_off >= 0 and dv_len >= 0)
+        {
+            var total_len: usize = 0;
+            if (c.getArrayBuffer(ctx, &total_len, inner_buf)) |ptr| {
                 const off_u: usize = @intCast(dv_off);
                 const len_u: usize = @intCast(dv_len);
-                if (off_u + len_u <= total_len) {
+                if (off_u <= total_len and len_u <= total_len - off_u) {
                     return if (len_u == 0) "" else ptr[off_u..][0..len_u];
                 }
             }

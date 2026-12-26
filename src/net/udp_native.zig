@@ -1,10 +1,10 @@
 //! Native UDP engine: fixed-capacity socket + send-op pools over libxev
 //! completions (kqueue = sendto/recvfrom, io_uring/epoll = sendmsg/recvmsg).
 //!
-//! DOD: SoA slot arrays, zero allocation in send/recv hot paths (zero-copy
-//! buffers held by dupValue refs), reusable completions/states, O(1) slot
-//! free-list, generation counters instead of pointer-chasing handles.
-//! Allocation happens only when JS values are created at settlement time.
+//! DOD: SoA slot arrays, native-owned recv/send staging buffers (immune to
+//! ArrayBuffer.transfer() during async I/O), reusable completions/states,
+//! O(1) slot free-list, and generation counters instead of pointer-chasing
+//! handles. Small async sends use inline per-op storage with zero heap alloc.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -12,9 +12,12 @@ const xev = @import("xev");
 const c = @import("../c.zig").c;
 const engine = @import("../engine/engine.zig");
 
+const gpa = std.heap.smp_allocator;
+
 pub const MAX_SOCKS = 64;
 pub const MAX_SEND_OPS = 64;
 pub const MAX_DATAGRAM = 65507;
+const SEND_INLINE_BYTES: usize = 2048;
 
 const Flags = packed struct(u8) {
     open: bool = false,
@@ -30,6 +33,8 @@ comptime {
     std.debug.assert(MAX_SOCKS > 0);
     std.debug.assert(MAX_SEND_OPS > 0);
     std.debug.assert(MAX_DATAGRAM == 65507);
+    std.debug.assert(SEND_INLINE_BYTES > 0);
+    std.debug.assert(SEND_INLINE_BYTES <= MAX_DATAGRAM);
 }
 
 /// Identity of an in-flight operation: which socket slot it belongs to and
@@ -58,6 +63,8 @@ var recv_ctx: [MAX_SOCKS]SlotCtx = @splat(.{});
 var recv_comps: [MAX_SOCKS]xev.Completion = undefined;
 var recv_states: [MAX_SOCKS]xev.UDP.State = undefined;
 var recv_bufval: [MAX_SOCKS]?c.Value = @splat(null);
+var recv_owned: [MAX_SOCKS]?[]u8 = @splat(null);
+var recv_empty: [1]u8 = .{0};
 var recv_resolve: [MAX_SOCKS]?c.Value = @splat(null);
 var recv_reject: [MAX_SOCKS]?c.Value = @splat(null);
 var recv_with_peer: [MAX_SOCKS]bool = @splat(false);
@@ -74,7 +81,8 @@ var send_comps: [MAX_SEND_OPS]xev.Completion = undefined;
 var send_states: [MAX_SEND_OPS]xev.UDP.State = undefined;
 var send_ctx: [MAX_SEND_OPS]SendCtx = @splat(.{});
 var send_epoch: [MAX_SEND_OPS]u16 = @splat(0);
-var send_data: [MAX_SEND_OPS]?c.Value = @splat(null);
+var send_inline: [MAX_SEND_OPS][SEND_INLINE_BYTES]u8 = undefined;
+var send_heap: [MAX_SEND_OPS]?[]u8 = @splat(null);
 var send_resolve: [MAX_SEND_OPS]?c.Value = @splat(null);
 var send_reject: [MAX_SEND_OPS]?c.Value = @splat(null);
 var send_cancel_comps: [MAX_SEND_OPS]xev.Completion = undefined;
@@ -168,6 +176,16 @@ pub fn peerOf(slot: u16) ?std.Io.net.IpAddress {
 /// exit. Aborted promises reject immediately; buffer refs are released by
 /// the cancel/op callbacks once the kernel can no longer touch them.
 pub fn closeSock(slot: u16, gen: u16) void {
+    closeSockImpl(null, slot, gen, false);
+}
+
+/// Finalizer-safe close: releases pending promise refs via JS_FreeValueRT
+/// without invoking JS callbacks during garbage collection.
+pub fn closeSockFromFinalizer(rt: ?*c.Runtime, slot: u16, gen: u16) void {
+    closeSockImpl(rt, slot, gen, true);
+}
+
+fn closeSockImpl(rt: ?*c.Runtime, slot: u16, gen: u16, from_finalizer: bool) void {
     if (!isOwned(slot, gen) or flags[slot].closing) return;
     flags[slot].closing = true;
     const l = engine.getEventLoop() orelse {
@@ -183,7 +201,12 @@ pub fn closeSock(slot: u16, gen: u16) void {
         // Reject the pending promise now; the buffer ref stays alive
         // (recv_bufval) until the cancel drains — the kernel may still be
         // writing into it on io_uring until the cancellation is applied.
-        if (g_ctx) |ctx| {
+        if (from_finalizer) {
+            if (rt) |r| {
+                if (recv_resolve[slot]) |v| c.freeValueRT(r, v);
+                if (recv_reject[slot]) |rv| c.freeValueRT(r, rv);
+            }
+        } else if (g_ctx) |ctx| {
             if (recv_resolve[slot]) |v| c.freeValue(ctx, v);
             if (recv_reject[slot]) |rv| {
                 rejectWith(ctx, rv, "recvfrom: socket closed");
@@ -201,14 +224,20 @@ pub fn closeSock(slot: u16, gen: u16) void {
     } else {
         flags[slot].recv_drained = true;
     }
-    // Abort in-flight sends on this socket: reject immediately, keep the
-    // data refs until the cancel/send callbacks release them.
+    // Abort in-flight sends on this socket: reject immediately (or just drop
+    // refs during GC finalization); native staging storage stays alive until
+    // cancel/send finishes.
     for (0..MAX_SEND_OPS) |i| {
         const op: u16 = @intCast(i);
         if (!send_used[op]) continue;
         const sc = send_ctx[op];
         if (sc.slot != slot or sc.sock_gen != gen) continue;
-        if (g_ctx) |ctx| {
+        if (from_finalizer) {
+            if (rt) |r| {
+                if (send_resolve[op]) |v| c.freeValueRT(r, v);
+                if (send_reject[op]) |rv| c.freeValueRT(r, rv);
+            }
+        } else if (g_ctx) |ctx| {
             if (send_resolve[op]) |v| c.freeValue(ctx, v);
             if (send_reject[op]) |rv| {
                 rejectWith(ctx, rv, "send: socket closed");
@@ -230,6 +259,10 @@ pub fn closeSock(slot: u16, gen: u16) void {
 
 fn maybeFinalize(slot: u16) void {
     if (!flags[slot].closing or !flags[slot].close_done or !flags[slot].recv_drained) return;
+    if (recv_owned[slot]) |buf| {
+        gpa.free(buf);
+        recv_owned[slot] = null;
+    }
     flags[slot] = .{};
     gens[slot] +%= 1;
     if (gens[slot] == 0) gens[slot] = 1;
@@ -302,8 +335,6 @@ fn cancelSendCb(
     send_resolve[op] = null;
     if (send_reject[op]) |v| c.freeValue(ctx, v);
     send_reject[op] = null;
-    if (send_data[op]) |v| c.freeValue(ctx, v);
-    send_data[op] = null;
     freeSendOp(op);
     return .disarm;
 }
@@ -472,7 +503,17 @@ pub fn submitRecv(
     with_peer: bool,
 ) !void {
     if (flags[slot].recv_armed) return error.RecvPending;
-    const bytes = try writableBytes(ctx, buf_val);
+    const js_bytes = try writableBytes(ctx, buf_val);
+    const want_len: usize = @min(js_bytes.len, MAX_DATAGRAM);
+    const read_slice: []u8 = if (want_len == 0) recv_empty[0..0] else blk: {
+        if (recv_owned[slot]) |existing| {
+            if (existing.len >= want_len) break :blk existing[0..want_len];
+        }
+        const new_buf = try gpa.alloc(u8, want_len);
+        if (recv_owned[slot]) |old| gpa.free(old);
+        recv_owned[slot] = new_buf;
+        break :blk new_buf[0..want_len];
+    };
     const l = engine.getEventLoop() orelse return error.NoLoop;
     g_ctx = ctx;
     if (recv_bufval[slot]) |old| c.freeValue(ctx, old); // reclaim a stale ref
@@ -486,7 +527,7 @@ pub fn submitRecv(
         &l.loop,
         &recv_comps[slot],
         &recv_states[slot],
-        .{ .slice = bytes },
+        .{ .slice = read_slice },
         SlotCtx,
         &recv_ctx[slot],
         recvCb,
@@ -536,6 +577,23 @@ fn recvCb(
     recv_bufval[id] = null;
     recv_resolve[id] = null;
     recv_reject[id] = null;
+
+    const dst = writableBytes(ctx, buf_val) catch {
+        rejectWith(ctx, reject, "recvfrom: buffer detached");
+        return .disarm;
+    };
+    if (n > dst.len) {
+        rejectWith(ctx, reject, "recvfrom: buffer detached or too small");
+        return .disarm;
+    }
+    if (n > 0) {
+        const src = recv_owned[id] orelse {
+            rejectWith(ctx, reject, "recvfrom: internal buffer missing");
+            return .disarm;
+        };
+        std.debug.assert(n <= src.len);
+        @memcpy(dst[0..n], src[0..n]);
+    }
 
     const data = makeDataView(ctx, buf_val, n) catch {
         rejectWith(ctx, reject, "recvfrom: bad buffer");
@@ -634,8 +692,19 @@ pub fn submitSend(
     }
     const l = engine.getEventLoop() orelse return error.NoLoop;
     const op = allocSendOp() orelse return error.SendQueueFull;
+    std.debug.assert(send_heap[op] == null);
+    const payload: []const u8 = if (bytes.len <= SEND_INLINE_BYTES) blk: {
+        if (bytes.len > 0) @memcpy(send_inline[op][0..bytes.len], bytes);
+        break :blk send_inline[op][0..bytes.len];
+    } else blk: {
+        const copy = gpa.dupe(u8, bytes) catch {
+            freeSendOp(op);
+            return error.OutOfMemory;
+        };
+        send_heap[op] = copy;
+        break :blk copy;
+    };
     g_ctx = ctx;
-    if (send_data[op]) |old| c.freeValue(ctx, old); // reclaim stale refs
     if (send_resolve[op]) |old| c.freeValue(ctx, old);
     if (send_reject[op]) |old| c.freeValue(ctx, old);
     send_epoch[op] +%= 1;
@@ -646,7 +715,6 @@ pub fn submitSend(
         .sock_gen = gens[slot],
         .epoch = send_epoch[op],
     };
-    send_data[op] = c.dupValue(ctx, data_val);
     send_resolve[op] = c.dupValue(ctx, resolve);
     send_reject[op] = c.dupValue(ctx, reject);
     socks[slot].write(
@@ -654,7 +722,7 @@ pub fn submitSend(
         &send_comps[op],
         &send_states[op],
         d,
-        .{ .slice = bytes },
+        .{ .slice = payload },
         SendCtx,
         &send_ctx[op],
         sendCb,
@@ -672,6 +740,12 @@ fn allocSendOp() ?u16 {
 }
 
 fn freeSendOp(op: u16) void {
+    if (send_heap[op]) |h| {
+        gpa.free(h);
+        send_heap[op] = null;
+    }
+    send_epoch[op] +%= 1;
+    if (send_epoch[op] == 0) send_epoch[op] = 1;
     send_used[op] = false;
 }
 
@@ -700,10 +774,6 @@ fn sendCb(
     send_reject[op] = null;
     defer c.freeValue(ctx, resolve);
     defer c.freeValue(ctx, reject);
-    if (send_data[op]) |dv| {
-        c.freeValue(ctx, dv);
-        send_data[op] = null;
-    }
     if (gens[c2.slot] != c2.sock_gen or flags[c2.slot].closing) {
         rejectWith(ctx, reject, "send: socket closed");
         return .disarm;

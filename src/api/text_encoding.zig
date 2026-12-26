@@ -101,7 +101,7 @@ fn extractBufferSource(ctx: ?*c.Context, arg: c.Value) BufferBytesResult {
                 clearPendingException(ctx);
                 return .detached;
             };
-            if (byte_offset + byte_length > size) return .detached;
+            if (byte_offset > size or byte_length > size - byte_offset) return .detached;
             return .{ .bytes = if (byte_length > 0) p[byte_offset..][0..byte_length] else "" };
         }
     }
@@ -113,20 +113,20 @@ fn extractBufferSource(ctx: ?*c.Context, arg: c.Value) BufferBytesResult {
         defer c.freeValue(ctx, off_val);
         const len_val = c.getPropertyStr(ctx, arg, "byteLength");
         defer c.freeValue(ctx, len_val);
-        const p = c.getArrayBuffer(ctx, &size, inner_buf) orelse {
-            clearPendingException(ctx);
-            return .detached;
-        };
         var dv_off: i64 = 0;
         var dv_len: i64 = 0;
         if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) {
             clearPendingException(ctx);
             return .detached;
         }
+        const p = c.getArrayBuffer(ctx, &size, inner_buf) orelse {
+            clearPendingException(ctx);
+            return .detached;
+        };
         if (dv_off < 0 or dv_len < 0) return .detached;
         const off_u: usize = @intCast(dv_off);
         const len_u: usize = @intCast(dv_len);
-        if (off_u + len_u > size) return .detached;
+        if (off_u > size or len_u > size - off_u) return .detached;
         return .{ .bytes = if (len_u > 0) p[off_u..][0..len_u] else "" };
     }
 
@@ -243,8 +243,8 @@ fn writableUint8ArrayBytes(ctx: ?*c.Context, arg: c.Value) ?[]u8 {
 
 fn encoderEncodeInto(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     if (argc < 2) return c.throwTypeError(ctx, "TextEncoder.encodeInto requires source and destination");
-    const dst = writableUint8ArrayBytes(ctx, argv[1]) orelse
-        return c.throwTypeError(ctx, "TextEncoder.encodeInto destination must be a Uint8Array");
+    // Coerce source before borrowing destination bytes so a toString() hook
+    // cannot detach/reclaim the destination ArrayBuffer while dst is held.
     var src_slice: []const u8 = "";
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| gpa.free(h);
@@ -254,6 +254,8 @@ fn encoderEncodeInto(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Valu
         src_slice = input.slice;
         heap_buf = input.heap;
     }
+    const dst = writableUint8ArrayBytes(ctx, argv[1]) orelse
+        return c.throwTypeError(ctx, "TextEncoder.encodeInto destination must be a Uint8Array");
 
     const r = utf8EncodeInto(src_slice, dst);
     const out = c.newObject(ctx);

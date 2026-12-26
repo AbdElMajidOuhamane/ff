@@ -178,7 +178,7 @@ fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
         }
         return null;
     };
-    if (byte_offset + byte_length > size) return null;
+    if (byte_offset > size or byte_length > size - byte_offset) return null;
     if (byte_length == 0) return "";
     return base[byte_offset..][0..byte_length];
 }
@@ -197,18 +197,23 @@ fn backingBytesWithDataView(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
     defer c.freeValue(ctx, off_val);
     const len_val = c.getPropertyStr(ctx, arg, "byteLength");
     defer c.freeValue(ctx, len_val);
+    // Coerce offset/length before acquiring the raw ArrayBuffer pointer so
+    // valueOf/toString hooks cannot detach inner_buf while base is held.
+    var dv_off: i64 = 0;
+    var dv_len: i64 = 0;
+    if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) {
+        if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+        return "";
+    }
+    if (dv_off < 0 or dv_len < 0) return "";
     var total_len: usize = 0;
     const base = c.getArrayBuffer(ctx, &total_len, inner_buf) orelse {
         if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
         return "";
     };
-    var dv_off: i64 = 0;
-    var dv_len: i64 = 0;
-    if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) return "";
-    if (dv_off < 0 or dv_len < 0) return "";
     const off_u: usize = @intCast(dv_off);
     const len_u: usize = @intCast(dv_len);
-    if (off_u + len_u > total_len) return "";
+    if (off_u > total_len or len_u > total_len - off_u) return "";
     return if (len_u == 0) "" else base[off_u..][0..len_u];
 }
 

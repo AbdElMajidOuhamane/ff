@@ -443,6 +443,8 @@ var conn_chunk_ptr: []?[*]const u8 = &.{};
 var conn_chunk_len: []usize = &.{};
 var conn_chunk_off: []usize = &.{};
 var conn_chunk_cstr: []?[*c]const u8 = &.{};
+var conn_chunk_owned: []?[]u8 = &.{};
+const STREAM_CHUNK_MAX: usize = 10 * 1024 * 1024;
 var initialized: bool = false;
 
 var tables_arena_state: std.heap.ArenaAllocator = undefined;
@@ -561,6 +563,8 @@ pub fn ensureTables(cap: usize) !void {
     @memset(conn_chunk_off, 0);
     conn_chunk_cstr = try a.alloc(?[*c]const u8, cap);
     @memset(conn_chunk_cstr, null);
+    conn_chunk_owned = try a.alloc(?[]u8, cap);
+    @memset(conn_chunk_owned, null);
     park_token = try a.alloc(u64, cap);
     @memset(park_token, 0);
 
@@ -1471,6 +1475,10 @@ fn acceptCancelCb(
 }
 
 fn cleanupConnChunk(id: usize) void {
+    if (conn_chunk_owned[id]) |buf| {
+        gpa.free(buf);
+        conn_chunk_owned[id] = null;
+    }
     if (conn_chunk_cstr[id]) |cs| {
         if (handler_ctx) |ctx| c.freeCString(ctx, cs);
         conn_chunk_cstr[id] = null;
@@ -1803,7 +1811,7 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
     const max_payload = WRITE_BUF_SIZE - 32;
 
     // 1. If we have a pending oversized chunk in progress:
-    if (conn_chunk_val[id] != null) {
+    if (conn_chunk_ptr[id] != null) {
         const remaining = conn_chunk_len[id] - conn_chunk_off[id];
         const slice_len = @min(remaining, max_payload);
         const data_slice = conn_chunk_ptr[id].?[conn_chunk_off[id]..][0..slice_len];
@@ -1864,14 +1872,63 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
             return true;
         }
 
-        // Oversized chunk: retain and stream in max_payload slices
+        // Oversized chunk: cap size; copy binary suffix so JS ArrayBuffer.transfer(0)
+        // or mutation cannot invalidate or corrupt pending slices.
+        if (bytes_slice.len > STREAM_CHUNK_MAX) {
+            c.freeValue(ctx, chunk_val);
+            if (cstr_to_free) |cs| c.freeCString(ctx, cs);
+            conn_stream[id] = null;
+            readable_stream.setHttpConn(stream_idx, null);
+            if (conn_stream_val[id]) |v| {
+                if (ctx) |c_ctx| c.freeValue(c_ctx, v);
+                conn_stream_val[id] = null;
+            }
+            cleanupConnChunk(id);
+            closeConn(id);
+            return false;
+        }
+
+        const slice_len = max_payload;
+        if (cstr_to_free == null) {
+            const rem = bytes_slice[slice_len..];
+            const owned = gpa.dupe(u8, rem) catch {
+                c.freeValue(ctx, chunk_val);
+                conn_stream[id] = null;
+                readable_stream.setHttpConn(stream_idx, null);
+                if (conn_stream_val[id]) |v| {
+                    if (ctx) |c_ctx| c.freeValue(c_ctx, v);
+                    conn_stream_val[id] = null;
+                }
+                cleanupConnChunk(id);
+                closeConn(id);
+                return false;
+            };
+            conn_chunk_owned[id] = owned;
+            conn_chunk_val[id] = null;
+            conn_chunk_cstr[id] = null;
+            conn_chunk_ptr[id] = owned.ptr;
+            conn_chunk_len[id] = owned.len;
+            conn_chunk_off[id] = 0;
+
+            const data_slice = bytes_slice[0..slice_len];
+            appendHex(w, &pos, slice_len);
+            pushStr(w, &pos, "\r\n");
+            @memcpy(w[pos..][0..slice_len], data_slice);
+            pos += slice_len;
+            pushStr(w, &pos, "\r\n");
+            write_lens[id] = pos;
+            write_offsets[id] = 0;
+            c.freeValue(ctx, chunk_val);
+            return true;
+        }
+
+        // QuickJS strings are immutable; retain cstr zero-copy across slices.
         conn_chunk_val[id] = chunk_val;
         conn_chunk_ptr[id] = bytes_slice.ptr;
         conn_chunk_len[id] = bytes_slice.len;
         conn_chunk_off[id] = 0;
         conn_chunk_cstr[id] = cstr_to_free;
 
-        const slice_len = max_payload;
         const data_slice = bytes_slice[0..slice_len];
 
         appendHex(w, &pos, slice_len);
@@ -4026,6 +4083,7 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
         conn_chunk_len[i] = 0;
         conn_chunk_off[i] = 0;
         conn_chunk_cstr[i] = null;
+        conn_chunk_owned[i] = null;
     }
     free_count = max_conn;
     @memset(read_armed_bits, 0);
