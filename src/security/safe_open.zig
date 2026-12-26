@@ -49,11 +49,21 @@ fn errnoToFsError(e: std.posix.E) anyerror {
     };
 }
 
+const ROOT_TRAVERSE_FLAGS: std.posix.O = if (builtin.os.tag == .linux)
+    .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }
+else
+    .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true };
+
+const TRAVERSE_DIR_FLAGS: std.posix.O = if (builtin.os.tag == .linux)
+    .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }
+else
+    .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+
 fn openRootDir() !std.posix.fd_t {
     return std.posix.openatZ(
         std.posix.AT.FDCWD,
         "/",
-        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        ROOT_TRAVERSE_FLAGS,
         0,
     );
 }
@@ -110,7 +120,7 @@ fn openPinnedImpl(canon_path: []const u8, leaf_flags: std.posix.O, mode: std.pos
         const next_fd = std.posix.openatZ(
             dir_fd,
             zname,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            TRAVERSE_DIR_FLAGS,
             0,
         ) catch |err| {
             closeFd(dir_fd);
@@ -170,7 +180,7 @@ pub fn openParentDirPinned(canon_path: []const u8) !PinnedParent {
         const next_fd = std.posix.openatZ(
             dir_fd,
             zname,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            TRAVERSE_DIR_FLAGS,
             0,
         ) catch |err| {
             closeFd(dir_fd);
@@ -187,7 +197,14 @@ pub fn openParentDirPinned(canon_path: []const u8) !PinnedParent {
 
 /// Open a directory at `canon_path` using `O_NOFOLLOW` on every component.
 pub fn openPinnedDir(canon_path: []const u8) !std.posix.fd_t {
-    if (std.mem.eql(u8, canon_path, "/")) return openRootDir();
+    if (std.mem.eql(u8, canon_path, "/")) {
+        return std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            "/",
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+    }
     return openPinnedImpl(
         canon_path,
         .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
@@ -284,7 +301,7 @@ pub fn mkdirCanon(canon_path: []const u8, recursive: bool) !void {
         const next_fd = std.posix.openatZ(
             dir_fd,
             zname,
-            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            TRAVERSE_DIR_FLAGS,
             0,
         ) catch |err| switch (err) {
             error.FileNotFound => blk: {
@@ -296,7 +313,7 @@ pub fn mkdirCanon(canon_path: []const u8, recursive: bool) !void {
                 break :blk try std.posix.openatZ(
                     dir_fd,
                     zname,
-                    .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+                    TRAVERSE_DIR_FLAGS,
                     0,
                 );
             },
@@ -490,12 +507,7 @@ pub fn globCanon(
     return out.toOwnedSlice(alloc);
 }
 
-/// Open `canon_path` (must already be canonicalized and checked against policy)
-/// via `openPinnedRead` and read up to `max_bytes`.
-pub fn readFileCanon(alloc: std.mem.Allocator, canon_path: []const u8, max_bytes: usize) ![]u8 {
-    const fd = try openPinnedRead(canon_path);
-    defer closeFd(fd);
-
+fn readAllFromFd(alloc: std.mem.Allocator, fd: std.posix.fd_t, max_bytes: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var buf: [8192]u8 = undefined;
@@ -506,6 +518,14 @@ pub fn readFileCanon(alloc: std.mem.Allocator, canon_path: []const u8, max_bytes
         try out.appendSlice(alloc, buf[0..n]);
     } else return error.FileTooBig;
     return out.toOwnedSlice(alloc);
+}
+
+/// Open `canon_path` (must already be canonicalized and checked against policy)
+/// via `openPinnedRead` and read up to `max_bytes`.
+pub fn readFileCanon(alloc: std.mem.Allocator, canon_path: []const u8, max_bytes: usize) ![]u8 {
+    const fd = try openPinnedRead(canon_path);
+    defer closeFd(fd);
+    return readAllFromFd(alloc, fd, max_bytes);
 }
 
 /// Open `canon_path` (must already be canonicalized and checked against policy)
@@ -524,6 +544,91 @@ pub fn writeFileCanon(canon_path: []const u8, data: []const u8) !void {
         if (rc == 0) return error.Unexpected;
         written += @intCast(rc);
     }
+}
+
+fn isFdRegularFile(fd: std.posix.fd_t) bool {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx = std.mem.zeroes(linux.Statx);
+        const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+        return linux.errno(rc) == .SUCCESS and (stx.mode & linux.S.IFMT) == linux.S.IFREG;
+    } else {
+        var st: std.c.Stat = undefined;
+        const rc = std.c.fstat(fd, &st);
+        return rc == 0 and (st.mode & std.c.S.IFMT) == std.c.S.IFREG;
+    }
+}
+
+fn validateSingleComponent(name: []const u8) !void {
+    if (name.len == 0 or name.len > MAX_COMPONENT_LEN) return error.InvalidPath;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidPath;
+}
+
+/// Open an immediate subdirectory of `parent_fd` without following symlinks.
+pub fn openSubdirNoFollow(parent_fd: std.posix.fd_t, name: []const u8) !std.posix.fd_t {
+    try validateSingleComponent(name);
+    var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+    @memcpy(zbuf[0..name.len], name);
+    zbuf[name.len] = 0;
+    const zname: [*:0]const u8 = @ptrCast(zbuf[0..name.len :0]);
+    return std.posix.openatZ(
+        parent_fd,
+        zname,
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+        0,
+    );
+}
+
+/// Read a regular file relative to `base_fd` without following symlinks on any
+/// component and without blocking on FIFOs/special files.
+pub fn readRegularFileRelNoFollow(
+    base_fd: std.posix.fd_t,
+    rel_path: []const u8,
+    alloc: std.mem.Allocator,
+    max_bytes: usize,
+) ![]u8 {
+    if (rel_path.len == 0 or rel_path[0] == '/') return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, rel_path, 0) != null) return error.InvalidPath;
+
+    var owned_dir: ?std.posix.fd_t = null;
+    defer if (owned_dir) |fd| closeFd(fd);
+    var cur_fd = base_fd;
+    var rest = rel_path;
+    var comp_count: usize = 0;
+
+    while (rest.len > 0) {
+        comp_count += 1;
+        if (comp_count > MAX_COMPONENTS) return error.NameTooLong;
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+        try validateSingleComponent(comp);
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+
+        if (slash) |idx| {
+            const next_fd = try std.posix.openatZ(cur_fd, zname, TRAVERSE_DIR_FLAGS, 0);
+            if (owned_dir) |old| closeFd(old);
+            owned_dir = next_fd;
+            cur_fd = next_fd;
+            rest = rest[idx + 1 ..];
+            continue;
+        }
+
+        const fd = try std.posix.openatZ(
+            cur_fd,
+            zname,
+            .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+            0,
+        );
+        defer closeFd(fd);
+        if (!isFdRegularFile(fd)) return error.NotRegularFile;
+        return readAllFromFd(alloc, fd, max_bytes);
+    }
+    return error.InvalidPath;
 }
 
 /// Canonicalize `path` and read its contents via `openPinnedRead` up to `max_bytes`.
@@ -573,7 +678,12 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     defer std.testing.allocator.free(link_canon);
     try std.testing.expectError(error.SymLinkLoop, openPinnedRead(link_canon));
     try std.testing.expectError(error.SymLinkLoop, openPinnedWrite(link_canon));
-    try std.testing.expectError(error.NotDir, openPinnedRead("/tmp/ff_no_such_dir_xyz/file"));
+    const missing_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/ff_no_such_dir_xyz/file", .{canon_base});
+    defer std.testing.allocator.free(missing_path);
+    try std.testing.expectError(error.FileNotFound, openPinnedRead(missing_path));
+    const notdir_path = try std.fmt.allocPrint(std.testing.allocator, "{s}/sub/data.txt/child", .{canon_base});
+    defer std.testing.allocator.free(notdir_path);
+    try std.testing.expectError(error.NotDir, openPinnedRead(notdir_path));
     try std.testing.expectError(error.InvalidPath, openPinnedRead("/"));
 
     // Verify pinned directory operations: mkdirCanon, existsCanon, readdirCanon, globCanon, rmCanon, verifyPathNoSymlinks
@@ -620,4 +730,17 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     try rmCanon(link_nf, false);
     try std.testing.expect(!existsCanon(link_canon));
     try std.testing.expect(existsCanon(canon_file));
+
+    // readRegularFileRelNoFollow must read regular files and reject leaf & parent symlinks.
+    const io2 = std.Io.Threaded.global_single_threaded.io();
+    var base_dir = try std.Io.Dir.cwd().openDir(io2, base, .{});
+    defer base_dir.close(io2);
+    const rel_ok = try readRegularFileRelNoFollow(base_dir.handle, "sub/data.txt", std.testing.allocator, 1024);
+    defer std.testing.allocator.free(rel_ok);
+    try std.testing.expectEqualStrings("canon-hello", rel_ok);
+    try std.Io.Dir.cwd().symLink(io2, file_path, base ++ "/rel_leaf_link.js", .{});
+    try std.testing.expectError(error.SymLinkLoop, readRegularFileRelNoFollow(base_dir.handle, "rel_leaf_link.js", std.testing.allocator, 1024));
+    try std.Io.Dir.cwd().symLink(io2, base ++ "/sub", base ++ "/rel_dir_link", .{});
+    const dir_link_res = readRegularFileRelNoFollow(base_dir.handle, "rel_dir_link/data.txt", std.testing.allocator, 1024);
+    try std.testing.expect(if (dir_link_res) |_| false else |err| (err == error.SymLinkLoop or err == error.NotDir));
 }

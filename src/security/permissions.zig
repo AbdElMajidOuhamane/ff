@@ -953,6 +953,7 @@ fn parseNetScope(alloc: std.mem.Allocator, raw: []const u8) !NetScope {
     } else if (std.mem.startsWith(u8, host, "*.")) {
         wildcard = true;
         host = host[2..];
+        if (host.len == 0 or host[0] == '.') return error.InvalidScope;
     }
 
     var host_canon_buf: [256]u8 = undefined;
@@ -1467,6 +1468,9 @@ test "IPv6 bracket scopes, isPermissionFlag, and invalid flag errors" {
     try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--deny-write="}));
     try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--allow-ffi=1"}));
     try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--allow-net=[::1"}));
+    try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--allow-net=*."}));
+    try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--allow-net=*.:443"}));
+    try std.testing.expectError(error.InvalidScope, Config.parse(alloc, &.{"--allow-net=*..example.com"}));
     try std.testing.expectError(error.UnknownPermissionFlag, Config.parse(alloc, &.{"--deny-foo=bar"}));
     try std.testing.expectError(error.UnknownPermissionFlag, Config.parse(alloc, &.{"--allow-foo=bar"}));
 }
