@@ -22,14 +22,14 @@ pub const SinkKind = enum(u8) {
 pub const NativeWriteFn = *const fn (
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool;
 
 pub const NativeCloseFn = *const fn (
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool;
 
@@ -39,6 +39,11 @@ var wt_gen: [MAX_WRITABLES]u16 = @splat(0);
 var wt_locked: [MAX_WRITABLES]bool = @splat(false);
 var wt_kind: [MAX_WRITABLES]SinkKind = @splat(.js_sink);
 var wt_readable_slot: [MAX_WRITABLES]u16 = @splat(0);
+var wt_readable_gen: [MAX_WRITABLES]u16 = @splat(0);
+
+inline fn readableHandle(idx: u16) rs.StreamHandle {
+    return .{ .slot = wt_readable_slot[idx], .gen = wt_readable_gen[idx] };
+}
 
 // Cold JS callback / native hook columns (only read/written when slot is live).
 var wt_write_fn: [MAX_WRITABLES]c.Value = undefined;
@@ -107,6 +112,7 @@ pub fn init() void {
         wt_locked[i] = false;
         wt_kind[i] = .js_sink;
         wt_readable_slot[i] = 0;
+        wt_readable_gen[i] = 0;
         wt_write_fn[i] = c.JS_UNDEFINED;
         wt_close_fn[i] = c.JS_UNDEFINED;
         wt_abort_fn[i] = c.JS_UNDEFINED;
@@ -148,6 +154,7 @@ fn allocSlot() ?u16 {
     wt_locked[idx] = false;
     wt_kind[idx] = .js_sink;
     wt_readable_slot[idx] = 0;
+    wt_readable_gen[idx] = 0;
     wt_write_fn[idx] = c.JS_UNDEFINED;
     wt_close_fn[idx] = c.JS_UNDEFINED;
     wt_abort_fn[idx] = c.JS_UNDEFINED;
@@ -233,6 +240,7 @@ pub fn createNativeWritable(
     const idx = allocSlot() orelse return null;
     wt_kind[idx] = .native_sink;
     wt_readable_slot[idx] = readable_slot;
+    wt_readable_gen[idx] = rs.handleOf(readable_slot).gen;
     wt_native_write[idx] = write_fn;
     wt_native_close[idx] = close_fn;
     wt_native_ctx[idx] = native_ctx;
@@ -306,7 +314,7 @@ fn failNativeSink(ctx: ?*c.Context, idx: u16) void {
     if (c.isUndefined(wt_error[idx]) == 0) c.freeValue(c_ctx, wt_error[idx]);
     wt_error[idx] = c.dupValue(c_ctx, exc);
     settleWriterClosed(c_ctx, idx, false, wt_error[idx]);
-    rs.errorStream(c_ctx, wt_readable_slot[idx], exc);
+    rs.errorStreamChecked(c_ctx, readableHandle(idx), exc);
     _ = c.throw(c_ctx, exc);
 }
 
@@ -329,7 +337,7 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
             // Defer any reentrant close/abort/finalize until write hook returns
             // so native_ctx and the slot cannot be freed while on the stack.
             wt_in_write[idx] += 1;
-            const ok = wfn(ctx, native_ctx, wt_readable_slot[idx], chunk);
+            const ok = wfn(ctx, native_ctx, readableHandle(idx), chunk);
             assert(wt_in_write[idx] > 0);
             wt_in_write[idx] -= 1;
 
@@ -343,7 +351,7 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
                             wt_native_ctx[idx] = null;
                             const is_abort = def_mode == 2 or !ok or was_finalized;
                             const pass_ctx = if (ok and !was_finalized) ctx else null;
-                            _ = cfn(pass_ctx, nctx, wt_readable_slot[idx], is_abort);
+                            _ = cfn(pass_ctx, nctx, readableHandle(idx), is_abort);
                         }
                     }
                 }
@@ -406,7 +414,7 @@ pub fn writeChunkSync(ctx: ?*c.Context, idx: u16, chunk: c.Value) bool {
                     c.freeValue(ctx, res);
                 }
             } else {
-                _ = rs.pushChunk(ctx, wt_readable_slot[idx], chunk);
+                _ = rs.pushChunkChecked(ctx, readableHandle(idx), chunk);
             }
             if (wt_in_write[idx] == 0 and wt_finalized[idx]) {
                 wt_finalized[idx] = false;
@@ -441,7 +449,7 @@ pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
                 return true;
             };
             wt_native_ctx[idx] = null;
-            if (!cfn(ctx, nctx, wt_readable_slot[idx], false)) {
+            if (!cfn(ctx, nctx, readableHandle(idx), false)) {
                 failNativeSink(ctx, idx);
                 return false;
             }
@@ -467,7 +475,7 @@ pub fn closeSlotSync(ctx: ?*c.Context, idx: u16) bool {
                 if (c.isException(res) != 0) return false;
                 c.freeValue(ctx, res);
             }
-            rs.closeStream(ctx, wt_readable_slot[idx]);
+            rs.closeStreamChecked(ctx, readableHandle(idx));
             settleWriterClosed(ctx, idx, true, c.JS_UNDEFINED);
             return true;
         },
@@ -487,7 +495,7 @@ fn abortSlotSync(ctx: ?*c.Context, idx: u16, reason: c.Value) bool {
             const cfn = wt_native_close[idx] orelse return true;
             const nctx = wt_native_ctx[idx] orelse return true;
             wt_native_ctx[idx] = null;
-            return cfn(ctx, nctx, wt_readable_slot[idx], true);
+            return cfn(ctx, nctx, readableHandle(idx), true);
         },
         .js_sink => {
             if (c.isFunction(ctx, wt_abort_fn[idx]) != 0) {
@@ -499,7 +507,7 @@ fn abortSlotSync(ctx: ?*c.Context, idx: u16, reason: c.Value) bool {
             return true;
         },
         .js_transform => {
-            rs.closeStream(ctx, wt_readable_slot[idx]);
+            rs.closeStreamChecked(ctx, readableHandle(idx));
             return true;
         },
     }
@@ -537,7 +545,7 @@ fn writableFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
         if (wt_native_ctx[h.slot]) |nctx| {
             wt_native_ctx[h.slot] = null;
             if (wt_native_close[h.slot]) |cfn| {
-                _ = cfn(null, nctx, wt_readable_slot[h.slot], true);
+                _ = cfn(null, nctx, readableHandle(h.slot), true);
             }
         }
     }
@@ -662,14 +670,14 @@ fn writerReleaseLock(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Val
 fn tfControllerEnqueue(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const idx = liveSlot(ctx, this_val, tf_controller_class_id) orelse return c.JS_UNDEFINED;
     if (argc > 0) {
-        _ = rs.pushChunk(ctx, wt_readable_slot[idx], argv[0]);
+        _ = rs.pushChunkChecked(ctx, readableHandle(idx), argv[0]);
     }
     return c.JS_UNDEFINED;
 }
 
 fn tfControllerTerminate(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
     const idx = liveSlot(ctx, this_val, tf_controller_class_id) orelse return c.JS_UNDEFINED;
-    rs.closeStream(ctx, wt_readable_slot[idx]);
+    rs.closeStreamChecked(ctx, readableHandle(idx));
     return c.JS_UNDEFINED;
 }
 
@@ -685,6 +693,7 @@ fn transformConstructor(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.V
 
     wt_kind[w_slot] = .js_transform;
     wt_readable_slot[w_slot] = r_slot;
+    wt_readable_gen[w_slot] = rs.handleOf(r_slot).gen;
 
     if (argc > 0 and c.isObject(argv[0]) != 0) {
         wt_sink_obj[w_slot] = c.dupValue(ctx, argv[0]);
@@ -919,14 +928,14 @@ test "writable_stream: lock/release, abort, flush, pipeTo and pipeThrough" {
 
     // Native sink: failNativeSink (without JS exception -> 274, 278, 258, 499-504), null close_hook (345), GC while writable (429-430)
     const Hooks = struct {
-        fn failWrite(_: ?*c.Context, _: ?*anyopaque, _: u16, _: c.Value) bool {
+        fn failWrite(_: ?*c.Context, _: ?*anyopaque, _: rs.StreamHandle, _: c.Value) bool {
             return false;
         }
-        fn okWrite(_: ?*c.Context, _: ?*anyopaque, _: u16, _: c.Value) bool {
+        fn okWrite(_: ?*c.Context, _: ?*anyopaque, _: rs.StreamHandle, _: c.Value) bool {
             return true;
         }
-        fn okClose(_: ?*c.Context, _: ?*anyopaque, r_slot: u16, _: bool) bool {
-            _ = r_slot;
+        fn okClose(_: ?*c.Context, _: ?*anyopaque, r_handle: rs.StreamHandle, _: bool) bool {
+            _ = r_handle;
             return true;
         }
     };

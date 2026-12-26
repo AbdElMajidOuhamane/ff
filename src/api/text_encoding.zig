@@ -1063,7 +1063,7 @@ fn flushPendingHighSurrogate(
 fn encoderStreamWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const ec: *EncoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -1110,13 +1110,13 @@ fn encoderStreamWriteHook(
     const u8_arr = c.newUint8ArrayCopy(ctx, out.items.ptr, out.items.len);
     if (c.isException(u8_arr) != 0) return false;
     defer c.freeValue(ctx, u8_arr);
-    return rs.pushChunk(ctx, readable_slot, u8_arr);
+    return rs.pushChunkChecked(ctx, readable, u8_arr);
 }
 
 fn encoderStreamCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const ec: *EncoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -1129,10 +1129,10 @@ fn encoderStreamCloseHook(
         const u8_arr = c.newUint8ArrayCopy(ctx, fffd.ptr, fffd.len);
         if (c.isException(u8_arr) == 0) {
             defer c.freeValue(ctx, u8_arr);
-            _ = rs.pushChunk(ctx, readable_slot, u8_arr);
+            _ = rs.pushChunkChecked(ctx, readable, u8_arr);
         }
     }
-    if (ctx != null) rs.closeStream(ctx, readable_slot);
+    if (ctx != null) rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
@@ -1185,7 +1185,7 @@ const DecoderStreamCtx = struct {
 fn decoderStreamWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const dc: *DecoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -1214,13 +1214,13 @@ fn decoderStreamWriteHook(
     const s = c.newStringLen(ctx, out.items.ptr, out.items.len);
     if (c.isException(s) != 0) return false;
     defer c.freeValue(ctx, s);
-    return rs.pushChunk(ctx, readable_slot, s);
+    return rs.pushChunkChecked(ctx, readable, s);
 }
 
 fn decoderStreamCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const dc: *DecoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -1229,7 +1229,7 @@ fn decoderStreamCloseHook(
     dc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -1250,10 +1250,10 @@ fn decoderStreamCloseHook(
         const s = c.newStringLen(ctx, out.items.ptr, out.items.len);
         if (c.isException(s) != 0) return false;
         defer c.freeValue(ctx, s);
-        if (!rs.pushChunk(ctx, readable_slot, s)) return false;
+        if (!rs.pushChunkChecked(ctx, readable, s)) return false;
     }
 
-    rs.closeStream(ctx, readable_slot);
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 

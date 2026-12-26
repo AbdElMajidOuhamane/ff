@@ -160,6 +160,35 @@ fn settleReaderClosed(ctx: ?*c.Context, idx: u16, resolved: bool, val: c.Value) 
     st_closed_reject[idx] = c.JS_UNDEFINED;
 }
 
+pub const StreamHandle = struct {
+    slot: u16,
+    gen: u16,
+};
+
+pub fn handleOf(idx: u16) StreamHandle {
+    if (idx >= MAX_STREAMS or st_state[idx] == .free) return .{ .slot = idx, .gen = 0 };
+    return .{ .slot = idx, .gen = st_gen[idx] };
+}
+
+pub fn isLive(h: StreamHandle) bool {
+    return h.slot < MAX_STREAMS and st_state[h.slot] != .free and h.gen != 0 and st_gen[h.slot] == h.gen;
+}
+
+pub fn closeStreamChecked(ctx: ?*c.Context, h: StreamHandle) void {
+    if (!isLive(h)) return;
+    closeStream(ctx, h.slot);
+}
+
+pub fn errorStreamChecked(ctx: ?*c.Context, h: StreamHandle, err_val: c.Value) void {
+    if (!isLive(h)) return;
+    errorStream(ctx, h.slot, err_val);
+}
+
+pub fn pushChunkChecked(ctx: ?*c.Context, h: StreamHandle, val: c.Value) bool {
+    if (!isLive(h)) return true; // Paired readable was collected; drop chunk safely.
+    return pushChunk(ctx, h.slot, val);
+}
+
 pub fn closeStream(ctx: ?*c.Context, idx: u16) void {
     if (idx >= MAX_STREAMS or st_state[idx] == .free) return;
     st_state[idx] = .closed;
@@ -312,6 +341,7 @@ fn streamFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
             st_locked[idx] = false;
             st_state[idx] = .free;
             st_gen[idx] +%= 1;
+            if (st_gen[idx] == 0) st_gen[idx] = 1;
             st_free[st_free_count] = idx;
             st_free_count += 1;
             checkPoolInvariants();

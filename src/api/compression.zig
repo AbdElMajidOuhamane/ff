@@ -255,18 +255,18 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
     return null;
 }
 
-fn pushUint8ArrayChunk(ctx: ?*c.Context, r_slot: u16, bytes: []const u8) bool {
+fn pushUint8ArrayChunk(ctx: ?*c.Context, readable: rs.StreamHandle, bytes: []const u8) bool {
     if (bytes.len == 0) return true;
     const u8_arr = c.newUint8ArrayCopy(ctx, bytes.ptr, bytes.len);
     if (c.isException(u8_arr) != 0) return false;
     defer c.freeValue(ctx, u8_arr);
-    return rs.pushChunk(ctx, r_slot, u8_arr);
+    return rs.pushChunkChecked(ctx, readable, u8_arr);
 }
 
 fn compressWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const cc: *CompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -286,7 +286,7 @@ fn compressWriteHook(
             return false;
         }
         cc.total_out += produced.len;
-        if (!pushUint8ArrayChunk(ctx, readable_slot, produced)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, produced)) return false;
         cc.out.clearRetainingCapacity();
     }
     return true;
@@ -295,7 +295,7 @@ fn compressWriteHook(
 fn compressCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const cc: *CompressCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -304,7 +304,7 @@ fn compressCloseHook(
     cc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -319,16 +319,16 @@ fn compressCloseHook(
             _ = c.throwRangeError(ctx, "CompressionStream output exceeds 64 MiB limit");
             return false;
         }
-        if (!pushUint8ArrayChunk(ctx, readable_slot, produced)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, produced)) return false;
     }
-    rs.closeStream(ctx, readable_slot);
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
 fn decompressWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const dc: *DecompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -354,7 +354,7 @@ fn decompressWriteHook(
     // callers await reader.read() before writer.close()).
     if (decompressBytes(gpa, dc.fmt, dc.in_buf.items)) |out| {
         defer gpa.free(out);
-        if (!pushUint8ArrayChunk(ctx, readable_slot, out)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, out)) return false;
         dc.in_buf.clearRetainingCapacity();
         dc.emitted = true;
     } else |err| switch (err) {
@@ -370,7 +370,7 @@ fn decompressWriteHook(
 fn decompressCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const dc: *DecompressCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -379,11 +379,11 @@ fn decompressCloseHook(
     dc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
     if (dc.emitted) {
-        rs.closeStream(ctx, readable_slot);
+        rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -397,8 +397,8 @@ fn decompressCloseHook(
     };
     defer gpa.free(out);
 
-    if (!pushUint8ArrayChunk(ctx, readable_slot, out)) return false;
-    rs.closeStream(ctx, readable_slot);
+    if (!pushUint8ArrayChunk(ctx, readable, out)) return false;
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
