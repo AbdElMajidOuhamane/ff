@@ -1071,4 +1071,209 @@ import { check, done } from "./lib.mjs";
   check("WritableStream mid-write drop completes safely", wrote === 4);
 }
 
+// JSON.stringify / TOML.stringify / CSV.stringify reentrant scratch guards
+{
+  const big = JSON.stringify({
+    a: {
+      toJSON() {
+        JSON.stringify("x".repeat(20000));
+        return "ok";
+      },
+    },
+  });
+  check("JSON.stringify reentrant >16KiB toJSON does not crash", big === '{"a":"ok"}');
+
+  const sub = JSON.stringify({
+    p: "AAAAAA",
+    c: {
+      toJSON() {
+        JSON.stringify({ admin: true });
+        return 1;
+      },
+    },
+  });
+  check("JSON.stringify reentrant toJSON preserves outer object", sub === '{"p":"AAAAAA","c":1}');
+
+  const t = {
+    a: 1,
+    get b() {
+      TOML.stringify({ x: 1 });
+      return 2;
+    },
+    c: 3,
+  };
+  const tomlOut = TOML.stringify(t);
+  check("TOML.stringify reentrant getter preserves all fields", tomlOut.includes("a = 1") && tomlOut.includes("b = 2") && tomlOut.includes("c = 3"));
+
+  const c1 = [
+    ["H1"],
+    [{ toString() { CSV.stringify([[9]]); return "X"; } }],
+  ];
+  const csvOut = CSV.stringify(c1);
+  check("CSV.stringify reentrant toString preserves prior rows", csvOut === "H1\r\nX\r\n");
+}
+
+// SQLite statement cache reentrancy (FIFO eviction + duplicate active SQL)
+{
+  const db = Database.open(":memory:");
+  db.execNoArgs("CREATE TABLE t(x)");
+  let ok = true;
+  for (let k = 0; k < 100; k++) {
+    const params = {
+      length: 1,
+      get 0() {
+        for (let i = 0; i < 70; i++) db.row("SELECT " + k + "_" + i + " AS v");
+        return 7;
+      },
+    };
+    const r = db.row("SELECT ? AS v", params);
+    if (!r || r.v !== 7) ok = false;
+  }
+  // Same-SQL recursive query inside param getter must not reset outer statement
+  const dupParams = {
+    length: 1,
+    get 0() {
+      db.row("SELECT ? AS v", [99]);
+      return 42;
+    },
+  };
+  const rDup = db.row("SELECT ? AS v", dupParams);
+  db.close();
+  check("SQLite cache survives reentrant eviction and same-SQL recursion", ok && rDup && rDup.v === 42);
+}
+
+// Transform/native stream writables must not inject into recycled ReadableStream slots
+{
+  let tes = new TextEncoderStream();
+  const ws = tes.writable;
+  const w = ws.getWriter();
+  tes = null;
+  // Encourage GC/slot reuse
+  for (let i = 0; i < 200; i++) {
+    const tmp = new Array(128).fill(i);
+    if (tmp[0] === -1) break;
+  }
+  const s = new ReadableStream({
+    start(c) {
+      c.enqueue("CLEAN");
+    },
+  });
+  const r = s.getReader();
+  const first = await r.read();
+  await w.write("HELLO");
+  let nextVal = null;
+  const race = await Promise.race([
+    r.read().then((res) => res.value),
+    new Promise((res) => setTimeout(() => res("NO_INJECTION"), 30)),
+  ]);
+  nextVal = race;
+  check(
+    "TextEncoderStream does not inject into recycled ReadableStream slot",
+    first.value === "CLEAN" && nextVal === "NO_INJECTION",
+  );
+}
+
+// FFI handle revocation + lib.close() reentrancy during argument coercion (skipped on -Dffi=false builds)
+function isFfiCompiledIn() {
+  try {
+    ffi.dlopen("__ff_ffi_probe_nonexistent__", {});
+  } catch (e) {
+    if (String(e && e.message ? e.message : e).includes("FFI not compiled in")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+if (typeof globalThis.ffi !== "undefined" && ffi.allowed && isFfiCompiledIn()) {
+  const ch = child_process.spawn(
+    process.argv[0],
+    [
+      "--allow-ffi",
+      "-e",
+      `
+        const libPath = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+        const lib = ffi.dlopen(libPath, {
+          getpid: { parameters: [], result: "i32" },
+          abs: { parameters: ["i32"], result: "i32" },
+          malloc: { parameters: ["usize"], result: "pointer" },
+          free: { parameters: ["pointer"], result: "void" },
+        });
+        const pid = lib.symbols.getpid();
+        if (pid <= 0) throw new Error("bad pid");
+        const p = lib.symbols.malloc(8);
+        if (!p) throw new Error("malloc failed");
+        const beforeByte = p.getUint8(0);
+        // Closing library inside argument valueOf() must throw instead of calling closed handle
+        let closeThrew = false;
+        try {
+          lib.symbols.abs({ valueOf() { lib.close(); return -5; } });
+        } catch (e) {
+          closeThrew = String(e).includes("closed");
+        }
+        if (!closeThrew) throw new Error("expected closed error on reentrant lib.close()");
+        const lib2 = ffi.dlopen(libPath, {
+          getpid: { parameters: [], result: "i32" },
+          free: { parameters: ["pointer"], result: "void" },
+        });
+        permissions.revoke({ name: "ffi" });
+        let symDenied = false;
+        try { lib2.symbols.getpid(); } catch (e) { symDenied = String(e).includes("PermissionDenied"); }
+        let viewDenied = false;
+        try { p.getUint8(0); } catch (e) { viewDenied = String(e).includes("PermissionDenied"); }
+        if (!symDenied || !viewDenied) throw new Error("revocation failed: sym=" + symDenied + " view=" + viewDenied + " before=" + beforeByte);
+        lib2.close();
+        console.log("FFI_REV_OK");
+      `,
+    ],
+  );
+  await ch.wait();
+  const out = new TextDecoder().decode(ch.stderr);
+  check("FFI revocation blocks existing handles and views; reentrant close blocked", out.includes("FFI_REV_OK"));
+}
+
+// TCP write() and UDP bind()/sendto() re-validate handles after JS coercions/getters
+{
+  const tcpSock = {
+    s: null,
+  };
+  let tcpSrv = http.serve({ port: 0, hostname: "127.0.0.1" }, () => new Response("ok"));
+  tcpSock.s = await tcp.connect("127.0.0.1", tcpSrv.port);
+  let tcpThrew = false;
+  try {
+    await tcpSock.s.write({
+      toString() {
+        tcpSock.s.close();
+        return "GET / HTTP/1.1\r\n\r\n";
+      },
+    });
+  } catch (_) {
+    tcpThrew = true;
+  }
+  await tcpSrv.close();
+  check("TCP write rejects when toString() closes socket", tcpThrew);
+
+  const u = udp.socket("inet");
+  let udpBindThrew = false;
+  try {
+    u.bind({
+      get address() {
+        u.close();
+        return "127.0.0.1";
+      },
+      port: 0,
+    });
+  } catch (_) {
+    udpBindThrew = true;
+  }
+  check("UDP bind rejects when option getter closes socket", udpBindThrew);
+}
+
+// --allow-net=*. must be rejected as InvalidScope
+{
+  const ch = child_process.spawn(process.argv[0], ["--allow-net=*.", "-e", "console.log('BAD')"]);
+  const code = await ch.wait();
+  check("--allow-net=*. is rejected as InvalidScope", code !== 0);
+}
+
 done();
