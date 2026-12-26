@@ -564,7 +564,7 @@ fn extractHeadersData(ctx: ?*c.Context, this_val: c.Value) ?*HeadersData {
 }
 
 pub fn headersGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 1) return c.JS_NULL;
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_NULL;
     var name_buf: [64]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_NULL;
@@ -576,7 +576,7 @@ pub fn headersGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
 }
 
 pub fn headersGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 1) return c.newArray(ctx);
     const data = extractHeadersData(ctx, this_val) orelse return c.newArray(ctx);
     var name_buf: [64]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.newArray(ctx);
@@ -602,7 +602,7 @@ pub fn headersGetSetCookie(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c
 }
 
 pub fn headersHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 1) return c.JS_FALSE;
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_FALSE;
     var name_buf: [64]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_FALSE;
@@ -620,7 +620,7 @@ fn throwHeaderError(ctx: ?*c.Context, err: anyerror) c.Value {
 }
 
 pub fn headersSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 2) return c.throwTypeError(ctx, "Headers.set requires name and value");
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_UNDEFINED;
     var name_buf: [64]u8 = undefined;
     var value_buf: [128]u8 = undefined;
@@ -633,7 +633,7 @@ pub fn headersSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
 }
 
 pub fn headersAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 2) return c.throwTypeError(ctx, "Headers.append requires name and value");
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_UNDEFINED;
     var name_buf: [64]u8 = undefined;
     var value_buf: [128]u8 = undefined;
@@ -646,14 +646,14 @@ pub fn headersAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c
 }
 
 pub fn headersDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
+    if (argc < 1) return c.JS_UNDEFINED;
     const data = extractHeadersData(ctx, this_val) orelse return c.JS_UNDEFINED;
     var name_buf: [64]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_UNDEFINED;
     defer name.deinit();
     var val: ?ExtractedStr = null;
     var vbuf: [128]u8 = undefined;
-    if (c.isUndefined(argv[1]) == 0 and c.isNull(argv[1]) == 0) {
+    if (argc >= 2 and c.isUndefined(argv[1]) == 0 and c.isNull(argv[1]) == 0) {
         val = extractStringAuto(ctx, argv[1], &vbuf);
     }
     defer if (val) |v| v.deinit();

@@ -20,14 +20,20 @@ pub const MAX_KEY_PARTS: usize = 32;
 pub const SCRATCH_RETAIN_MAX: usize = 16 * 1024;
 
 threadlocal var tls_parse_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_parse_scratch_in_use: bool = false;
 threadlocal var tls_ser_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_ser_scratch_in_use: bool = false;
 
-fn acquireScratch(buf: *std.ArrayList(u8)) *std.ArrayList(u8) {
+fn acquireScratch(buf: *std.ArrayList(u8), in_use: *bool) *std.ArrayList(u8) {
+    assert(!in_use.*);
+    in_use.* = true;
     buf.clearRetainingCapacity();
     return buf;
 }
 
-fn releaseScratch(buf: *std.ArrayList(u8)) void {
+fn releaseScratch(buf: *std.ArrayList(u8), in_use: *bool) void {
+    assert(in_use.*);
+    in_use.* = false;
     if (buf.capacity > SCRATCH_RETAIN_MAX) {
         buf.deinit(gpa);
         buf.* = .empty;
@@ -597,8 +603,10 @@ pub fn parseSlice(ctx: ?*c.Context, input: []const u8) c.Value {
     if (input.len > MAX_INPUT_BYTES) {
         return c.throwRangeError(ctx, "TOML.parse input exceeds maximum size");
     }
-    const scratch = acquireScratch(&tls_parse_scratch);
-    defer releaseScratch(scratch);
+    const use_tls = !tls_parse_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const scratch = if (use_tls) acquireScratch(&tls_parse_scratch, &tls_parse_scratch_in_use) else &local_buf;
+    defer if (use_tls) releaseScratch(scratch, &tls_parse_scratch_in_use) else local_buf.deinit(gpa);
 
     var p = Parser{
         .ctx = ctx,
@@ -996,8 +1004,10 @@ fn jsStringify(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
     if (argc < 1 or c.isObject(argv[0]) == 0 or c.isArray(ctx, argv[0]) != 0 or c.isNull(argv[0]) != 0) {
         return c.throwTypeError(ctx, "TOML.stringify: object argument required");
     }
-    const out = acquireScratch(&tls_ser_scratch);
-    defer releaseScratch(out);
+    const use_tls = !tls_ser_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const out = if (use_tls) acquireScratch(&tls_ser_scratch, &tls_ser_scratch_in_use) else &local_buf;
+    defer if (use_tls) releaseScratch(out, &tls_ser_scratch_in_use) else local_buf.deinit(gpa);
     serializeTable(ctx, argv[0], "", out, gpa, 0) catch |err| switch (err) {
         error.CircularReference => return c.throwTypeError(ctx, "TOML.stringify: circular reference"),
         error.DepthExceeded => return c.throwRangeError(ctx, "TOML.stringify: maximum depth exceeded"),

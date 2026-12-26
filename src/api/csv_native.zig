@@ -22,6 +22,7 @@ pub const SCRATCH_RETAIN_MAX: usize = 16 * 1024;
 pub var csv_parser_class_id: c.ClassID = 0;
 
 threadlocal var tls_ser_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_ser_scratch_in_use: bool = false;
 
 pub const HeadersMode = enum(u8) {
     none,
@@ -557,13 +558,24 @@ fn jsStringify(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
     }
     const opts = parseOptions(ctx, if (argc >= 2) argv[1] else c.JS_UNDEFINED, &custom_headers) orelse return c.JS_EXCEPTION;
 
-    const out = &tls_ser_scratch;
-    out.clearRetainingCapacity();
-    defer if (out.capacity > SCRATCH_RETAIN_MAX) {
-        out.deinit(gpa);
-        out.* = .empty;
+    const use_tls = !tls_ser_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const out = if (use_tls) blk: {
+        tls_ser_scratch_in_use = true;
+        tls_ser_scratch.clearRetainingCapacity();
+        break :blk &tls_ser_scratch;
+    } else &local_buf;
+    defer if (use_tls) {
+        assert(tls_ser_scratch_in_use);
+        tls_ser_scratch_in_use = false;
+        if (out.capacity > SCRATCH_RETAIN_MAX) {
+            out.deinit(gpa);
+            out.* = .empty;
+        } else {
+            out.clearRetainingCapacity();
+        }
     } else {
-        out.clearRetainingCapacity();
+        local_buf.deinit(gpa);
     };
 
     const len_v = c.getPropertyStr(ctx, argv[0], "length");
