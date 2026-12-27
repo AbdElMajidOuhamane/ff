@@ -102,6 +102,7 @@ pub fn registerSafeVfs() ?[*:0]const u8 {
 const gpa = std.heap.smp_allocator;
 
 var db_class_id: c.ClassID = 0;
+var stmt_class_id: c.ClassID = 0;
 
 fn sqliteFree(p: ?*anyopaque) callconv(.c) void {
     std.c.free(p);
@@ -368,58 +369,182 @@ fn jsValueToBind(
     }
 }
 
+const CollectedParams = struct {
+    vals: []c.Value = &.{},
+    names: [][]u8 = &.{},
+    vals_heap: ?[]c.Value = null,
+    names_heap: ?[][]u8 = null,
+    is_named: bool = false,
+
+    fn deinit(self: *CollectedParams, ctx: ?*c.Context) void {
+        for (self.vals) |v| c.freeValue(ctx, v);
+        if (self.vals_heap) |mem| gpa.free(mem);
+        for (self.names) |n| gpa.free(n);
+        if (self.names_heap) |mem| gpa.free(mem);
+        self.* = .{};
+    }
+};
+
+fn isPositionalParams(ctx: ?*c.Context, params_val: c.Value) !bool {
+    if (c.isArray(ctx, params_val) != 0) return true;
+    if (c.isObject(params_val) == 0 or c.isNull(params_val) != 0) return true;
+    const len_atom = c.newAtom(ctx, "length");
+    defer c.freeAtom(ctx, len_atom);
+    const has_len = c.hasProperty(ctx, params_val, len_atom);
+    if (has_len < 0) return error.JsException;
+    if (has_len == 0) return false;
+    const len_val = c.getProperty(ctx, params_val, len_atom);
+    if (c.isException(len_val) != 0) return error.JsException;
+    defer c.freeValue(ctx, len_val);
+    return c.isNumber(len_val) != 0;
+}
+
 fn collectJsParams(
     ctx: ?*c.Context,
     params_val: c.Value,
     stack_buf: *[STACK_BIND_PARAMS]c.Value,
-    heap_out: *?[]c.Value,
-) ![]c.Value {
-    heap_out.* = null;
-    const len_val = c.getPropertyStr(ctx, params_val, "length");
-    if (c.isException(len_val) != 0) return error.JsException;
-    defer c.freeValue(ctx, len_val);
+) !CollectedParams {
+    var result: CollectedParams = .{};
+    errdefer result.deinit(ctx);
 
-    var arr_len: i32 = 0;
-    if (c.toInt32(ctx, &arr_len, len_val) != 0) return error.JsException;
-    if (arr_len < 0 or arr_len > MAX_BIND_PARAMS) return error.BindFailed;
+    if (c.isUndefined(params_val) != 0 or c.isNull(params_val) != 0) {
+        return result;
+    }
 
-    const count: usize = @intCast(arr_len);
-    const out: []c.Value = if (count <= STACK_BIND_PARAMS)
+    if (try isPositionalParams(ctx, params_val)) {
+        const len_val = c.getPropertyStr(ctx, params_val, "length");
+        if (c.isException(len_val) != 0) return error.JsException;
+        defer c.freeValue(ctx, len_val);
+
+        var arr_len: i32 = 0;
+        if (c.toInt32(ctx, &arr_len, len_val) != 0) return error.JsException;
+        if (arr_len < 0 or arr_len > MAX_BIND_PARAMS) return error.BindFailed;
+
+        const count: usize = @intCast(arr_len);
+        const out: []c.Value = if (count <= STACK_BIND_PARAMS)
+            stack_buf[0..count]
+        else blk: {
+            const mem = gpa.alloc(c.Value, count) catch return error.OutOfMemory;
+            result.vals_heap = mem;
+            break :blk mem;
+        };
+
+        var filled: usize = 0;
+        while (filled < count) : (filled += 1) {
+            const elem = c.getPropertyUint32(ctx, params_val, @intCast(filled));
+            if (c.isException(elem) != 0) {
+                result.vals = out[0..filled];
+                return error.JsException;
+            }
+            out[filled] = elem;
+        }
+        result.vals = out;
+        result.is_named = false;
+        return result;
+    }
+
+    // Named parameters dictionary: { id: 1 }, { ":id": 1 }, { "$id": 1 }, { "@id": 1 }.
+    var ptab: [*c]c.PropertyEnum = null;
+    var plen: u32 = 0;
+    if (c.getOwnPropertyNames(ctx, &ptab, &plen, params_val, c.GPN_STRING_MASK | c.GPN_ENUM_ONLY) != 0) {
+        return error.JsException;
+    }
+    defer c.freePropertyEnum(ctx, ptab, plen);
+    if (plen > MAX_BIND_PARAMS) return error.BindFailed;
+    const count: usize = plen;
+    if (count == 0) {
+        result.is_named = true;
+        return result;
+    }
+
+    const vals: []c.Value = if (count <= STACK_BIND_PARAMS)
         stack_buf[0..count]
     else blk: {
         const mem = gpa.alloc(c.Value, count) catch return error.OutOfMemory;
-        heap_out.* = mem;
+        result.vals_heap = mem;
         break :blk mem;
     };
+    const names = gpa.alloc([]u8, count) catch {
+        if (result.vals_heap) |mem| {
+            gpa.free(mem);
+            result.vals_heap = null;
+        }
+        return error.OutOfMemory;
+    };
+    result.names_heap = names;
 
     var filled: usize = 0;
-    errdefer {
-        for (out[0..filled]) |v| c.freeValue(ctx, v);
-        if (heap_out.*) |mem| {
-            gpa.free(mem);
-            heap_out.* = null;
-        }
-    }
     while (filled < count) : (filled += 1) {
-        const elem = c.getPropertyUint32(ctx, params_val, @intCast(filled));
-        if (c.isException(elem) != 0) return error.JsException;
-        out[filled] = elem;
+        const atom = ptab[filled].atom;
+        var nlen: usize = 0;
+        const ncstr = c.atomToCStringLen(ctx, &nlen, atom) orelse {
+            result.vals = vals[0..filled];
+            result.names = names[0..filled];
+            return error.JsException;
+        };
+        defer c.freeCString(ctx, ncstr);
+        const name_dup = gpa.dupe(u8, ncstr[0..nlen]) catch {
+            result.vals = vals[0..filled];
+            result.names = names[0..filled];
+            return error.OutOfMemory;
+        };
+        const prop_val = c.getProperty(ctx, params_val, atom);
+        if (c.isException(prop_val) != 0) {
+            gpa.free(name_dup);
+            result.vals = vals[0..filled];
+            result.names = names[0..filled];
+            return error.JsException;
+        }
+        names[filled] = name_dup;
+        vals[filled] = prop_val;
     }
-    return out;
+    result.vals = vals;
+    result.names = names;
+    result.is_named = true;
+    return result;
 }
 
-fn freeCollectedParams(ctx: ?*c.Context, vals: []c.Value, heap_opt: ?[]c.Value) void {
-    for (vals) |v| c.freeValue(ctx, v);
-    if (heap_opt) |mem| gpa.free(mem);
+fn bindNamedParam(
+    ctx: ?*c.Context,
+    stmt: *sqlite_c.sqlite3_stmt,
+    name: []const u8,
+    val: c.Value,
+) !void {
+    if (name.len == 0 or name.len > 255) return;
+    var zbuf: [257]u8 = undefined;
+    @memcpy(zbuf[0..name.len], name);
+    zbuf[name.len] = 0;
+    const exact_idx = sqlite_c.sqlite3_bind_parameter_index(stmt, @ptrCast(&zbuf));
+    if (exact_idx > 0) {
+        try jsValueToBind(ctx, stmt, exact_idx, val);
+        return;
+    }
+    if (name[0] == ':' or name[0] == '$' or name[0] == '@') return;
+    const prefixes = [_]u8{ ':', '$', '@' };
+    @memcpy(zbuf[1 .. 1 + name.len], name);
+    zbuf[1 + name.len] = 0;
+    for (prefixes) |pref| {
+        zbuf[0] = pref;
+        const idx = sqlite_c.sqlite3_bind_parameter_index(stmt, @ptrCast(&zbuf));
+        if (idx > 0) {
+            try jsValueToBind(ctx, stmt, idx, val);
+        }
+    }
 }
 
 fn bindCollectedParams(
     ctx: ?*c.Context,
     stmt: *sqlite_c.sqlite3_stmt,
-    vals: []const c.Value,
+    params: *const CollectedParams,
 ) !void {
-    for (vals, 0..) |elem, i| {
-        try jsValueToBind(ctx, stmt, @intCast(i + 1), elem); // SQLite uses 1-based index.
+    if (!params.is_named) {
+        for (params.vals, 0..) |elem, i| {
+            try jsValueToBind(ctx, stmt, @intCast(i + 1), elem); // SQLite uses 1-based index.
+        }
+        return;
+    }
+    for (params.names, params.vals) |name, elem| {
+        try bindNamedParam(ctx, stmt, name, elem);
     }
 }
 
@@ -524,17 +649,16 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
     var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
-    var p_heap: ?[]c.Value = null;
-    const params: []c.Value = if (argc >= 2)
-        collectJsParams(ctx, argv[1], &p_stack, &p_heap) catch |err| {
+    var params: CollectedParams = if (argc >= 2)
+        collectJsParams(ctx, argv[1], &p_stack) catch |err| {
             if (err == error.JsException) return c.JS_EXCEPTION;
             if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         }
     else
-        &.{};
-    defer freeCollectedParams(ctx, params, p_heap);
+        .{};
+    defer params.deinit(ctx);
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
@@ -543,8 +667,8 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     };
     defer db.finish(stmt);
 
-    if (params.len > 0) {
-        bindCollectedParams(ctx, stmt, params) catch {
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
@@ -584,17 +708,16 @@ fn jsRow(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
     var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
-    var p_heap: ?[]c.Value = null;
-    const params: []c.Value = if (argc >= 2)
-        collectJsParams(ctx, argv[1], &p_stack, &p_heap) catch |err| {
+    var params: CollectedParams = if (argc >= 2)
+        collectJsParams(ctx, argv[1], &p_stack) catch |err| {
             if (err == error.JsException) return c.JS_EXCEPTION;
             if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         }
     else
-        &.{};
-    defer freeCollectedParams(ctx, params, p_heap);
+        .{};
+    defer params.deinit(ctx);
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
@@ -603,8 +726,8 @@ fn jsRow(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
     };
     defer db.finish(stmt);
 
-    if (params.len > 0) {
-        bindCollectedParams(ctx, stmt, params) catch {
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
@@ -648,17 +771,16 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
     var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
-    var p_heap: ?[]c.Value = null;
-    const params: []c.Value = if (argc >= 2)
-        collectJsParams(ctx, argv[1], &p_stack, &p_heap) catch |err| {
+    var params: CollectedParams = if (argc >= 2)
+        collectJsParams(ctx, argv[1], &p_stack) catch |err| {
             if (err == error.JsException) return c.JS_EXCEPTION;
             if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         }
     else
-        &.{};
-    defer freeCollectedParams(ctx, params, p_heap);
+        .{};
+    defer params.deinit(ctx);
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = db.prepare(sql_ptr[0..sql_len]) catch {
@@ -667,8 +789,8 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     };
     defer db.finish(stmt);
 
-    if (params.len > 0) {
-        bindCollectedParams(ctx, stmt, params) catch {
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
             return c.JS_EXCEPTION;
         };
@@ -701,6 +823,285 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     }
 
     return arr;
+}
+
+// ── Explicit Prepared Statement (db.prepare / stmt.finalize) ─────
+
+const StmtObj = struct {
+    db_obj: c.Value,
+    stmt: ?*sqlite_c.sqlite3_stmt,
+    finalized: bool = false,
+    in_use: bool = false,
+};
+
+fn getStmtDb(ctx: ?*c.Context, s: *const StmtObj) ?*Db {
+    return getDbOpaque(ctx, s.db_obj);
+}
+
+fn stmtMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) callconv(.c) void {
+    if (c.getOpaque(val, stmt_class_id)) |ptr| {
+        const s: *StmtObj = @ptrCast(@alignCast(ptr));
+        c.markValue(rt, s.db_obj, mark_func);
+    }
+}
+
+fn stmtFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
+    if (c.getOpaque(val, stmt_class_id)) |ptr| {
+        const s: *StmtObj = @ptrCast(@alignCast(ptr));
+        if (s.stmt) |st| {
+            _ = sqlite_c.sqlite3_finalize(st);
+            s.stmt = null;
+        }
+        c.freeValueRT(rt, s.db_obj);
+        gpa.destroy(s);
+    }
+}
+
+fn getStmtObj(ctx: ?*c.Context, this_val: c.Value) ?*StmtObj {
+    const ptr = c.getOpaque2(ctx, this_val, stmt_class_id) orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
+
+fn stmtFinishUse(s: *StmtObj) void {
+    std.debug.assert(s.in_use);
+    s.in_use = false;
+    if (s.finalized) {
+        if (s.stmt) |st| {
+            _ = sqlite_c.sqlite3_finalize(st);
+            s.stmt = null;
+        }
+    } else if (s.stmt) |st| {
+        _ = sqlite_c.sqlite3_reset(st);
+        _ = sqlite_c.sqlite3_clear_bindings(st);
+    }
+}
+
+fn jsPrepare(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (argc < 1) return c.throwTypeError(ctx, "prepare requires a SQL string");
+    const db = getDbOpaque(ctx, this_val) orelse return c.throwTypeError(ctx, "prepare: invalid database");
+    db.enter();
+    defer db.leave();
+
+    var sql_len: usize = 0;
+    const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
+    defer c.freeCString(ctx, sql_ptr);
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
+    const sql = sql_ptr[0..sql_len];
+    if (Db.containsVacuumInto(sql)) return c.throwTypeError(ctx, "VACUUM INTO is disallowed");
+
+    var raw_stmt: ?*sqlite_c.sqlite3_stmt = null;
+    const rc = sqlite_c.sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &raw_stmt, null);
+    if (rc != sqlite_c.SQLITE_OK or raw_stmt == null) {
+        throwSqliteErr(ctx, db.handle);
+        return c.JS_EXCEPTION;
+    }
+
+    const wrap = gpa.create(StmtObj) catch {
+        _ = sqlite_c.sqlite3_finalize(raw_stmt.?);
+        return c.throwOutOfMemory(ctx);
+    };
+    wrap.* = .{
+        .db_obj = c.dupValue(ctx, this_val),
+        .stmt = raw_stmt.?,
+    };
+    const obj = c.newObjectClass(ctx, stmt_class_id);
+    if (c.isException(obj) != 0) {
+        _ = sqlite_c.sqlite3_finalize(raw_stmt.?);
+        c.freeValue(ctx, wrap.db_obj);
+        gpa.destroy(wrap);
+        return obj;
+    }
+    c.setOpaque(obj, @ptrCast(wrap));
+    return obj;
+}
+
+fn jsStmtRun(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const s = getStmtObj(ctx, this_val) orelse return c.throwTypeError(ctx, "run: invalid statement");
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    const db = getStmtDb(ctx, s) orelse return c.throwTypeError(ctx, "database is closed");
+    if (s.in_use) return c.throwTypeError(ctx, "statement is already in use");
+    db.enter();
+    defer db.leave();
+    s.in_use = true;
+    defer stmtFinishUse(s);
+
+    var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
+    var params: CollectedParams = if (argc >= 1)
+        collectJsParams(ctx, argv[0], &p_stack) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
+            if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        }
+    else
+        .{};
+    defer params.deinit(ctx);
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
+
+    const stmt = s.stmt.?;
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        };
+        if (s.finalized or db.closed) return c.throwTypeError(ctx, "statement or database closed");
+    }
+
+    for (0..10_000_000) |_| {
+        const rc = sqlite_c.sqlite3_step(stmt);
+        if (rc == sqlite_c.SQLITE_DONE) break;
+        if (rc == sqlite_c.SQLITE_ROW) continue;
+        throwSqliteErr(ctx, db.handle);
+        return c.JS_EXCEPTION;
+    } else {
+        return c.throwRangeError(ctx, "sqlite: step limit exceeded");
+    }
+
+    const res = c.newObject(ctx);
+    _ = c.definePropertyValueStr(ctx, res, "changes", c.newInt32(ctx, sqlite_c.sqlite3_changes(db.handle)), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, res, "lastInsertRowid", c.newInt64(ctx, sqlite_c.sqlite3_last_insert_rowid(db.handle)), c.PROP_C_W_E);
+    return res;
+}
+
+fn jsStmtGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const s = getStmtObj(ctx, this_val) orelse return c.throwTypeError(ctx, "get: invalid statement");
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    const db = getStmtDb(ctx, s) orelse return c.throwTypeError(ctx, "database is closed");
+    if (s.in_use) return c.throwTypeError(ctx, "statement is already in use");
+    db.enter();
+    defer db.leave();
+    s.in_use = true;
+    defer stmtFinishUse(s);
+
+    var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
+    var params: CollectedParams = if (argc >= 1)
+        collectJsParams(ctx, argv[0], &p_stack) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
+            if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        }
+    else
+        .{};
+    defer params.deinit(ctx);
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
+
+    const stmt = s.stmt.?;
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        };
+        if (s.finalized or db.closed) return c.throwTypeError(ctx, "statement or database closed");
+    }
+
+    const cols = columnNamesAlloc(ctx, stmt) orelse return c.throwOutOfMemory(ctx);
+    defer freeColumnNames(ctx, cols);
+
+    const rc = sqlite_c.sqlite3_step(stmt);
+    if (rc == sqlite_c.SQLITE_ROW) {
+        return buildRowObject(ctx, stmt, cols) catch {
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        };
+    }
+    if (rc != sqlite_c.SQLITE_DONE) {
+        throwSqliteErr(ctx, db.handle);
+        return c.JS_EXCEPTION;
+    }
+    return c.JS_NULL;
+}
+
+fn jsStmtAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const s = getStmtObj(ctx, this_val) orelse return c.throwTypeError(ctx, "all: invalid statement");
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    const db = getStmtDb(ctx, s) orelse return c.throwTypeError(ctx, "database is closed");
+    if (s.in_use) return c.throwTypeError(ctx, "statement is already in use");
+    db.enter();
+    defer db.leave();
+    s.in_use = true;
+    defer stmtFinishUse(s);
+
+    var p_stack: [STACK_BIND_PARAMS]c.Value = undefined;
+    var params: CollectedParams = if (argc >= 1)
+        collectJsParams(ctx, argv[0], &p_stack) catch |err| {
+            if (err == error.JsException) return c.JS_EXCEPTION;
+            if (err == error.OutOfMemory) return c.throwOutOfMemory(ctx);
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        }
+    else
+        .{};
+    defer params.deinit(ctx);
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    if (db.closed) return c.throwTypeError(ctx, "database is closed");
+
+    const stmt = s.stmt.?;
+    if (params.vals.len > 0) {
+        bindCollectedParams(ctx, stmt, &params) catch {
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        };
+        if (s.finalized or db.closed) return c.throwTypeError(ctx, "statement or database closed");
+    }
+
+    const cols = columnNamesAlloc(ctx, stmt) orelse return c.throwOutOfMemory(ctx);
+    defer freeColumnNames(ctx, cols);
+
+    const arr = c.newArray(ctx);
+    var idx: u32 = 0;
+    for (0..10_000_000) |_| {
+        const rc = sqlite_c.sqlite3_step(stmt);
+        if (rc == sqlite_c.SQLITE_DONE) break;
+        if (rc != sqlite_c.SQLITE_ROW) {
+            c.freeValue(ctx, arr);
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        }
+        const row_obj = buildRowObject(ctx, stmt, cols) catch {
+            c.freeValue(ctx, arr);
+            throwSqliteErr(ctx, db.handle);
+            return c.JS_EXCEPTION;
+        };
+        _ = c.setPropertyUint32(ctx, arr, idx, row_obj);
+        idx += 1;
+    } else {
+        c.freeValue(ctx, arr);
+        return c.throwRangeError(ctx, "sqlite: step limit exceeded");
+    }
+    return arr;
+}
+
+fn jsStmtColumns(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const s = getStmtObj(ctx, this_val) orelse return c.throwTypeError(ctx, "columns: invalid statement");
+    if (s.finalized or s.stmt == null) return c.throwTypeError(ctx, "statement is finalized");
+    const db = getStmtDb(ctx, s) orelse return c.throwTypeError(ctx, "database is closed");
+    _ = db;
+    const stmt = s.stmt.?;
+    const n = sqlite_c.sqlite3_column_count(stmt);
+    const arr = c.newArray(ctx);
+    var i: c_int = 0;
+    while (i < n) : (i += 1) {
+        const name_ptr = sqlite_c.sqlite3_column_name(stmt, i);
+        const val = if (name_ptr) |np| c.newStringLen(ctx, np, std.mem.len(np)) else c.JS_NULL;
+        _ = c.setPropertyUint32(ctx, arr, @intCast(i), val);
+    }
+    return arr;
+}
+
+fn jsStmtFinalize(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const s = getStmtObj(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (s.finalized) return c.JS_UNDEFINED;
+    s.finalized = true;
+    if (!s.in_use) {
+        if (s.stmt) |st| {
+            _ = sqlite_c.sqlite3_finalize(st);
+            s.stmt = null;
+        }
+    }
+    return c.JS_UNDEFINED;
 }
 
 // ── JS callback: db.close() ──────────────────────────────────────
@@ -1033,7 +1434,28 @@ pub fn setup(ctx: *c.Context) void {
         const transaction_fn = c.newCFunction(ctx, jsTransaction, "transaction", 1);
         _ = c.definePropertyValueStr(ctx, proto, "transaction", transaction_fn, c.PROP_C_W_E);
 
+        const prepare_fn = c.newCFunction(ctx, jsPrepare, "prepare", 1);
+        _ = c.definePropertyValueStr(ctx, proto, "prepare", prepare_fn, c.PROP_C_W_E);
+
         c.setClassProto(ctx, db_class_id, proto);
+    }
+
+    {
+        var stmt_def = c.ClassDef{
+            .class_name = "Statement",
+            .finalizer = stmtFinalizer,
+            .gc_mark = stmtMark,
+        };
+        _ = c.newClassID(c.getRuntime(ctx), &stmt_class_id);
+        _ = c.newClass(c.getRuntime(ctx), stmt_class_id, &stmt_def);
+
+        const s_proto = c.newObject(ctx);
+        _ = c.definePropertyValueStr(ctx, s_proto, "run", c.newCFunction(ctx, jsStmtRun, "run", 1), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, s_proto, "get", c.newCFunction(ctx, jsStmtGet, "get", 1), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, s_proto, "all", c.newCFunction(ctx, jsStmtAll, "all", 1), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, s_proto, "columns", c.newCFunction(ctx, jsStmtColumns, "columns", 0), c.PROP_C_W_E);
+        _ = c.definePropertyValueStr(ctx, s_proto, "finalize", c.newCFunction(ctx, jsStmtFinalize, "finalize", 0), c.PROP_C_W_E);
+        c.setClassProto(ctx, stmt_class_id, s_proto);
     }
 
     const global = c.getGlobalObject(ctx);
