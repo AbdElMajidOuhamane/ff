@@ -530,9 +530,13 @@ pub fn setup(ctx: ?*c.Context) void {
     _ = c.definePropertyValueStr(ctx, r_ctor, "prototype", c.getClassProto(ctx, router_class_id), c.PROP_CONFIGURABLE);
     _ = c.definePropertyValueStr(ctx, global, "Router", r_ctor, c.PROP_C_W_E);
 
-    const u_ctor = c.newCFunction2(ctx, urlPatternConstructor, "URLPattern", 1, c.JS_CFUNC_constructor, 0);
-    _ = c.definePropertyValueStr(ctx, u_ctor, "prototype", c.getClassProto(ctx, urlpattern_class_id), c.PROP_CONFIGURABLE);
-    _ = c.definePropertyValueStr(ctx, global, "URLPattern", u_ctor, c.PROP_C_W_E);
+    const u_existing = c.getPropertyStr(ctx, global, "URLPattern");
+    defer c.freeValue(ctx, u_existing);
+    if (c.isUndefined(u_existing) != 0) {
+        const u_ctor = c.newCFunction2(ctx, urlPatternConstructor, "URLPattern", 1, c.JS_CFUNC_constructor, 0);
+        _ = c.definePropertyValueStr(ctx, u_ctor, "prototype", c.getClassProto(ctx, urlpattern_class_id), c.PROP_CONFIGURABLE);
+        _ = c.definePropertyValueStr(ctx, global, "URLPattern", u_ctor, c.PROP_C_W_E);
+    }
 }
 
 // ── Unit Tests ──────────────────────────────────────────────────────────────

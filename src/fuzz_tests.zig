@@ -23,6 +23,7 @@ const Fuzzers = .{
     .env_file = @import("util/env_file_fuzz.zig"),
     .formdata = @import("types/formdata_fuzz.zig"),
     .url = @import("api/url_fuzz.zig"),
+    .url_pattern = @import("api/url_pattern_fuzz.zig"),
     .pg_dsn = @import("api/sql_fuzz.zig"),
     .json_native = @import("api/json_native_fuzz.zig"),
     .toml = @import("api/toml_native_fuzz.zig"),
