@@ -205,10 +205,7 @@ pub fn connect(
 }
 
 /// Direct TLS connection without an HTTP proxy.
-///
-/// IP-literal hosts fail closed: std.crypto.tls.Client does not verify IP SANs,
-/// and disabling host verification would accept any certificate signed by the
-/// configured CA. Use a DNS name, or add explicit IP-SAN verification here.
+/// Supports DNS hostnames and IPv4/IPv6 literals via std.crypto.Certificate SAN matching.
 pub fn connectDirect(
     client: *Client,
     host: HostName,
@@ -218,7 +215,7 @@ pub fn connectDirect(
 }
 
 /// Direct TLS connection to a pre-validated IpAddress (prevents DNS rebinding),
-/// while using `host` for TLS SNI, certificate verification, and connection pool key.
+/// while using `host` for TLS SNI/IP-SAN verification and connection pool key.
 pub fn connectTlsAddr(
     client: *Client,
     addr: Io.net.IpAddress,
@@ -226,6 +223,27 @@ pub fn connectTlsAddr(
     port: u16,
 ) !*Client.Connection {
     return connectTlsImpl(client, addr, host, port);
+}
+
+/// Direct TLS connection to an IP literal (IPv4 or unbracketed IPv6).
+/// Verifies RFC 5280 iPAddress SAN strictly against `ip_text`.
+pub fn connectTlsIp(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    ip_text: []const u8,
+    port: u16,
+) !*Client.Connection {
+    return connectTlsImpl(client, addr, .{ .bytes = ip_text }, port);
+}
+
+/// Direct plaintext TCP connection to an IP literal (IPv4 or unbracketed IPv6).
+pub fn connectPlainIp(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    ip_text: []const u8,
+    port: u16,
+) !*Client.Connection {
+    return connectPlainAddr(client, addr, .{ .bytes = ip_text }, port);
 }
 
 /// Direct plaintext TCP connection to a pre-validated IpAddress (prevents DNS rebinding).

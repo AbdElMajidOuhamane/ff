@@ -16,6 +16,7 @@ const bssl = boringssl.bssl;
 const shim = boringssl.shim;
 const tls_engine = @import("tls_engine.zig");
 const tls_server = @import("tls_server.zig");
+const tls_roots = @import("tls.zig");
 
 pub const available: bool = tls_engine.available;
 pub const IOBUF_LEN: usize = tls_engine.IOBUF_LEN;
@@ -166,6 +167,114 @@ pub fn initState(st: *TlsState, server_name: []const u8) bool {
     }
 
     return tls_engine.init(&st.eng, ssl, &st.iobuf);
+}
+
+fn addDerCertCallback(ctx_ptr: ?*anyopaque, der: []const u8) void {
+    if (!available) return;
+    const store: *bssl.X509_STORE = @ptrCast(@alignCast(ctx_ptr orelse return));
+    var p: [*c]const u8 = der.ptr;
+    const x509 = bssl.d2i_X509(null, &p, @intCast(der.len)) orelse {
+        bssl.ERR_clear_error();
+        return;
+    };
+    defer bssl.X509_free(x509);
+    if (bssl.X509_STORE_add_cert(store, x509) != 1) {
+        bssl.ERR_clear_error();
+    }
+}
+
+/// Initialize a per-connection TLS client engine with optional custom CA PEM
+/// (otherwise system roots from `tls.zig`), optional SNI/hostname or IP-literal
+/// verification, and configurable `reject_unauthorized`.
+pub fn initCustomState(
+    st: *TlsState,
+    server_name: []const u8,
+    custom_ca_pem: ?[]const u8,
+    reject_unauthorized: bool,
+) !void {
+    if (!available) return error.NoTls;
+    if (server_name.len > MAX_SERVER_NAME) return error.InvalidServerName;
+    if (reject_unauthorized and server_name.len == 0) return error.InvalidServerName;
+
+    const ctx = bssl.SSL_CTX_new(bssl.TLS_client_method()) orelse return error.OutOfMemory;
+    defer bssl.SSL_CTX_free(ctx);
+
+    _ = shim.ff_ssl_ctx_set_min_proto_version(ctx, bssl.TLS1_2_VERSION);
+    _ = shim.ff_ssl_ctx_set_max_proto_version(ctx, bssl.TLS1_3_VERSION);
+    _ = shim.ff_ssl_ctx_set_mode(
+        ctx,
+        bssl.SSL_MODE_ENABLE_PARTIAL_WRITE | bssl.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+    );
+
+    if (reject_unauthorized) {
+        bssl.SSL_CTX_set_verify(ctx, bssl.SSL_VERIFY_PEER, null);
+        const store = bssl.SSL_CTX_get_cert_store(ctx) orelse return error.OutOfMemory;
+        const param = bssl.X509_STORE_get0_param(store) orelse return error.OutOfMemory;
+        _ = bssl.X509_VERIFY_PARAM_set_flags(param, bssl.X509_V_FLAG_PARTIAL_CHAIN);
+
+        if (custom_ca_pem) |pem| {
+            var loaded: usize = 0;
+            var cursor: usize = 0;
+            while (loaded < 256) {
+                var der_buf: [8192]u8 = undefined;
+                const der = tls_server.pemNextBlock(pem, "CERTIFICATE", &cursor, &der_buf) orelse break;
+                var p: [*c]const u8 = der.ptr;
+                const x509 = bssl.d2i_X509(null, &p, @intCast(der.len)) orelse {
+                    bssl.ERR_clear_error();
+                    continue;
+                };
+                defer bssl.X509_free(x509);
+                if (bssl.X509_STORE_add_cert(store, x509) == 1) {
+                    loaded += 1;
+                } else {
+                    bssl.ERR_clear_error();
+                }
+            }
+            if (loaded == 0) return error.NoTrustAnchors;
+        } else {
+            const loaded = tls_roots.forEachCaCertDer(@ptrCast(store), addDerCertCallback);
+            if (loaded == 0) {
+                _ = bssl.SSL_CTX_set_default_verify_paths(ctx);
+            }
+        }
+    } else {
+        bssl.SSL_CTX_set_verify(ctx, bssl.SSL_VERIFY_NONE, null);
+    }
+
+    const ssl = bssl.SSL_new(ctx) orelse return error.OutOfMemory;
+    bssl.SSL_set_connect_state(ssl);
+
+    // Strip IPv6 brackets if caller passed "[::1]".
+    const clean_name = if (server_name.len >= 2 and server_name[0] == '[' and server_name[server_name.len - 1] == ']')
+        server_name[1 .. server_name.len - 1]
+    else
+        server_name;
+
+    if (clean_name.len > 0) {
+        var name_buf: [MAX_SERVER_NAME + 1]u8 = undefined;
+        @memcpy(name_buf[0..clean_name.len], clean_name);
+        name_buf[clean_name.len] = 0;
+
+        const param = bssl.SSL_get0_param(ssl);
+        if (reject_unauthorized) {
+            if (bssl.X509_VERIFY_PARAM_set1_ip_asc(param, @ptrCast(&name_buf)) != 1) {
+                if (shim.ff_ssl_set_tlsext_host_name(ssl, @ptrCast(&name_buf)) != 1 or
+                    bssl.X509_VERIFY_PARAM_set1_host(param, @ptrCast(&name_buf), clean_name.len) != 1)
+                {
+                    bssl.SSL_free(ssl);
+                    bssl.ERR_clear_error();
+                    return error.InvalidServerName;
+                }
+            }
+        } else if (std.Io.net.IpAddress.parse(clean_name, 0)) |_| {} else |_| {
+            _ = shim.ff_ssl_set_tlsext_host_name(ssl, @ptrCast(&name_buf));
+        }
+    }
+
+    if (!tls_engine.init(&st.eng, ssl, &st.iobuf)) {
+        bssl.SSL_free(ssl);
+        return error.TlsInitFailed;
+    }
 }
 
 /// Release the underlying BoringSSL `SSL*` and `BIO`. Must be called before

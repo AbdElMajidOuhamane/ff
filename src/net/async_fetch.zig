@@ -48,6 +48,8 @@ const JOB_CLAIMED: u8 = 3;
 
 // Hot path touches only `states` + `pending` + ring indices.
 // Payload columns below are cold per-job data, never scanned in drains.
+pub const RedirectMode = enum(u8) { follow = 0, manual = 1, err = 2 };
+
 var states: [MAX_FETCH]std.atomic.Value(u8) = @splat(.{ .raw = JOB_FREE });
 var slot_gens: [MAX_FETCH]std.atomic.Value(u16) = @splat(.{ .raw = 0 });
 var aborted: [MAX_FETCH]std.atomic.Value(bool) = @splat(.{ .raw = false });
@@ -60,6 +62,7 @@ var errs: [MAX_FETCH]?[]const u8 = @splat(null);
 var url_bufs: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var uris: [MAX_FETCH]std.Uri = undefined;
 var methods: [MAX_FETCH]http.Method = undefined;
+var redirect_modes: [MAX_FETCH]RedirectMode = @splat(.follow);
 var headers: [MAX_FETCH]?*headers_mod.HeadersData = @splat(null);
 var bodies: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var redirect_url_bufs: [MAX_FETCH][2048]u8 = undefined;
@@ -322,6 +325,7 @@ pub fn submit(
     method: http.Method,
     headers_ptr: *headers_mod.HeadersData,
     body: ?[]const u8, // ◀ FIX-4: BORROWED (was caller-owned heap [:0])
+    redirect_mode: RedirectMode,
 ) !SubmitToken {
     poolLock();
     defer poolUnlock();
@@ -373,6 +377,7 @@ pub fn submit(
     } // ◀ FIX-4
     uris[s] = uri;
     methods[s] = method;
+    redirect_modes[s] = redirect_mode;
     headers[s] = headers_ptr;
     results[s] = null;
     errs[s] = null;
@@ -517,20 +522,50 @@ fn runJob(slot_id: u16) void {
             failSlot(s, "Invalid URL");
             return;
         };
-        const hop_host = std.Io.net.HostName.fromUri(current_uri, &host_buf) catch {
-            failSlot(s, "Invalid URL");
-            return;
-        };
         const hop_port: u16 = current_uri.port orelse switch (protocol) {
             .plain => 80,
             .tls => 443,
         };
-        if (perm.global().checkNet(hop_host.bytes, hop_port) == .denied) {
+        const raw_host = (current_uri.host orelse {
+            failSlot(s, "Invalid URL");
+            return;
+        }).toRaw(&host_buf) catch {
+            failSlot(s, "Invalid URL");
+            return;
+        };
+        const unbracketed_ip6: ?[]const u8 = if (raw_host.len >= 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']')
+            raw_host[1 .. raw_host.len - 1]
+        else
+            null;
+        const ip6_addr: ?std.Io.net.IpAddress = if (unbracketed_ip6) |ip6_s|
+            std.Io.net.IpAddress.parseIp6(ip6_s, hop_port) catch {
+                failSlot(s, "Invalid URL");
+                return;
+            }
+        else
+            null;
+        const check_host = unbracketed_ip6 orelse raw_host;
+        const hop_host: std.Io.net.HostName = if (ip6_addr != null)
+            .{ .bytes = check_host }
+        else
+            std.Io.net.HostName.fromUri(current_uri, &host_buf) catch {
+                failSlot(s, "Invalid URL");
+                return;
+            };
+        if (perm.global().checkNet(check_host, hop_port) == .denied) {
             failSlot(s, "PermissionDenied: fetch requires --allow-net");
             return;
         }
         var validated_addr: ?std.Io.net.IpAddress = null;
-        if (perm.global().needsIpValidation()) {
+        if (ip6_addr) |a6| {
+            if (perm.global().needsIpValidation()) {
+                if (perm.global().checkResolvedIp(a6) == .denied) {
+                    failSlot(s, "PermissionDenied: private or denied network address");
+                    return;
+                }
+            }
+            validated_addr = a6;
+        } else if (perm.global().needsIpValidation()) {
             validated_addr = perm.global().resolveAndCheckHost(hop_host.bytes, hop_port) catch {
                 failSlot(s, "PermissionDenied: private or denied network address");
                 return;
@@ -589,6 +624,12 @@ fn runJob(slot_id: u16) void {
                     failSlot(s, "Network error");
                     return;
                 };
+            } else if (ip6_addr) |a6| {
+                tunnel_conn = tls_tunnel.connectTlsIp(req_client, a6, check_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] TLS IPv6 connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
             } else if (validated_addr) |addr| {
                 tunnel_conn = tls_tunnel.connectTlsAddr(req_client, addr, hop_host, hop_port) catch |err| {
                     if (builtin.mode == .debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
@@ -602,6 +643,14 @@ fn runJob(slot_id: u16) void {
                     return;
                 };
             } else |_| {}
+        } else if (ip6_addr) |a6| {
+            if (req_client.http_proxy == null) {
+                tunnel_conn = tls_tunnel.connectPlainIp(req_client, a6, check_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] plain IPv6 connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            }
         } else if (validated_addr) |addr| {
             if (req_client.http_proxy == null) {
                 tunnel_conn = tls_tunnel.connectPlainAddr(req_client, addr, hop_host, hop_port) catch |err| {
@@ -689,35 +738,44 @@ fn runJob(slot_id: u16) void {
             }
         }
         if (status_code / 100 == 3 and location != null) {
-            if (redirect_count >= 5) {
-                failSlot(s, "Too many redirects");
-                return;
+            switch (redirect_modes[s]) {
+                .manual => {},
+                .err => {
+                    failSlot(s, "Network error: redirect disallowed");
+                    return;
+                },
+                .follow => {
+                    if (redirect_count >= 5) {
+                        failSlot(s, "Too many redirects");
+                        return;
+                    }
+                    redirect_count += 1;
+                    redirected = true;
+                    const loc = location.?;
+                    if (loc.len == 0 or loc.len > loc_buf.len) {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    }
+                    const new_url = resolveRedirectInto(&loc_buf, current_url, loc) orelse {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    };
+                    if (new_url.len > redirect_url_bufs[s].len) {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    }
+                    @memcpy(redirect_url_bufs[s][0..new_url.len], new_url);
+                    current_url = redirect_url_bufs[s][0..new_url.len];
+                    const code = status_code;
+                    if (code == 303 or ((code == 301 or code == 302) and current_method == .POST)) {
+                        current_method = .GET;
+                        current_body = null;
+                    } else if (code != 307 and code != 308) {
+                        current_body = null;
+                    }
+                    continue :hop;
+                },
             }
-            redirect_count += 1;
-            redirected = true;
-            const loc = location.?;
-            if (loc.len == 0 or loc.len > loc_buf.len) {
-                failSlot(s, "Invalid redirect location");
-                return;
-            }
-            const new_url = resolveRedirectInto(&loc_buf, current_url, loc) orelse {
-                failSlot(s, "Invalid redirect location");
-                return;
-            };
-            if (new_url.len > redirect_url_bufs[s].len) {
-                failSlot(s, "Invalid redirect location");
-                return;
-            }
-            @memcpy(redirect_url_bufs[s][0..new_url.len], new_url);
-            current_url = redirect_url_bufs[s][0..new_url.len];
-            const code = status_code;
-            if (code == 303 or ((code == 301 or code == 302) and current_method == .POST)) {
-                current_method = .GET;
-                current_body = null;
-            } else if (code != 307 and code != 308) {
-                current_body = null;
-            }
-            continue :hop;
         }
         const status_class = status_code / 100;
         const has_body = switch (status_class) {

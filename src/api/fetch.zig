@@ -727,6 +727,7 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
     }
 
     var signal_val: c.Value = c.JS_UNDEFINED;
+    var redirect_mode: async_fetch.RedirectMode = .follow;
     if (req_data != null) {
         signal_val = c.getPropertyStr(ctx, arg0, "signal");
     }
@@ -740,6 +741,29 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
             signal_val = init_sig;
         } else {
             c.freeValue(ctx, init_sig);
+        }
+        const redirect_val = c.getPropertyStr(ctx, init_val, "redirect");
+        defer c.freeValue(ctx, redirect_val);
+        if (c.isUndefined(redirect_val) == 0) {
+            var rlen: usize = 0;
+            const rcstr = c.toCStringLen(ctx, &rlen, redirect_val) orelse {
+                in_flight_headers.deinit();
+                c.freeValue(ctx, promise);
+                return c.JS_EXCEPTION;
+            };
+            defer c.freeCString(ctx, rcstr);
+            const rstr = rcstr[0..rlen];
+            if (std.mem.eql(u8, rstr, "follow")) {
+                redirect_mode = .follow;
+            } else if (std.mem.eql(u8, rstr, "manual")) {
+                redirect_mode = .manual;
+            } else if (std.mem.eql(u8, rstr, "error")) {
+                redirect_mode = .err;
+            } else {
+                in_flight_headers.deinit();
+                c.freeValue(ctx, promise);
+                return c.throwTypeError(ctx, "Invalid redirect mode (expected 'follow', 'manual', or 'error')");
+            }
         }
         const method_val = c.getPropertyStr(ctx, init_val, "method");
         defer c.freeValue(ctx, method_val);
@@ -861,7 +885,7 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
     // defer above frees any transient spill after submit returns. URL needs
     // no handoff — submit() staged a copy synchronously, and url_heap
     // (spill only) is freed by the defer above on return. // ◀ FIX-4
-    const tok = async_fetch.submit(ctx, cap[0], cap[1], canonical_href, uri, method, hdr_ptr, body_borrowed) catch {
+    const tok = async_fetch.submit(ctx, cap[0], cap[1], canonical_href, uri, method, hdr_ptr, body_borrowed, redirect_mode) catch {
         // BUG-6 FIX (double-release UAF): submit() takes ownership the moment
         // it is called and has ALREADY released headers on BOTH of its
         // failure paths — pool-full and shutdown. (URL and body are borrowed,

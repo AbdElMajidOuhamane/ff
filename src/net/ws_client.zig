@@ -417,6 +417,14 @@ fn connectSlot(s: usize) void {
             return;
         };
     }
+    const unbracketed_ip6: ?[]const u8 = if (hosts[s].len >= 2 and hosts[s][0] == '[' and hosts[s][hosts[s].len - 1] == ']')
+        hosts[s][1 .. hosts[s].len - 1]
+    else
+        null;
+    const ip6_addr: ?std.Io.net.IpAddress = if (unbracketed_ip6) |ip6_s|
+        std.Io.net.IpAddress.parseIp6(ip6_s, ports[s]) catch null
+    else
+        null;
     if (wflags[s].tls_active) {
         var uri_buf: [768]u8 = undefined;
         const uri_str = std.fmt.bufPrint(&uri_buf, "wss://{s}:{d}{s}", .{ hosts[s], ports[s], paths[s] }) catch {
@@ -433,11 +441,19 @@ fn connectSlot(s: usize) void {
         // and request() adopts it through RequestOptions.connection.
         var tunnel_conn: ?*http.Client.Connection = null;
         if (tls.httpsProxyFor(hosts[s], ports[s])) |proxy| {
-            const host_name = std.Io.net.HostName.init(hosts[s]) catch {
-                failClose(s, null, "invalid host", &req);
+            const host_name: std.Io.net.HostName = if (unbracketed_ip6) |ip6_s|
+                .{ .bytes = ip6_s }
+            else
+                std.Io.net.HostName.init(hosts[s]) catch {
+                    failClose(s, null, "invalid host", &req);
+                    return;
+                };
+            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s], validated_addr) catch {
+                failClose(s, null, "connect failed", &req);
                 return;
             };
-            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s], validated_addr) catch {
+        } else if (ip6_addr) |a6| {
+            tunnel_conn = tls_tunnel.connectTlsIp(wss_client, a6, unbracketed_ip6.?, ports[s]) catch {
                 failClose(s, null, "connect failed", &req);
                 return;
             };

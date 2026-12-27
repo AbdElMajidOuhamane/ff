@@ -436,9 +436,6 @@ pub const Pool = struct {
         // supposed to prevent.
         if (config.sslmode == .verify_full) {
             if (!tls_client.ready()) return error.TlsNotConfigured;
-            // DNS SANs only: an IP literal would fail every handshake with
-            // "not trusted", so say what is actually wrong.
-            if (std.Io.net.IpAddress.parse(config.host, 0)) |_| return error.TlsNeedsHostname else |_| {}
         }
         const owned = try dupeConfig(config);
         errdefer freeConfig(owned);

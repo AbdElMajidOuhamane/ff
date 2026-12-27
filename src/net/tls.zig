@@ -439,3 +439,26 @@ pub fn detach(s: usize) void {
     defer poolUnlock();
     releaseSlot(s);
 }
+
+/// Iterate every DER-encoded root CA certificate in the shared HTTP client's
+/// trust store (scanning OS roots on first call if not yet loaded). Returns
+/// the number of certificates visited.
+pub fn forEachCaCertDer(ctx: ?*anyopaque, cb: *const fn (ctx: ?*anyopaque, der: []const u8) void) usize {
+    init();
+    http_client.ca_bundle_lock.lock(http_client.io) catch return 0;
+    defer http_client.ca_bundle_lock.unlock(http_client.io);
+    if (http_client.now == null) {
+        const now = Io.Clock.real.now(http_client.io);
+        http_client.ca_bundle.rescan(http_client.allocator, http_client.io, now) catch {};
+        http_client.now = now;
+    }
+    var count: usize = 0;
+    var it = http_client.ca_bundle.map.valueIterator();
+    while (it.next()) |offset_ptr| {
+        const off: usize = offset_ptr.*;
+        if (off >= http_client.ca_bundle.bytes.items.len) continue;
+        cb(ctx, http_client.ca_bundle.bytes.items[off..]);
+        count += 1;
+    }
+    return count;
+}
