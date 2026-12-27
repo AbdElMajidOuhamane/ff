@@ -22,6 +22,23 @@ var g_thread_pool: xev.ThreadPool = undefined;
 // Set once by Runtime.init (engine owns both ends). Null-safe: no timers yet.
 pub var timer_mgr: ?*timers_mod.TimerManager = null;
 
+pub var metric_ticks: u64 = 0;
+pub var metric_last_lag_ns: u64 = 0;
+pub var metric_max_lag_ns: u64 = 0;
+pub var process_start_ns: u64 = 0;
+
+pub fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    const sec: u64 = @intCast(@max(ts.sec, 0));
+    const nsec: u64 = @intCast(@max(ts.nsec, 0));
+    return sec *| std.time.ns_per_s +| nsec;
+}
+
+pub fn ensureStartTime() void {
+    if (process_start_ns == 0) process_start_ns = monotonicNowNs();
+}
+
 fn timersAlive() bool {
     const tm = timer_mgr orelse return false;
     return tm.hasReferencedTimers();
@@ -157,6 +174,7 @@ pub const EventLoop = struct {
     }
 
     pub fn runWithMicrotasks(self: *EventLoop, ctx: *c.Context) void {
+        ensureStartTime();
         var gc_ticks: usize = 0;
         var next_gc_check: usize = GC_POLICE;
         var idle_delay_ns: u64 = IDLE_MIN_NS;
@@ -164,8 +182,13 @@ pub const EventLoop = struct {
         while (true) {
             pubsub_api.arm(&self.loop);
             if (pubsub_api.hasPendingMain()) {
+                const tick_t0 = monotonicNowNs();
                 pubsub_api.drainMain(ctx);
                 microtasks.pumpMicrotasks(ctx);
+                const tick_dt = monotonicNowNs() -| tick_t0;
+                metric_ticks +%= 1;
+                metric_last_lag_ns = tick_dt;
+                if (tick_dt > metric_max_lag_ns) metric_max_lag_ns = tick_dt;
                 if (self.loop.stopped()) break;
                 if (!hasRelevantWork(&self.loop)) break;
                 continue;
@@ -183,6 +206,7 @@ pub const EventLoop = struct {
                 self.runNoWait();
                 did_work = true;
             }
+            const tick_t0 = if (did_work) monotonicNowNs() else 0;
             // Batched completion drains: contiguous, reusable slot storage,
             // zero allocations per drain. Order is fixed for predictability.
             if (async_fetch.pending.load(.acquire) > 0) {
@@ -215,6 +239,12 @@ pub const EventLoop = struct {
             child_process.drainCompleted(ctx);
             process_api.drainSignals(ctx);
             microtasks.pumpMicrotasks(ctx);
+            if (did_work) {
+                const tick_dt = monotonicNowNs() -| tick_t0;
+                metric_ticks +%= 1;
+                metric_last_lag_ns = tick_dt;
+                if (tick_dt > metric_max_lag_ns) metric_max_lag_ns = tick_dt;
+            }
             if (gc_ticks >= next_gc_check) {
                 next_gc_check += GC_POLICE;
                 const rt = c.getRuntime(ctx);

@@ -44,6 +44,7 @@ pub var st_closed_reject: [MAX_STREAMS]c.Value = undefined;
 pub var st_locked: [MAX_STREAMS]bool = @splat(false);
 pub var st_pull_fn: [MAX_STREAMS]c.Value = undefined;
 pub var st_http_conn: [MAX_STREAMS]?u16 = @splat(null);
+pub var st_h2_stream_id: [MAX_STREAMS]i32 = @splat(0);
 pub var on_stream_ready: ?*const fn (conn_id: u16) void = null;
 
 // Cold columns
@@ -102,6 +103,7 @@ pub fn init() void {
         st_locked[i] = false;
         st_pull_fn[i] = c.JS_UNDEFINED;
         st_http_conn[i] = null;
+        st_h2_stream_id[i] = 0;
     }
     st_free_count = MAX_STREAMS;
     checkPoolInvariants();
@@ -137,6 +139,7 @@ pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
     st_locked[idx] = false;
     st_pull_fn[idx] = c.JS_UNDEFINED;
     st_http_conn[idx] = null;
+    st_h2_stream_id[idx] = 0;
     st_source[idx] = src_type;
     _ = ctx;
     checkPoolInvariants();
@@ -236,6 +239,9 @@ pub fn errorStream(ctx: ?*c.Context, idx: u16, err_val: c.Value) void {
 
         var r_argv = [_]c.Value{st_error[idx]};
         _ = c.call(ctx, pr.reject, c.JS_UNDEFINED, 1, &r_argv);
+    }
+    if (st_http_conn[idx]) |conn_id| {
+        if (on_stream_ready) |cb| cb(conn_id);
     }
 }
 
@@ -338,6 +344,7 @@ fn streamFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
                 st_pull_fn[idx] = c.JS_UNDEFINED;
             }
             st_http_conn[idx] = null;
+            st_h2_stream_id[idx] = 0;
             st_locked[idx] = false;
             st_state[idx] = .free;
             st_gen[idx] +%= 1;
@@ -660,6 +667,40 @@ pub fn getStreamSlot(ctx: ?*c.Context, val: c.Value) ?u16 {
 pub fn setHttpConn(idx: u16, conn_id: ?u16) void {
     if (idx < MAX_STREAMS) {
         st_http_conn[idx] = conn_id;
+        st_h2_stream_id[idx] = 0;
+    }
+}
+
+pub fn setH2Stream(idx: u16, conn_id: ?u16, stream_id: i32) void {
+    if (idx < MAX_STREAMS) {
+        st_http_conn[idx] = conn_id;
+        st_h2_stream_id[idx] = stream_id;
+    }
+}
+
+/// Atomically lock and bind a ReadableStream to a single HTTP/1.1 or HTTP/2 response.
+/// Returns false if the stream is invalid, already locked by a reader, or bound to another response.
+pub fn acquireHttpStream(idx: u16, conn_id: u16, h2_stream_id: i32) bool {
+    if (idx >= MAX_STREAMS) return false;
+    if (st_state[idx] == .free) return false;
+    if (st_locked[idx]) return false;
+    if (st_http_conn[idx] != null) return false;
+    st_locked[idx] = true;
+    st_http_conn[idx] = conn_id;
+    st_h2_stream_id[idx] = h2_stream_id;
+    return true;
+}
+
+/// Release an HTTP/1.1 or HTTP/2 stream binding iff generation and owner match.
+pub fn releaseHttpStream(idx: u16, gen: u16, conn_id: u16) void {
+    if (idx >= MAX_STREAMS) return;
+    if (st_gen[idx] != gen) return;
+    if (st_http_conn[idx]) |owner| {
+        if (owner == conn_id) {
+            st_http_conn[idx] = null;
+            st_h2_stream_id[idx] = 0;
+            st_locked[idx] = false;
+        }
     }
 }
 

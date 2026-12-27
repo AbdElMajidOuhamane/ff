@@ -133,6 +133,10 @@ pub const TimerManager = struct {
         return @as(usize, @intCast(@popCount(unref0) + @popCount(unref1)));
     }
 
+    pub fn activeCount(self: *const TimerManager) usize {
+        return @as(usize, @intCast(@popCount(self.active_bits[0]) + @popCount(self.active_bits[1])));
+    }
+
     fn popFree(self: *TimerManager) ?u8 {
         const head = self.free_head;
         if (head == MAX_TIMERS) return null;

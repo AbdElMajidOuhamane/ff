@@ -121,6 +121,14 @@ test {
 }
 
 test {
+    _ = @import("api/url_pattern.zig");
+}
+
+test {
+    _ = @import("api/metrics.zig");
+}
+
+test {
     _ = @import("util/env_file.zig");
 }
 

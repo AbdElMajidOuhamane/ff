@@ -14,6 +14,7 @@ const http = @import("../net/http.zig");
 const cron_api = @import("../api/cron.zig");
 const crypto_api = @import("../api/crypto.zig");
 const url_api = @import("../api/url.zig");
+const url_pattern_api = @import("../api/url_pattern.zig");
 const text_encoding = @import("../api/text_encoding.zig");
 const fetch_api = @import("../api/fetch.zig");
 const fs_api = @import("../api/fs.zig");
@@ -32,6 +33,7 @@ const logger = @import("../api/logger.zig");
 const kv_api = @import("../api/kv.zig");
 const queue_api = @import("../api/queue.zig");
 const embed_api = @import("../api/embed.zig");
+const metrics_api = @import("../api/metrics.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 const dns_api = @import("../api/dns.zig");
 const toml_native = @import("../api/toml_native.zig");
@@ -58,6 +60,7 @@ pub const ApiId = enum(u6) {
     cron,
     crypto,
     url,
+    url_pattern,
     text_encoding,
     fetch,
     fs,
@@ -111,6 +114,7 @@ const ENTRIES = [_]Entry{
     .{ .name = "atob", .api = .crypto, .needs_loop = true },
     .{ .name = "URL", .api = .url, .needs_loop = false },
     .{ .name = "URLSearchParams", .api = .url, .needs_loop = false },
+    .{ .name = "URLPattern", .api = .url_pattern, .needs_loop = false },
     .{ .name = "TextEncoder", .api = .text_encoding, .needs_loop = false },
     .{ .name = "TextDecoder", .api = .text_encoding, .needs_loop = false },
     .{ .name = "TextEncoderStream", .api = .text_encoding, .needs_loop = false },
@@ -127,7 +131,6 @@ const ENTRIES = [_]Entry{
     .{ .name = "CompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "DecompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "Router", .api = .router, .needs_loop = false },
-    .{ .name = "URLPattern", .api = .router, .needs_loop = false },
     .{ .name = "escapeHtml", .api = .text_utils, .needs_loop = false },
     .{ .name = "redis", .api = .redis, .needs_loop = true },
     .{ .name = "Redis", .api = .redis, .needs_loop = true },
@@ -201,9 +204,11 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .cron => {
             cron_api.setup(ctx.?);
             embed_api.setup(ctx.?);
+            metrics_api.setup(ctx.?);
         },
         .crypto => crypto_api.setup(ctx.?),
         .url => url_api.setup(ctx.?),
+        .url_pattern => url_pattern_api.setup(ctx.?),
         .text_encoding => text_encoding.setup(ctx.?),
         .fetch => fetch_api.setup(ctx),
         .fs => fs_api.setup(ctx.?),

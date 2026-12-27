@@ -73,8 +73,8 @@ comptime {
     // cold payload only. Ratchet down.
     const al_extra = @sizeOf(std.ArrayList(u8)) - 24;
     std.debug.assert(@sizeOf(StreamFlags) == 1);
-    std.debug.assert(@sizeOf(Stream) <= 672 + 4 * al_extra);
-    std.debug.assert(@sizeOf(Session) <= (704 + 4 * al_extra) * MAX_STREAMS + 128);
+    std.debug.assert(@sizeOf(Stream) <= 680 + 4 * al_extra);
+    std.debug.assert(@sizeOf(Session) <= (712 + 4 * al_extra) * MAX_STREAMS + 128);
 }
 
 // ── Stream ────────────────────────────────────────────────────────
@@ -98,6 +98,31 @@ pub const StreamFlags = packed struct(u8) {
     _pad: u1 = 0,
 };
 
+/// Cold streaming response state, heap-allocated only for ReadableStream responses.
+const StreamResp = struct {
+    idx: u16,
+    gen: u16,
+    conn_id: u16,
+    js_val: ?c.Value = null,
+    total_sent: usize = 0,
+    deferred: bool = false,
+    needs_pull: bool = false,
+    chunk_buf: ?[]u8 = null,
+    chunk_off: usize = 0,
+
+    fn deinit(self: *StreamResp) void {
+        readable_stream.releaseHttpStream(self.idx, self.gen, self.conn_id);
+        if (self.chunk_buf) |b| {
+            gpa.free(b);
+            self.chunk_buf = null;
+        }
+        if (self.js_val) |v| {
+            if (http_native.handler_ctx) |ctx| c.freeValue(ctx, v);
+            self.js_val = null;
+        }
+    }
+};
+
 /// Cold payload: method/path bodies + response staging. Memory rules 2–3
 /// (owned copies, retained capacity) unchanged.
 pub const Stream = struct {
@@ -113,6 +138,7 @@ pub const Stream = struct {
     resp_blob: std.ArrayList(u8) = std.ArrayList(u8).empty, // header name/value bytes
     resp_body: std.ArrayList(u8) = std.ArrayList(u8).empty, // response body bytes
     resp_off: usize = 0, // read cursor for bodyReadCb
+    resp_stream: ?*StreamResp = null,
 
     pub fn method(self: *const Stream) []const u8 {
         return self.method_buf[0..self.method_len];
@@ -120,8 +146,16 @@ pub const Stream = struct {
     pub fn path(self: *const Stream) []const u8 {
         return self.path_buf[0..self.path_len];
     }
+    fn releaseRespStream(self: *Stream) void {
+        if (self.resp_stream) |sr| {
+            sr.deinit();
+            gpa.destroy(sr);
+            self.resp_stream = null;
+        }
+    }
     /// Recycle dynamic storage from a previous occupant (retain capacity).
     fn resetPayload(self: *Stream) void {
+        self.releaseRespStream();
         if (self.req_hdrs) |h| {
             h.release();
             self.req_hdrs = null;
@@ -137,6 +171,7 @@ pub const Stream = struct {
     }
     /// True free (connection teardown only).
     fn destroy(self: *Stream) void {
+        self.releaseRespStream();
         if (self.req_hdrs) |h| {
             h.release();
             self.req_hdrs = null;
@@ -212,6 +247,10 @@ pub const Session = struct {
     // peer-controlled (WINDOW_UPDATE), so without a ceiling one session could
     // stage gigabytes in `output` before a single chunk reached the socket.
     output_overflow: bool = false,
+    in_send: bool = false,
+    in_flush: bool = false,
+    pending_flush: bool = false,
+    pending_remove: bool = false,
 
     fn slotOf(self: *Session, stream_id: i32) ?usize {
         for (0..MAX_STREAMS) |i| {
@@ -334,6 +373,11 @@ pub fn markWriteArmed(slot_id: usize) void {
 pub fn removeSession(slot_id: usize) void {
     if (slot_id >= sessions.len) return;
     if (sessions[slot_id]) |s| {
+        // Never destroy a session while nghttp2_session_send or flushNow is on the stack.
+        if (s.in_send or s.in_flush) {
+            s.pending_remove = true;
+            return;
+        }
         s.deinit();
         gpa.destroy(s);
         sessions[slot_id] = null;
@@ -627,6 +671,9 @@ pub fn bodyReadCb(
         data_flags.* |= h2.DATA_FLAG_EOF;
         return 0;
     };
+    if (st.p.resp_stream) |sr| {
+        return readStreamChunk(st, sr, buf, length, data_flags);
+    }
     const remaining = st.p.resp_body.items.len - st.p.resp_off;
     if (remaining == 0) {
         data_flags.* |= h2.DATA_FLAG_EOF;
@@ -637,6 +684,133 @@ pub fn bodyReadCb(
     st.p.resp_off += n;
     if (st.p.resp_off >= st.p.resp_body.items.len) data_flags.* |= h2.DATA_FLAG_EOF;
     return @intCast(n);
+}
+
+fn readStreamChunk(st: Slot, sr: *StreamResp, buf: [*]u8, length: usize, data_flags: *u32) h2.ssize {
+    const sidx = sr.idx;
+    if (sidx >= readable_stream.MAX_STREAMS or
+        readable_stream.st_state[sidx] == .free or
+        readable_stream.st_gen[sidx] != sr.gen)
+    {
+        st.p.releaseRespStream();
+        data_flags.* |= h2.DATA_FLAG_EOF;
+        return 0;
+    }
+
+    // Drain any buffered remainder from an earlier oversized chunk first.
+    if (sr.chunk_buf) |pending| {
+        const rem = pending.len - sr.chunk_off;
+        const n = @min(length, rem);
+        if (n > 0) @memcpy(buf[0..n], pending[sr.chunk_off..][0..n]);
+        sr.chunk_off += n;
+        if (sr.chunk_off >= pending.len) {
+            gpa.free(pending);
+            sr.chunk_buf = null;
+            sr.chunk_off = 0;
+        }
+        return @intCast(n);
+    }
+
+    const ctx = http_native.handler_ctx;
+    var tries: usize = 0;
+    while (tries < readable_stream.QCAP + 1) : (tries += 1) {
+        const chunk_opt = readable_stream.popChunk(sidx);
+        if (chunk_opt) |chunk_val| {
+            defer c.freeValue(ctx, chunk_val);
+            var bytes_slice: []const u8 = "";
+            var cstr_to_free: ?[*c]const u8 = null;
+            defer if (cstr_to_free) |cs| c.freeCString(ctx, cs);
+
+            if (c.isString(chunk_val) != 0) {
+                var slen: usize = 0;
+                if (c.toCStringLen(ctx, &slen, chunk_val)) |cs| {
+                    cstr_to_free = cs;
+                    bytes_slice = cs[0..slen];
+                }
+            } else if (c.isObject(chunk_val) != 0) {
+                var u8_size: usize = 0;
+                if (c.getUint8Array(ctx, &u8_size, chunk_val)) |u8_ptr| {
+                    bytes_slice = if (u8_size == 0) "" else u8_ptr[0..u8_size];
+                } else {
+                    var ab_size: usize = 0;
+                    if (c.getArrayBuffer(ctx, &ab_size, chunk_val)) |ab_ptr| {
+                        bytes_slice = if (ab_size == 0) "" else ab_ptr[0..ab_size];
+                    }
+                }
+            }
+
+            if (bytes_slice.len == 0) continue;
+            if (sr.total_sent > MAX_BODY_SIZE or bytes_slice.len > MAX_BODY_SIZE - sr.total_sent) {
+                st.p.releaseRespStream();
+                return h2.ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
+            sr.total_sent += bytes_slice.len;
+
+            const n = @min(length, bytes_slice.len);
+            @memcpy(buf[0..n], bytes_slice[0..n]);
+            if (bytes_slice.len > n) {
+                const owned = gpa.dupe(u8, bytes_slice[n..]) catch {
+                    st.p.releaseRespStream();
+                    return h2.ERR_TEMPORAL_CALLBACK_FAILURE;
+                };
+                sr.chunk_buf = owned;
+                sr.chunk_off = 0;
+            }
+            return @intCast(n);
+        }
+
+        // Queue empty: finish, error, or defer (JS pull runs outside nghttp2_session_send).
+        if (readable_stream.st_state[sidx] == .closed) {
+            st.p.releaseRespStream();
+            data_flags.* |= h2.DATA_FLAG_EOF;
+            return 0;
+        }
+        if (readable_stream.st_state[sidx] == .errored) {
+            st.p.releaseRespStream();
+            return h2.ERR_TEMPORAL_CALLBACK_FAILURE;
+        }
+        sr.deferred = true;
+        sr.needs_pull = true;
+        return h2.ERR_DEFERRED;
+    }
+
+    sr.deferred = true;
+    sr.needs_pull = true;
+    return h2.ERR_DEFERRED;
+}
+
+fn resumeReadyStreams(sess: *Session) bool {
+    const ng = sess.ng orelse return false;
+    var resumed = false;
+    for (0..MAX_STREAMS) |i| {
+        if (!sess.stream_flags[i].in_use) continue;
+        const sr = sess.streams[i].resp_stream orelse continue;
+        if (!sr.deferred) continue;
+        const sidx = sr.idx;
+        const stale = sidx >= readable_stream.MAX_STREAMS or
+            readable_stream.st_state[sidx] == .free or
+            readable_stream.st_gen[sidx] != sr.gen;
+        const has_data = stale or
+            readable_stream.st_len[sidx] > 0 or
+            readable_stream.st_state[sidx] == .closed or
+            readable_stream.st_state[sidx] == .errored;
+        if (has_data) {
+            sr.deferred = false;
+            sr.needs_pull = false;
+            _ = h2.nghttp2_session_resume_data(ng, sess.stream_ids[i]);
+            resumed = true;
+        }
+    }
+    return resumed;
+}
+
+pub fn notifyStreamReady(slot_id: usize, l: *xev.Loop) void {
+    const sess = getSession(slot_id) orelse return;
+    if (sess.in_send or sess.in_flush) {
+        sess.pending_flush = true;
+        return;
+    }
+    if (resumeReadyStreams(sess)) flushNow(slot_id, l);
 }
 
 // ── Session lifecycle ─────────────────────────────────────────────
@@ -703,10 +877,71 @@ pub fn onRecv(slot_id: usize, data: []const u8, l: *xev.Loop) usize {
 /// if a write is already outstanding, bytes stay buffered and the
 /// outstanding completion pumps them (see out_armed guard in pumpWrite).
 pub fn flushNow(slot_id: usize, l: *xev.Loop) void {
-    const sess = getSession(slot_id) orelse return;
-    if (sess.ng == null) return;
-    _ = h2.nghttp2_session_send(sess.ng);
-    _ = pumpWrite(slot_id, l);
+    const first = getSession(slot_id) orelse return;
+    if (first.in_send or first.in_flush) {
+        first.pending_flush = true;
+        return;
+    }
+    first.in_flush = true;
+    var removed = false;
+    defer if (!removed) {
+        if (getSession(slot_id)) |s| {
+            s.in_flush = false;
+            if (s.pending_remove) removeSession(slot_id);
+        }
+    };
+    const PullItem = struct { sidx: u16, gen: u16 };
+    var pull_list: [MAX_STREAMS]PullItem = undefined;
+
+    for (0..64) |_| {
+        const sess = getSession(slot_id) orelse return;
+        if (sess.ng == null) return;
+        sess.pending_flush = false;
+        sess.in_send = true;
+        _ = h2.nghttp2_session_send(sess.ng);
+        sess.in_send = false;
+        if (sess.pending_remove) {
+            sess.in_flush = false;
+            removed = true;
+            removeSession(slot_id);
+            return;
+        }
+        _ = pumpWrite(slot_id, l);
+
+        // Drain deferred ReadableStream pulls strictly outside nghttp2_session_send,
+        // while in_flush stays true to forbid nested flushNow/pull recursion.
+        var pull_count: usize = 0;
+        for (0..MAX_STREAMS) |i| {
+            if (!sess.stream_flags[i].in_use) continue;
+            const sr = sess.streams[i].resp_stream orelse continue;
+            if (!sr.needs_pull) continue;
+            sr.needs_pull = false;
+            if (pull_count < MAX_STREAMS) {
+                pull_list[pull_count] = .{ .sidx = sr.idx, .gen = sr.gen };
+                pull_count += 1;
+            }
+        }
+        for (pull_list[0..pull_count]) |item| {
+            if (getSession(slot_id) == null) return;
+            if (item.sidx >= readable_stream.MAX_STREAMS) continue;
+            if (readable_stream.st_gen[item.sidx] != item.gen) continue;
+            if (readable_stream.st_state[item.sidx] != .readable) continue;
+            if (readable_stream.st_len[item.sidx] == 0) {
+                readable_stream.maybePull(http_native.handler_ctx, item.sidx);
+            }
+        }
+
+        const after = getSession(slot_id) orelse return;
+        if (after.ng == null) return;
+        if (after.pending_remove) {
+            after.in_flush = false;
+            removed = true;
+            removeSession(slot_id);
+            return;
+        }
+        const resumed = resumeReadyStreams(after);
+        if (!resumed and !after.pending_flush) break;
+    }
 }
 
 /// Send the next WRITE_BUF_SIZE chunk of staged output, or clean up when
@@ -945,6 +1180,7 @@ fn submitResponseCore(
     body: []const u8,
     preloaded: bool,
 ) void {
+    if (status >= 500) http_native.recordError5xx();
     const sess = getSession(slot_id) orelse return;
     if (sess.ng == null) return;
     const st = sess.findStream(stream_id) orelse return;
@@ -1063,6 +1299,114 @@ pub fn submitResponsePreloaded(
     submitResponseCore(slot_id, stream_id, status, hdrs, "", true);
 }
 
+fn sendH2Stream(
+    slot_id: usize,
+    stream_id: i32,
+    status: u16,
+    hdrs: ?*headers_mod.HeadersData,
+    stream_val: c.Value,
+    ctx: ?*c.Context,
+) void {
+    if (status >= 500) http_native.recordError5xx();
+    const sess = getSession(slot_id) orelse return;
+    if (sess.ng == null) return;
+    const st = sess.findStream(stream_id) orelse return;
+
+    const is_head = std.mem.eql(u8, st.method(), "HEAD");
+    if (is_head or status == 204 or status == 304) {
+        submitResponse(slot_id, stream_id, status, hdrs, "");
+        return;
+    }
+
+    const sidx = readable_stream.getStreamSlot(ctx, stream_val) orelse {
+        respondErrorH2(slot_id, 500);
+        return;
+    };
+    if (readable_stream.st_locked[sidx] or readable_stream.st_http_conn[sidx] != null) {
+        respondErrorH2(slot_id, 500);
+        return;
+    }
+
+    st.p.releaseRespStream();
+    st.p.resp_nv.clearRetainingCapacity();
+    st.p.resp_blob.clearRetainingCapacity();
+    st.p.resp_off = 0;
+    st.p.resp_body.clearRetainingCapacity();
+
+    var need: usize = 64;
+    if (hdrs) |h| {
+        for (0..h.len()) |i| {
+            const pair = h.getPair(i);
+            if (isManagedHeader(pair.name)) continue;
+            if (pair.name.len == 0 or pair.name[0] == ':') continue;
+            if (pair.name.len > 64 or pair.value.len > 4096) continue;
+            if (std.mem.indexOfAny(u8, pair.name, "\r\n") != null or
+                std.mem.indexOfAny(u8, pair.value, "\r\n") != null) continue;
+            need += pair.name.len + pair.value.len;
+        }
+    }
+    st.p.resp_blob.ensureTotalCapacity(gpa, need) catch {
+        resetStream(sess, stream_id);
+        return;
+    };
+    st.p.resp_nv.ensureTotalCapacity(gpa, MAX_NV) catch {
+        resetStream(sess, stream_id);
+        return;
+    };
+
+    var status_buf: [8]u8 = undefined;
+    const status_str = std.fmt.bufPrint(&status_buf, "{d}", .{status}) catch "200";
+    const status_nv = stageNv(st.p, ":status", status_str) orelse {
+        resetStream(sess, stream_id);
+        return;
+    };
+    st.p.resp_nv.appendAssumeCapacity(status_nv);
+
+    if (hdrs) |h| {
+        for (0..h.len()) |i| {
+            if (st.p.resp_nv.items.len >= MAX_NV) break;
+            const pair = h.getPair(i);
+            if (isManagedHeader(pair.name)) continue;
+            if (pair.name.len == 0 or pair.name[0] == ':') continue;
+            if (pair.name.len > 64 or pair.value.len > 4096) continue;
+            if (std.mem.indexOfAny(u8, pair.name, "\r\n") != null or
+                std.mem.indexOfAny(u8, pair.value, "\r\n") != null) continue;
+            const nv = stageNv(st.p, pair.name, pair.value) orelse {
+                resetStream(sess, stream_id);
+                return;
+            };
+            st.p.resp_nv.appendAssumeCapacity(nv);
+        }
+    }
+
+    if (!readable_stream.acquireHttpStream(sidx, @intCast(slot_id), stream_id)) {
+        respondErrorH2(slot_id, 500);
+        return;
+    }
+    const sr = gpa.create(StreamResp) catch {
+        readable_stream.releaseHttpStream(sidx, readable_stream.st_gen[sidx], @intCast(slot_id));
+        resetStream(sess, stream_id);
+        return;
+    };
+    sr.* = .{
+        .idx = sidx,
+        .gen = readable_stream.st_gen[sidx],
+        .conn_id = @intCast(slot_id),
+        .js_val = c.dupValue(ctx, stream_val),
+    };
+    st.p.resp_stream = sr;
+
+    const provider = h2.DataProvider{
+        .source = .{ .ptr = null },
+        .read_callback = bodyReadCb,
+    };
+    const rc = h2.nghttp2_submit_response2(sess.ng, stream_id, st.p.resp_nv.items.ptr, st.p.resp_nv.items.len, &provider);
+    if (rc != 0) {
+        st.p.releaseRespStream();
+        resetStream(sess, stream_id);
+    }
+}
+
 /// Extract status/headers/body from a JS handler result and queue an H2
 /// response. Mirrors stageHandlerResponse extraction (Response objects +
 /// plain {status, body} fallback). Queues only — the caller flushes.
@@ -1081,13 +1425,13 @@ pub fn respondH2(slot_id: usize, result: c.Value) void {
 
     if (c.isObject(result) != 0) {
         if (readable_stream.isStream(ctx, result)) {
-            respondErrorH2(slot_id, 501);
+            sendH2Stream(slot_id, stream_id, 200, null, result, ctx);
             return;
         }
         if (response_mod.dataFromJS(ctx, result)) |rd| {
             if (rd.cold) |cold| {
-                if (cold.stream != null) {
-                    respondErrorH2(slot_id, 501);
+                if (cold.stream) |sval| {
+                    sendH2Stream(slot_id, stream_id, rd.status, rd.headers, sval, ctx);
                     return;
                 }
             }
@@ -1108,7 +1452,7 @@ pub fn respondH2(slot_id: usize, result: c.Value) void {
             const body_val = c.getPropertyStr(ctx, result, "body");
             defer c.freeValue(ctx, body_val);
             if (readable_stream.isStream(ctx, body_val)) {
-                respondErrorH2(slot_id, 501);
+                sendH2Stream(slot_id, stream_id, status, null, body_val, ctx);
                 return;
             }
             if (c.isString(body_val) != 0) {

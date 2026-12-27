@@ -265,6 +265,7 @@ pub const HTTP_1_1_REQUIRED: u32 = 0xd;
 pub const ERR_INVALID_ARGUMENT: c_int = -501;
 pub const ERR_WOULDBLOCK: c_int = -505;
 pub const ERR_EOF: c_int = -507;
+pub const ERR_DEFERRED: c_int = -508;
 pub const ERR_TEMPORAL_CALLBACK_FAILURE: c_int = -521;
 pub const ERR_CALLBACK_FAILURE: c_int = -902;
 
@@ -335,6 +336,7 @@ pub extern fn nghttp2_session_send(session: ?*Session) c_int;
 
 pub extern fn nghttp2_session_want_read(session: ?*Session) c_int;
 pub extern fn nghttp2_session_want_write(session: ?*Session) c_int;
+pub extern fn nghttp2_session_resume_data(session: ?*Session, stream_id: i32) c_int;
 
 // ── Submit frames ─────────────────────────────────────────────────
 
