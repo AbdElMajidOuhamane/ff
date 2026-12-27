@@ -63,7 +63,7 @@ boundary for hostile code.
 | Server instances | One listener per process | A second `http.serve()` reuses the first listener, overwrites the global handler, and both handles report the first port |
 | Plain listener protocol | HTTP/1.1 | No HTTP/2 framing without TLS |
 | Routes object | Up to 16 `:param` captures/route; route key `< 512` B | Oversized URLs never reach routing: the request head is bounded first (`431` on HTTP/1.1, `400` on HTTP/2) |
-| HTTP/2 | TLS + ALPN (nghttp2); `MAX_STREAMS = 100`/conn — a 101st concurrent stream is refused with `RST_STREAM(REFUSED_STREAM)`; req headers `<= 64 KB` (`431`); `:path <= 512 B`, `:method <= 16 B`, `:authority <= 255 B` (`400`); req body `<= 10 MB/stream` (`413`), `16 MB/session` (session failed, connection closed); staged response bytes `<= 16 MiB/session` (connection closed on overflow) | Plain sockets stay HTTP/1.1; `ReadableStream` response body returns `501` |
+| HTTP/2 | TLS + ALPN (nghttp2); `MAX_STREAMS = 100`/conn — a 101st concurrent stream is refused with `RST_STREAM(REFUSED_STREAM)`; req headers `<= 64 KB` (`431`); `:path <= 512 B`, `:method <= 16 B`, `:authority <= 255 B` (`400`); req body `<= 10 MB/stream` (`413`), `16 MB/session` (session failed, connection closed); staged response bytes `<= 16 MiB/session` (connection closed on overflow) | Plain sockets stay HTTP/1.1; `ReadableStream` response bodies stream via nghttp2 deferred data providers (10 MB cap/stream) |
 | `FF_ECHO` | Any value set (even empty — only *unsetting* disables) | Every **HTTP/1.1** request gets canned `200 {"message":"ok"}`; HTTP/2 requests still run the handler |
 
 ## Fetch (client)
@@ -77,8 +77,8 @@ boundary for hostile code.
 | Redirects | Followed, max 5 hops | Rejects with `"Too many redirects"`; every hop is re-checked against `--allow-net` |
 | Cross-origin credentials | Stripped on cross-origin redirect | `authorization`, `cookie`, `proxy-authorization`, `www-authenticate`, `x-api-key`, `x-auth-token` dropped when changing origin |
 | Header validation | RFC 7230 character validation + managed request header stripping | Invalid names/values throw `TypeError`; `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, and `Proxy-Connection` are stripped from caller-supplied request headers |
-| Abort / `signal` | `AbortSignal` supported (`init.signal` / `req.signal`) | `timeout` and `redirect` init keys are ignored (`AbortSignal.timeout(ms)` uses 1 generation-checked slot in the 128-timer table) |
-| TLS hostnames | DNS SAN verification only | IP-literal TLS hosts (`https://127.0.0.1:...`) fail closed; connect using DNS hostnames |
+| Abort / `signal` | `AbortSignal` supported (`init.signal` / `req.signal`); `redirect`: `"follow"` (default), `"manual"`, `"error"` | `timeout` init key is ignored (`AbortSignal.timeout(ms)` uses 1 generation-checked slot in the 128-timer table) |
+| TLS hostnames | DNS SAN and IPv4/IPv6 IP-literal SAN verification | Certificates must match the dialed DNS name or IP literal |
 | Protocol | HTTP/1.1 | No HTTP/2 client |
 | Proxy | HTTP proxies via env vars (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`); `NO_PROXY` bypass | No SOCKS support; under `--deny-private-net`/`--deny-net`, `CONNECT` pins to the validated IP and plain HTTP proxies fail closed for hostnames; env is read once at launch |
 
@@ -93,7 +93,7 @@ boundary for hostile code.
 | Control frames | Max 125 bytes payload (`123` B close reason), no reserved opcodes | Malformed control frames close connection |
 | Text encoding | Strict UTF-8 validation | Invalid UTF-8 text message closes connection |
 | Socket handles | Generation-tagged `{slot, gen}` | Retained JS handles cannot address recycled slots (post-close `send` is a silent no-op) |
-| Server socket API | `send` (string) / `sendBinary` only | No `id`, `readyState`, or `close` on server sockets |
+| Server socket API | `send` (string), `sendBinary`, `close(code, reason)`, `readyState`, `id`, `data` | Close code must be `1000` or `3000-4999`; reason max `123` UTF-8 bytes |
 | Send buffer | Client: 32 KB (`TX_BUF_SIZE = 32768`); Server: 16 KB | Client throws `TypeError: WebSocket: send buffer full`; server drops outbound frames silently when full |
 | Proxy | Same env vars as `fetch` | `ws://` needs a CONNECT-capable proxy |
 
@@ -228,7 +228,7 @@ queueMicrotask(fn);
 | `S3Client` presign | `expiresIn` `1..604,800` s (default `3600`); key `<= 1024` B | RFC 2104 streaming HMAC handles secret keys > 252 B |
 | Compression formats | `CompressionStream`: `gzip`, `deflate`, `deflate-raw`. `DecompressionStream`: those plus `zstd` | Unknown formats, or `zstd` compression, throw `TypeError` |
 | `Router` | `4096` nodes/router, `32` params/route, `64` segments/pattern, `65535` bytes/segment | `RangeError: Router capacity exceeded` |
-| `URLPattern` | Pathname-pattern matching only (string or `{ pathname }`); same radix matcher as `Router` | No full WHATWG URLPattern features (hostname/search/hash patterns, regex groups) |
+| `URLPattern` | WinterTC pattern compiler + bounded matcher (`MAX_PATTERN_LEN = 4096`, `MAX_PARTS = 128`, `MAX_GROUPS = 64`, `MAX_MATCH_STEPS = 16384`) | Supports all 8 URL components, `:param`, `:param(regex)`, `*`, `{...}?`, `baseURL`, and `URLPatternInit` |
 | `EventTarget` | `256` listeners per target | `RangeError: EventTarget listener limit exceeded` |
 | `escapeHtml` | `64 MiB` input | `RangeError: escapeHtml input exceeds 64 MiB` |
 | `Uint8Array` helpers | `fromBase64` / `fromHex` / `toBase64` / `concat`: `64 MiB`; `toHex`: `32 MiB` input | `RangeError` |
@@ -239,7 +239,7 @@ queueMicrotask(fn);
 | Area | Limit | When hit |
 |------|-------|----------|
 | Server TLS versions | TLS 1.2 minimum (TLS 1.0 and 1.1 rejected) | Supports TLS 1.2 and TLS 1.3 via BoringSSL |
-| IP-literal TLS hosts | DNS SAN verification only | `std.crypto.tls.Client` matches DNS SANs, not IP SANs; IP-literal TLS fails closed |
+| IP-literal TLS hosts | Supported for IPv4 and IPv6 SANs | Verified strictly against RFC 5280 `iPAddress` SAN entries (std TLS and BoringSSL) |
 | `ff upgrade` | Verifies SHA-256 digest from `sha256sums.txt` (optional Ed25519 signature via `--pubkey=<64-hex>` / `FF_RELEASE_PUBKEY`, required with `--require-sig`) | Mismatched or missing hash (or failed signature check) refuses install |
 | `ff compile` input | 20MB source | Larger inputs fail |
 | `ff test` file | 10MB | Larger test files are not loaded |

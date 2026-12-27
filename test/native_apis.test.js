@@ -61,7 +61,7 @@ check("Router method mismatch", router.match("POST", "/users/123") === null);
 const pat = new URLPattern({ pathname: "/api/:version/items/:id" });
 check("URLPattern.test true", pat.test("https://example.com/api/v2/items/99") === true);
 check("URLPattern.test false", pat.test("/other/path") === false);
-const ex = pat.exec("/api/v2/items/99");
+const ex = pat.exec("/api/v2/items/99", "https://example.com");
 check("URLPattern.exec groups", ex !== null && ex.pathname.groups.version === "v2" && ex.pathname.groups.id === "99");
 
 // 4. SIMD Uint8Array bulk ops

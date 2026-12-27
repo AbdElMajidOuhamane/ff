@@ -27,7 +27,7 @@ flag a global needs; `—` means it is always available. Full model:
 | `Headers` | Case-insensitive header collection | — | [Request/Response](/docs/reference/api/request-response) |
 | `Request` | Fetch request object | — | [Request/Response](/docs/reference/api/request-response) |
 | `Response` | Fetch response object + `json`/`redirect`/`error`/`file` | — (`read` for `Response.file`) | [Request/Response](/docs/reference/api/request-response) |
-| `ReadableStream` | WHATWG readable stream with `pull` on demand, `getReader()`, `cancel()`, `pipeTo()`, `pipeThrough()`, `tee()`, `values()`, `[Symbol.asyncIterator]`. Supports HTTP/1.1 chunked streaming; HTTP/2 stream bodies return 501. | — | [Streams](/docs/reference/api/streams) |
+| `ReadableStream` | WHATWG readable stream with `pull` on demand, `getReader()`, `cancel()`, `pipeTo()`, `pipeThrough()`, `tee()`, `values()`, `[Symbol.asyncIterator]`. Supports HTTP/1.1 chunked and HTTP/2 streaming. | — | [Streams](/docs/reference/api/streams) |
 | `AbortController`, `AbortSignal` | Cancellation controller + signal (`abort()`, `timeout(ms)`, `any(signals)`) | — | [fetch](/docs/reference/api/fetch) |
 | `structuredClone` | Deep binary structured clone (max 4 MB) | — | [Worker](/docs/reference/api/worker) |
 | `Blob`, `File` | Immutable binary blob and `File` (`name`, `lastModified`) | — | [Blob/FormData](/docs/reference/api/blobs-formdata) |

@@ -219,7 +219,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
   -addext "subjectAltName=DNS:localhost"
 ```
 
-> **Note on IP literals:** IP-literal TLS hosts (`https://127.0.0.1:8443` or `wss://127.0.0.1:8443`) fail closed: `std.crypto.tls.Client` verifies DNS SANs, not IP SANs, and disabling host verification would accept any certificate. Always connect to TLS servers using a DNS hostname (e.g. `localhost`).
+> **Note on IP literals:** IP-literal TLS hosts (`https://127.0.0.1:8443`, `https://[::1]:8443`, `wss://127.0.0.1:8443`) are verified strictly against the certificate's RFC 5280 `iPAddress` SAN entries. Generate local certs with `subjectAltName=DNS:localhost,IP:127.0.0.1` when connecting by IP.
 
 This creates `cert.pem` and `key.pem` in the current directory. Then:
 
@@ -249,7 +249,7 @@ For PostgreSQL, only `sslmode=verify-full` and `sslmode=disable` are supported. 
 ## Limits you will hit
 
 - Server supports TLS 1.2 and TLS 1.3 via BoringSSL (TLS 1.0 and 1.1 are rejected).
-- IP-literal TLS hosts (`https://127.0.0.1:...` / `wss://127.0.0.1:...`) fail closed: `std.crypto.tls.Client` matches DNS SANs, not IP SANs. Always dial TLS servers using a DNS hostname (e.g. `localhost`).
+- IP-literal TLS hosts (`https://127.0.0.1:...` / `https://[::1]:...` / `wss://...`) verify RFC 5280 `iPAddress` SAN entries strictly (and `tcp.connect(host, port, { tls: true, serverName?, ca?, rejectUnauthorized? })` / `sock.startTls(options?)` upgrade raw TCP sockets via BoringSSL).
 - Custom CA bundles loaded via `--ca` or `FF_CA_FILE` are retained across client root bundle rescans and safe to configure before or after server initialization.
 - One listener is TLS-or-plain per `tls` block. No client-certificate auth.
 - `http.serve({ tls })` caps cert and key file reads at 512 KB each (`ff start` caps cert at 512 KB, key at 256 KB; decoded DER caps are 32 KB cert chain / 4 certs and 8 KB private key).

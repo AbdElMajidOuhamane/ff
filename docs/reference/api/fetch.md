@@ -97,7 +97,7 @@ await fetch("https://example.com/items", {
 | `init.body` | `string \| ArrayBuffer \| Uint8Array \| Blob \| FormData \| URLSearchParams` | Default none — only strings (and `URLSearchParams`) survive intact (see Gotchas) |
 | `init.signal` | `AbortSignal` | Cancels the request if already aborted or aborted while in flight |
 
-Only `method`, `headers`, `body`, and `signal` are read. These init keys are **ignored**: `timeout`, `redirect`, `credentials`, `cache`, `mode`.
+Only `method`, `headers`, `body`, `signal`, and `redirect` (`"follow"` | `"manual"` | `"error"`) are read. These init keys are **ignored**: `timeout`, `credentials`, `cache`, `mode`.
 
 ## Cancellation: `AbortController` and `AbortSignal`
 
@@ -230,7 +230,7 @@ Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeE
 
 ## Redirects
 
-Followed automatically up to 5 hops. `res.redirected` and `res.url` tell you where the response actually came from. Past 5 hops, `fetch` rejects the promise with the plain string `"Too many redirects"`. There is no manual-redirect mode.
+By default (`redirect: "follow"`), redirects are followed automatically up to 5 hops. `res.redirected` and `res.url` tell you where the response actually came from. Past 5 hops, `fetch` rejects the promise with the plain string `"Too many redirects"`. Set `redirect: "manual"` to receive the `3xx` response directly with its `Location` header intact (`res.redirected === false`), or `redirect: "error"` to reject on any `3xx` redirect.
 
 Every hop is re-checked against `--allow-net` and `--deny-private-net`. A redirect from an allowed host
 to a host outside the scope rejects the promise with the string

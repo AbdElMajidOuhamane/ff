@@ -72,7 +72,7 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `window`, `document`, DOM | absent | backend runtime |
 | `addEventListener` | partial | Present on `EventTarget` and `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
-| `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). HTTP/1.1 chunked response streaming slices payloads larger than `16352` bytes (~16 KB); HTTP/2 returns `501` for stream bodies |
+| `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). Supports both HTTP/1.1 chunked streaming and HTTP/2 streaming via nghttp2 deferred data providers |
 | `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
 | `TextEncoder#encodeInto` | **present** | `enc.encodeInto(source, destination)` |
 | `EventSource` (SSE) | absent | raw `http.serve` with `content-type: text/event-stream` |
@@ -107,9 +107,9 @@ These are the ones that bite during a port:
 | Worker files | Evaluated as **classic scripts** — `import`/`export` throws |
 | `child_process` | No streams/events — use `wait()` + captured `stdout`/`stderr`; children are not killed on exit |
 | Stream binary chunk ownership | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (`> 16352` bytes, up to 10 MiB) copy their remaining suffix into owned runtime memory, so detaching or mutating the JS buffer mid-stream cannot corrupt pending HTTP slices. |
-| HTTP/2 stream body | Stream response bodies over HTTP/2 return `501 Not Implemented` (HTTP/1.1 chunked streaming is fully supported). |
+| HTTP/2 stream body | Supported via nghttp2 deferred data providers (10 MB cap/stream). |
 | `EventTarget` | Fully functional standalone class, but dispatch invokes listeners on the target only — no capture/bubble tree propagation. Listener exceptions are swallowed. |
-| `URLPattern` | Pathname matcher built on the radix `Router` (`:param`, `*`); it is **not** the full WHATWG URLPattern (no hostname/search/hash patterns or regex groups). |
+| `URLPattern` | WinterTC pattern compiler + bounded matcher supporting all 8 URL components, `:param`, `:param(regex)`, `*`, `{...}?`, `baseURL`, and `URLPatternInit`. |
 | `JSON` | Native `parse`/`stringify` when no `reviver`/`replacer`/`space` is passed: 512-level nesting, 1,000,000-element containers, 64 MiB `stringify` output. Other calls delegate to QuickJS. |
 | `Uint8Array` helpers | Non-standard `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` installed on `Uint8Array` only. |
 | `navigator` / `reportError` | Minimal: `navigator.userAgent` (`"fairyfly/<version>"`); `reportError(value)` prints `reportError: …` to stderr and returns without dispatching an event. |

@@ -196,8 +196,8 @@ try {
   }
 } catch {}
 
-// IP-literal TLS is intentionally unsupported: std.crypto.tls.Client does not
-// verify IP SANs, and disabling host verification would be unsafe.
+const rIpTls = await fetch("https://127.0.0.1:" + tlsServer.port + "/");
+check("TLS fetch IP-literal SAN", (await rIpTls.text()) === "tls-ok");
 await tlsServer.close();
 
 // reusePort option (multi-process sharing and duplicate bind rejection)
