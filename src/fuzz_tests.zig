@@ -46,6 +46,7 @@ const Fuzzers = .{
     .imprint = @import("commands/imprint_fuzz.zig"),
     .sandbox = @import("security/sandbox_fuzz.zig"),
     .sandbox_api = @import("api/sandbox_api_fuzz.zig"),
+    .webcrypto = @import("api/webcrypto_fuzz.zig"),
     // A fuzzer that intentionally fails, to test fuzzing infrastructure itself.
     .canary = {},
     // Quickly run all fuzzers as a smoke test.
