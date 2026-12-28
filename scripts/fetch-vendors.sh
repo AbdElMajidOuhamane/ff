@@ -84,7 +84,8 @@ else
     if [ -f "$tmp/boringssl/LICENSE" ]; then
         cp "$tmp/boringssl/LICENSE" "$VENDOR/boringssl/"
     fi
-    cat <<'EOF' > "$VENDOR/boringssl/zig_bridge.h"
+fi
+cat <<'EOF' > "$VENDOR/boringssl/zig_bridge.h"
 #ifndef FF_BORINGSSL_BRIDGE_H
 #define FF_BORINGSSL_BRIDGE_H
 
@@ -95,10 +96,22 @@ else
 #include <openssl/x509v3.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/aead.h>
+#include <openssl/aes.h>
+#include <openssl/bn.h>
+#include <openssl/bytestring.h>
+#include <openssl/cipher.h>
+#include <openssl/curve25519.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdh.h>
+#include <openssl/ecdsa.h>
+#include <openssl/hkdf.h>
+#include <openssl/objects.h>
+#include <openssl/rsa.h>
 
 #endif
 EOF
-fi
 
 # --- SQLite -----------------------------------------------------------
 if [ -f "$VENDOR/sqlite/sqlite3.c" ]; then
