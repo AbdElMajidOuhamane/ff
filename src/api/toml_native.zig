@@ -1176,8 +1176,18 @@ test "QuickJS TOML.parse, TOML.stringify, escapes, numbers, dates, and error pat
         \\    arr: [1, 2, 3],
         \\    nested: { x: 1 },
         \\    list: [{ a: 1 }, { a: 2 }],
+        \\    matrix: [[{ a: 1, b: "x", c: null, d: undefined }]],
         \\  });
         \\  if (!s.includes('"need quote" = 123') || !s.includes('[[list]]')) return false;
+        \\  if (!s.includes('{ a = 1, b = "x" }')) return false;
+        \\
+        \\  // Reentrant TOML.stringify inside getter must not corrupt outer buffer
+        \\  const reent = TOML.stringify({ a: 1, get b() { TOML.stringify({ x: 1 }); return 2; }, c: 3 });
+        \\  if (!reent.includes('a = 1') || !reent.includes('b = 2') || !reent.includes('c = 3')) return false;
+        \\
+        \\  // CRLF line-ending escape in multiline basic string & literal backslash in literal string
+        \\  const mlCrlf = TOML.parse('k = """\r\nhello\\\r\n  world"""\nlit = \'a\\\\b\'\n');
+        \\  if (mlCrlf.k !== 'helloworld') return false;
         \\
         \\  // Error paths
         \\  let errs = 0;

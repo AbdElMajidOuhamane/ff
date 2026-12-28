@@ -462,3 +462,38 @@ pub fn forEachCaCertDer(ctx: ?*anyopaque, cb: *const fn (ctx: ?*anyopaque, der: 
     }
     return count;
 }
+
+test "tls addCertsFromPemBytes loads fixture PEM certificate and rejects truncated blocks" {
+    const alloc = std.testing.allocator;
+    const pem = try std.Io.Dir.cwd().readFileAlloc(
+        std.Io.Threaded.global_single_threaded.io(),
+        "test/fixtures/tls/cert.pem",
+        alloc,
+        .unlimited,
+    );
+    defer alloc.free(pem);
+
+    var cb: std.crypto.Certificate.Bundle = .empty;
+    defer cb.deinit(alloc);
+    try addCertsFromPemBytes(&cb, alloc, pem, 1_700_000_000);
+    try std.testing.expect(cb.map.count() >= 1);
+
+    const before = cb.map.count();
+    const truncated = "-----BEGIN CERTIFICATE-----\nAAAA";
+    try std.testing.expectError(error.MissingEndCertificateMarker, addCertsFromPemBytes(&cb, alloc, truncated, 1_700_000_000));
+    try std.testing.expectEqual(before, cb.map.count());
+
+    // Exercise applyCaFile (valid fixture + missing path) and applyCaPemBytes (invalid PEM)
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    var cli: http.Client = .{
+        .allocator = alloc,
+        .io = threaded.io(),
+    };
+    defer cli.deinit();
+    applyCaFile(&cli, "test/fixtures/tls/cert.pem");
+    applyCaFile(&cli, "test/fixtures/tls/does-not-exist.pem");
+    applyCaPemBytes(&cli, truncated);
+    try std.testing.expect(cli.now != null);
+    try std.testing.expect(cli.ca_bundle.map.count() >= 1);
+}

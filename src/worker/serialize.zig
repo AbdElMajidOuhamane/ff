@@ -267,3 +267,64 @@ fn reviveError(ctx: ?*qjs.Context, marked: qjs.Value) qjs.Value {
     }
     return err;
 }
+
+test "serialize structuredClone, stringify, parse, and Error revival" {
+    const rt = qjs.newRuntime() orelse return error.OutOfMemory;
+    defer qjs.freeRuntime(rt);
+    const ctx = qjs.newContext(rt) orelse return error.OutOfMemory;
+    defer qjs.freeContext(ctx);
+    setup(ctx);
+
+    try std.testing.expectError(error.ParseFailed, parse(ctx, ""));
+    try std.testing.expectError(error.ParseFailed, parse(ctx, &[_]u8{ 0xff, 0xff }));
+
+    const script =
+        \\(() => {
+        \\  const obj = { a: 1, b: "hi", c: [true, null, undefined], d: new Uint8Array([1, 2, 3]), m: new Map([["k", 2]]), s: new Set([3]), r: /ab/i, dt: new Date(1000) };
+        \\  obj.self = obj;
+        \\  const c1 = structuredClone(obj);
+        \\  if (c1.a !== 1 || c1.b !== "hi" || c1.self !== c1 || c1.d[2] !== 3 || c1.m.get("k") !== 2 || !c1.s.has(3)) throw new Error("clone mismatch");
+        \\  const e1 = structuredClone(new TypeError("bad"));
+        \\  if (!(e1 instanceof TypeError) || e1.message !== "bad") throw new Error("typeerror mismatch");
+        \\  const e2 = structuredClone({ __ff_cloned_error__: 1, name: "eval", message: "safe" });
+        \\  if (!(e2 instanceof Error) || e2.message !== "safe") throw new Error("forged error mismatch");
+        \\  const e3 = structuredClone({ __ff_cloned_error__: 1, name: "RangeError", message: "oob", stack: "s" });
+        \\  if (!(e3 instanceof RangeError) || e3.stack !== "s") throw new Error("rangeerror mismatch");
+        \\  try { structuredClone({ get __ff_cloned_error__() { return 1; } }); } catch {}
+        \\  const o2 = structuredClone({ __ff_cloned_error__: "1" });
+        \\  if (!o2) throw new Error("non-number marker");
+        \\  let threw = 0;
+        \\  try { structuredClone(); } catch { threw++; }
+        \\  try { structuredClone(() => {}); } catch { threw++; }
+        \\  if (threw !== 2) throw new Error("expected 2 throws");
+        \\  return e1;
+        \\})()
+    ;
+    const val = qjs.eval(ctx, script, script.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, val);
+    try std.testing.expect(qjs.isException(val) == 0);
+
+    const bytes = try stringify(ctx, val);
+    defer gpa.free(bytes);
+    const revived = try parse(ctx, bytes);
+    defer qjs.freeValue(ctx, revived);
+    try std.testing.expect(qjs.isError(ctx, revived) != 0);
+
+    var view = try stringifyView(ctx, revived);
+    try std.testing.expect(view.slice().len > 0);
+    view.deinit();
+
+    // Non-serializable function triggers stderr detail path in stringify().
+    const fn_val = qjs.eval(ctx, "(() => {})", 10, "<fn>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, fn_val);
+    try std.testing.expectError(error.NotSerializable, stringify(ctx, fn_val));
+    const exc = qjs.getException(ctx);
+    qjs.freeValue(ctx, exc);
+
+    // Confirm allowedErrorCtorName covers all standard Error names and fallback.
+    try std.testing.expectEqualStrings("Error", std.mem.span(allowedErrorCtorName("Unknown")));
+    try std.testing.expectEqualStrings("EvalError", std.mem.span(allowedErrorCtorName("EvalError")));
+    try std.testing.expectEqualStrings("ReferenceError", std.mem.span(allowedErrorCtorName("ReferenceError")));
+    try std.testing.expectEqualStrings("SyntaxError", std.mem.span(allowedErrorCtorName("SyntaxError")));
+    try std.testing.expectEqualStrings("URIError", std.mem.span(allowedErrorCtorName("URIError")));
+}

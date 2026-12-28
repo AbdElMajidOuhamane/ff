@@ -1707,4 +1707,19 @@ test "QuickJS TextEncoder/TextDecoder DataView, detached buffers, and prototypes
     defer c.freeValue(ctx, l2);
     try std.testing.expectEqual(@as(i32, 2), l2.u.int32);
     c.runGC(rt);
+
+    // ISO-2022-JP truncated escape sequences hit .escape_start and .escape finalize branches
+    const iso_js =
+        \\(() => {
+        \\  const d1 = new TextDecoder('iso-2022-jp');
+        \\  const s1 = d1.decode(new Uint8Array([0x1B, 0x24]));
+        \\  const d2 = new TextDecoder('iso-2022-jp');
+        \\  const s2 = d2.decode(new Uint8Array([0x1B, 0x24, 0x58]));
+        \\  return s1.includes('\uFFFD') && s2.includes('\uFFFD');
+        \\})()
+    ;
+    const ires = c.eval(ctx, iso_js.ptr, iso_js.len, "<iso-esc>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, ires);
+    try std.testing.expect(c.isException(ires) == 0);
+    try std.testing.expect(c.toBool(ctx, ires) == 1);
 }

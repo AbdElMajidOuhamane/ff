@@ -225,4 +225,9 @@ test {
     _ = @import("api/pubsub_broker.zig");
     _ = @import("api/pubsub.zig");
     _ = @import("api/resilience.zig");
+    _ = @import("api/sandbox_api.zig");
+    _ = @import("worker/serialize.zig");
+    _ = @import("security/deny.zig");
+    _ = @import("net/tls.zig");
+    _ = @import("util/counting_allocator.zig");
 }

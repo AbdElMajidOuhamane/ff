@@ -861,4 +861,45 @@ test "queue: QuickJS binding comprehensive round-trip and errors" {
     try std.testing.expect(c.isException(res) == 0);
     try std.testing.expect(c.toBool(ctx, res) == 1);
     c.runGC(rt);
+
+    // Exercise nextConsumerGen wraparound, QueueWrap.stopConsumer + GC mark, and throwQueueErr fallback
+    try std.testing.expectEqual(@as(u32, 1), nextConsumerGen(std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(u32, 2), nextConsumerGen(1));
+    const err_val = throwQueueErr(ctx, error.Unexpected);
+    try std.testing.expect(c.isException(err_val) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+
+    // File-backed open hits permission check path when policy is default/restrictive
+    const file_js =
+        \\(() => {
+        \\  try { const fq = Queue.open("/tmp/ff-cov-queue-test.db"); fq.close(); return "opened"; }
+        \\  catch (e) { return "denied"; }
+        \\})()
+    ;
+    const fres = c.eval(ctx, file_js.ptr, file_js.len, "<queue-file>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, fres);
+    try std.testing.expect(c.isException(fres) == 0);
+    // Clean up if test harness ran with open read/write perms
+    _ = std.c.unlink("/tmp/ff-cov-queue-test.db");
+
+    // Exercise active consumer slot cleanup and queueGcMark
+    const wrap = try gpa.create(QueueWrap);
+    wrap.* = .{ .store = try QueueStore.open(gpa, ":memory:", .{}) };
+    const qobj = c.newObjectClass(ctx, queue_class_id);
+    c.setOpaque(qobj, wrap);
+    const noop = c.eval(ctx, "() => {}", 8, "<noop>", c.EVAL_TYPE_GLOBAL);
+    wrap.consumers[0] = .{
+        .active = true,
+        .gen = 1,
+        .name_len = 1,
+        .handler = noop,
+    };
+    wrap.consumers[0].name_buf[0] = 'j';
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    _ = c.setPropertyStr(ctx, g, "__qmark", qobj);
+    c.runGC(rt);
+    wrap.stopConsumer(ctx, rt, 0);
+    _ = c.setPropertyStr(ctx, g, "__qmark", c.JS_UNDEFINED);
+    c.runGC(rt);
 }

@@ -2074,3 +2074,240 @@ test "URLPattern bounds pathological regex backtracking" {
     });
     try std.testing.expect(miss == null);
 }
+
+test "URLPattern covers userinfo, IPv6, repeating groups, baseURL search/hash, and regex syntax" {
+    const a = std.testing.allocator;
+
+    // Userinfo + IPv6 host + port (colons inside IPv6 literals escaped per URLPattern syntax)
+    var p_ipv6 = try URLPattern.compileString(a, "https://user:pass@[\\:\\:1]:8443/api/:v", null);
+    defer p_ipv6.deinit(a);
+    const m1_opt = try p_ipv6.matchComponents(a, .{
+        "https", "user", "pass", "[::1]", "8443", "/api/v1", "", "",
+    });
+    try std.testing.expect(m1_opt != null);
+    var m1 = m1_opt.?;
+    defer m1.deinit(a);
+    try std.testing.expectEqualStrings("v1", m1.matched[@backingInt(ComponentKind.pathname)].groups[0].?);
+
+    // Username without password + IPv6 without port + invalid IPv6 hostport
+    var p_user = try URLPattern.compileString(a, "https://alice@[2001\\:db8\\:\\:1]/x", null);
+    defer p_user.deinit(a);
+    try std.testing.expectError(error.InvalidPattern, URLPattern.compileString(a, "https://[::1/x", null));
+    try std.testing.expectError(error.InvalidPattern, URLPattern.compileString(a, "https://[::1]abc/x", null));
+
+    // BaseURL joining relative pathname, search, and hash
+    var p_rel = try URLPattern.compileString(a, "items/:id/view?q=1#top", "https://example.com/shop/index");
+    defer p_rel.deinit(a);
+    const m2_opt = try p_rel.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/shop/items/9/view", "q=1", "top",
+    });
+    try std.testing.expect(m2_opt != null);
+    var m2 = m2_opt.?;
+    defer m2.deinit(a);
+    try std.testing.expectEqualStrings("9", m2.matched[@backingInt(ComponentKind.pathname)].groups[0].?);
+
+    // Repeating groups: zero_or_more, one_or_more, fixed repeating, prefix/suffix, regex groups
+    var p_rep = try URLPattern.compileString(a, "/dir{/:seg([a-z]{1,4})}+", "https://example.com");
+    defer p_rep.deinit(a);
+    const m3_opt = try p_rep.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/dir/ab/cd", "", "",
+    });
+    try std.testing.expect(m3_opt != null);
+    var m3 = m3_opt.?;
+    defer m3.deinit(a);
+    try std.testing.expect(m3.matched[@backingInt(ComponentKind.pathname)].groups[0] != null);
+
+    var p_zero = try URLPattern.compileString(a, "/r{/:part}*", "https://example.com");
+    defer p_zero.deinit(a);
+    const m4_opt = try p_zero.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/r", "", "",
+    });
+    try std.testing.expect(m4_opt != null);
+    var m4 = m4_opt.?;
+    defer m4.deinit(a);
+    try std.testing.expect(m4.matched[@backingInt(ComponentKind.pathname)].groups[0] == null);
+
+    var p_fix_rep = try URLPattern.compileString(a, "/{ab}+", "https://example.com");
+    defer p_fix_rep.deinit(a);
+    const m5_opt = try p_fix_rep.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/abab", "", "",
+    });
+    try std.testing.expect(m5_opt != null);
+    var m5 = m5_opt.?;
+    defer m5.deinit(a);
+
+    // Rich bounded regex: anchors, char classes, negated class, escapes, non-capturing, alternation, brace quantifiers
+    var p_rx = try URLPattern.compileInit(a, .{
+        .pathname = "/rx/:code(^\\w{2,4}-[a-f0-9]+-[^0-9\\s]-(?:foo|bar)$)",
+        .search = "k=:v(\\W?\\d{1,3})",
+        .hash = "h=:h([a-zA-Z]{2,})",
+    }, null);
+    defer p_rx.deinit(a);
+    const m6_opt = try p_rx.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/rx/ab_1-dead09-x-foo", "k=!42", "h=OK",
+    });
+    try std.testing.expect(m6_opt != null);
+    var m6 = m6_opt.?;
+    defer m6.deinit(a);
+    try std.testing.expectEqualStrings("ab_1-dead09-x-foo", m6.matched[@backingInt(ComponentKind.pathname)].groups[0].?);
+    try std.testing.expect(p_rx.has_regexp_groups);
+
+    // Case-insensitive char class range + escaped ] inside class + {0,3} quantifier
+    var p_ci = try URLPattern.compileInit(a, .{
+        .hostname = ":sub([a-z]{0,3}).example.com",
+        .pathname = "/c/:x([^\\]0-9]*)",
+    }, null);
+    defer p_ci.deinit(a);
+    const m7_opt = try p_ci.matchComponents(a, .{
+        "https", "", "", "API.EXAMPLE.COM", "", "/c/abc", "", "",
+    });
+    try std.testing.expect(m7_opt != null);
+    var m7 = m7_opt.?;
+    defer m7.deinit(a);
+
+    // Dynamic segment wildcard repeat backtracking + brace/paren nesting inside regex
+    var p_dyn = try URLPattern.compileString(a, "/s{/:x}*", "https://example.com");
+    defer p_dyn.deinit(a);
+    const m8_opt = try p_dyn.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/s/one/two/three", "", "",
+    });
+    try std.testing.expect(m8_opt != null);
+    var m8 = m8_opt.?;
+    defer m8.deinit(a);
+
+    var p_nest = try URLPattern.compileString(a, "/n/:x(a{1,2}(b|c))", "https://example.com");
+    defer p_nest.deinit(a);
+    const m9_opt = try p_nest.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/n/aab", "", "",
+    });
+    try std.testing.expect(m9_opt != null);
+    var m9 = m9_opt.?;
+    defer m9.deinit(a);
+
+    // Optional fixed group skipped, lazy regex quantifier, anonymous regex param, nested braces/parens in path
+    var p_opt_fix = try URLPattern.compileString(a, "/a{/b}?/c", "https://example.com");
+    defer p_opt_fix.deinit(a);
+    const m10_opt = try p_opt_fix.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/a/c", "", "",
+    });
+    try std.testing.expect(m10_opt != null);
+    var m10 = m10_opt.?;
+    defer m10.deinit(a);
+
+    var p_lazy = try URLPattern.compileString(a, "/l/([a-z]+?)/:end", "https://example.com");
+    defer p_lazy.deinit(a);
+    const m11_opt = try p_lazy.matchComponents(a, .{
+        "https", "", "", "example.com", "", "/l/abc/ok", "", "",
+    });
+    try std.testing.expect(m11_opt != null);
+    var m11 = m11_opt.?;
+    defer m11.deinit(a);
+
+    // Relative pattern with baseURL having no trailing slash and path with query/hash
+    var p_base_opt = try URLPattern.compileString(a, "https://{sub}.example.com", null);
+    defer p_base_opt.deinit(a);
+    const m12_opt = try p_base_opt.matchComponents(a, .{
+        "https", "", "", "sub.example.com", "", "/", "", "",
+    });
+    try std.testing.expect(m12_opt != null);
+    var m12 = m12_opt.?;
+    defer m12.deinit(a);
+}
+
+test "QuickJS URLPattern bindings cover ctor, getters, test, exec, and errors" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  const p1 = new URLPattern("https://example.com/users/:id/view?q=:q#top");
+        \\  if (p1.protocol !== "https") return "proto";
+        \\  if (p1.username !== "*") return "user";
+        \\  if (p1.password !== "*") return "pass";
+        \\  if (p1.hostname !== "example.com") return "host";
+        \\  if (p1.port !== "") return "port:" + p1.port;
+        \\  if (p1.pathname !== "/users/:id/view") return "path:" + p1.pathname;
+        \\  if (p1.search !== "q=:q") return "search:" + p1.search;
+        \\  if (p1.hash !== "top") return "hash:" + p1.hash;
+        \\  if (p1.hasRegExpGroups !== false) return "regex";
+        \\
+        \\  if (!p1.test("https://example.com/users/42/view?q=hi#top")) return "t1";
+        \\  if (p1.test("https://example.com/other")) return "t2";
+        \\
+        \\  const e1 = p1.exec("https://example.com/users/42/view?q=hi#top");
+        \\  if (!e1 || e1.pathname.groups.id !== "42" || e1.search.groups.q !== "hi") return "e1";
+        \\  if (e1.inputs.length !== 1) return "e1-in";
+        \\  if (p1.exec("https://other.example/users/42") !== null) return "e1-miss";
+        \\
+        \\  const p2 = new URLPattern("/items/:id", "https://example.com");
+        \\  if (!p2.test("/items/7", "https://example.com")) return "p2-t";
+        \\  const e2 = p2.exec({ pathname: "/items/9", baseURL: "https://example.com" });
+        \\  if (!e2 || e2.pathname.groups.id !== "9") return "p2-e";
+        \\  if (!p2.test({ pathname: "/items/3" }, "https://example.com")) return "p2-obj";
+        \\  if (p2.test("not a url")) return "p2-bad";
+        \\
+        \\  const p3 = new URLPattern({ pathname: "/api/:v(\\d+)", baseURL: "https://example.com" });
+        \\  if (!p3.hasRegExpGroups) return "p3-rx";
+        \\  if (!p3.test("https://example.com/api/12")) return "p3-t";
+        \\  if (p3.test("https://example.com/api/ab")) return "p3-miss";
+        \\
+        \\  const p4 = new URLPattern();
+        \\  if (!p4.test()) return "p4-empty";
+        \\  const p5 = new URLPattern(undefined);
+        \\  if (!p5.test("https://example.com/")) return "p5-undef";
+        \\
+        \\  // Errors: missing new, invalid syntax, oversized input (>4096)
+        \\  let threw = 0;
+        \\  try { URLPattern("https://example.com"); } catch (e) { if (e instanceof TypeError) threw++; }
+        \\  try { new URLPattern("://bad["); } catch (e) { if (e instanceof TypeError) threw++; }
+        \\  const big = "/" + "a".repeat(5000);
+        \\  try { p3.test(big); } catch (e) { if (e instanceof RangeError) threw++; }
+        \\  try { p3.exec(big); } catch (e) { if (e instanceof RangeError) threw++; }
+        \\  try { new URLPattern(big); } catch (e) { if (e instanceof RangeError) threw++; }
+        \\  if (threw !== 5) return "threw:" + threw;
+        \\
+        \\  // Wrong receiver on getters and methods
+        \\  let badThis = 0;
+        \\  try { Object.getOwnPropertyDescriptor(URLPattern.prototype, "pathname").get.call({}); } catch (e) { badThis++; }
+        \\  try { Object.getOwnPropertyDescriptor(URLPattern.prototype, "hasRegExpGroups").get.call({}); } catch (e) { badThis++; }
+        \\  try { URLPattern.prototype.test.call({}, "https://example.com/"); } catch (e) { badThis++; }
+        \\  try { URLPattern.prototype.exec.call({}, "https://example.com/"); } catch (e) { badThis++; }
+        \\  if (badThis !== 4) return "badThis:" + badThis;
+        \\
+        \\  // Invalid object getter throwing inside readJsInit
+        \\  try {
+        \\    new URLPattern({ get pathname() { throw new Error("boom"); } });
+        \\    return "no-getter-err";
+        \\  } catch (e) {
+        \\    if (e.message !== "boom") return "getter-err";
+        \\  }
+        \\
+        \\  // Invalid baseURL
+        \\  try {
+        \\    new URLPattern("/x", "not-a-base");
+        \\    return "no-base-err";
+        \\  } catch (e) {
+        \\    if (!(e instanceof TypeError)) return "base-err";
+        \\  }
+        \\
+        \\  return "ok";
+        \\})()
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<url_pattern_test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    if (c.isException(res) != 0) {
+        const exc = c.getException(ctx);
+        defer c.freeValue(ctx, exc);
+        if (c.toCString(ctx, exc)) |es| {
+            defer c.freeCString(ctx, es);
+            std.debug.print("JS exception: {s}\n", .{std.mem.span(es)});
+        }
+        return error.TestUnexpectedResult;
+    }
+    const cs = c.toCString(ctx, res) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+}

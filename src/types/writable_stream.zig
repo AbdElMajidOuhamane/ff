@@ -971,4 +971,51 @@ test "writable_stream: lock/release, abort, flush, pipeTo and pipeThrough" {
     defer c.freeValue(ctx, nres);
     while (c.executePendingJob(rt, &pctx) > 0) {}
     c.runGC(rt);
+
+    // Reentrant close/abort during active native write hits deferred close paths
+    const ReentHooks = struct {
+        var ctx_ref: ?*c.Context = null;
+        fn closeOnWrite(_: ?*c.Context, _: ?*anyopaque, _: rs.StreamHandle, _: c.Value) bool {
+            const cx = ctx_ref orelse return true;
+            const r = c.eval(cx, "globalThis.__rw.close()", 22, "<rc>", c.EVAL_TYPE_GLOBAL);
+            c.freeValue(cx, r);
+            return true;
+        }
+        fn abortOnWrite(_: ?*c.Context, _: ?*anyopaque, _: rs.StreamHandle, _: c.Value) bool {
+            const cx = ctx_ref orelse return true;
+            const r = c.eval(cx, "globalThis.__aw.abort('x')", 26, "<ra>", c.EVAL_TYPE_GLOBAL);
+            c.freeValue(cx, r);
+            return true;
+        }
+        fn dummyClose(_: ?*c.Context, _: ?*anyopaque, _: rs.StreamHandle, _: bool) bool {
+            return true;
+        }
+    };
+    ReentHooks.ctx_ref = ctx;
+    var dummy_c: u8 = 1;
+    var dummy_a: u8 = 2;
+    const rr1 = rs.createStream(ctx, .native_push).?;
+    const rnw1 = createNativeWritable(ctx, &ReentHooks.closeOnWrite, &ReentHooks.dummyClose, &dummy_c, rr1).?;
+    const rr2 = rs.createStream(ctx, .native_push).?;
+    const rnw2 = createNativeWritable(ctx, &ReentHooks.abortOnWrite, &ReentHooks.dummyClose, &dummy_a, rr2).?;
+    _ = c.setPropertyStr(ctx, g, "__rnw1", rnw1);
+    _ = c.setPropertyStr(ctx, g, "__rrs1", rs.createJsStream(ctx, rr1));
+    _ = c.setPropertyStr(ctx, g, "__rnw2", rnw2);
+    _ = c.setPropertyStr(ctx, g, "__rrs2", rs.createJsStream(ctx, rr2));
+    const reent_js =
+        \\(() => {
+        \\  globalThis.__rw = __rnw1.getWriter();
+        \\  globalThis.__rw.closed.catch(() => {});
+        \\  globalThis.__rw.write('a').catch(() => {});
+        \\  globalThis.__aw = __rnw2.getWriter();
+        \\  globalThis.__aw.closed.catch(() => {});
+        \\  globalThis.__aw.write('b').catch(() => {});
+        \\  globalThis.__rw = null; globalThis.__aw = null;
+        \\  __rnw1 = null; __rnw2 = null; __rrs1 = null; __rrs2 = null;
+        \\})();
+    ;
+    const reent_res = c.eval(ctx, reent_js.ptr, reent_js.len, "<reent_ws>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, reent_res);
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+    c.runGC(rt);
 }

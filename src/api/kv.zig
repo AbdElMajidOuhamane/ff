@@ -658,6 +658,8 @@ test "kv: QuickJS binding comprehensive round-trip and errors" {
         \\  if (db.get("u").length !== 2 || db.get("e").length !== 0 || db.get("ab")[1] !== 8) return false;
         \\  if (db.get("j").n !== 42 || !db.has("j") || db.has("missing")) return false;
         \\  if (db.incr("cnt") !== 1 || db.incr("cnt", 4, { ttlMs: 5000 }) !== 5) return false;
+        \\  const big1 = db.incr("big", 9007199254740992);
+        \\  if (typeof big1 !== "bigint" || typeof db.get("big") !== "bigint") return false;
         \\  const l1 = db.list({ prefix: "s", start: "s", end: "z", limit: 5, reverse: true, keysOnly: true });
         \\  if (l1.length !== 1 || l1[0].value !== undefined) return false;
         \\  const bFail = db.batch([{ type: "check", key: "s", version: 999 }, { type: "delete", key: "s" }]);
@@ -720,4 +722,20 @@ test "kv: QuickJS binding comprehensive round-trip and errors" {
     defer c.freeValue(ctx, res);
     try std.testing.expect(c.isException(res) == 0);
     try std.testing.expect(c.toBool(ctx, res) == 1);
+
+    const err_val = throwKvErr(ctx, error.Unexpected);
+    try std.testing.expect(c.isException(err_val) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+
+    // File-backed open exercises canonicalize + permission check path
+    const file_js =
+        \\(() => {
+        \\  try { const fk = KV.open("/tmp/ff-cov-kv-test.db"); fk.close(); return "opened"; }
+        \\  catch (e) { return "denied"; }
+        \\})()
+    ;
+    const fres = c.eval(ctx, file_js.ptr, file_js.len, "<kv-file>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, fres);
+    try std.testing.expect(c.isException(fres) == 0);
+    _ = std.c.unlink("/tmp/ff-cov-kv-test.db");
 }

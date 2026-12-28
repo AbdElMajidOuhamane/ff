@@ -865,6 +865,13 @@ test "QuickJS CSV.parse, CSV.stringify, CSV.Parser, and error paths" {
         \\  if (!sObj.startsWith('k1;k2\r\n') || !sObj.includes('"v;2"')) return false;
         \\  const sCustom = CSV.stringify([{ a: 1, b: 2 }], { headers: ['b', 'a'] });
         \\  if (!sCustom.startsWith('b,a\r\n2,1')) return false;
+        \\  const sReent = CSV.stringify([[{ toString() { CSV.stringify([[9]]); return 'X'; } }]]);
+        \\  if (sReent !== 'X\r\n') return false;
+        \\  const pCr = new CSV.Parser();
+        \\  const crOut = [...pCr.push('a,b\r'), ...pCr.push('\n1,2'), ...pCr.finish()];
+        \\  if (crOut.length !== 2 || crOut[1][0] !== '1') return false;
+        \\  const sObjSemi = CSV.stringify([{ a: 1, b: 'x;y', c: null }], { headers: ['b', 'a', 'c'], delimiter: ';' });
+        \\  if (!sObjSemi.startsWith('b;a;c\r\n"x;y";1;')) return false;
         \\
         \\  // 6. Error paths
         \\  let errs = 0;

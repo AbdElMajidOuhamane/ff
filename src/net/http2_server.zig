@@ -1763,3 +1763,72 @@ test "h2 appendReqHeader handles pseudo-headers, regular headers, and 64 KiB cap
     resetStream(s6, 1);
     removeSession(6);
 }
+
+test "h2 StreamResp drains buffered chunk across multiple readStreamChunk calls" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    readable_stream.setup(ctx);
+    http_native.handler_ctx = ctx;
+    defer http_native.handler_ctx = null;
+
+    const h = readable_stream.createStream(ctx, .native_push) orelse return error.NoStream;
+    const h_gen = readable_stream.st_gen[h];
+    var st_payload: Stream = .{};
+    var st_flags: StreamFlags = .{};
+    var st_id: i32 = 1;
+    const slot: Slot = .{ .p = &st_payload, .f = &st_flags, .id = &st_id };
+    const sr = try gpa.create(StreamResp);
+    sr.* = .{
+        .idx = h,
+        .gen = h_gen,
+        .conn_id = 0,
+        .js_val = readable_stream.createJsStream(ctx, h),
+        .chunk_buf = try gpa.dupe(u8, "abcdef"),
+        .chunk_off = 0,
+    };
+    st_payload.resp_stream = sr;
+
+    var out: [4]u8 = undefined;
+    var flags: u32 = 0;
+    const n1 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 4), n1);
+    try std.testing.expectEqualStrings("abcd", out[0..4]);
+    const n2 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 2), n2);
+    try std.testing.expectEqualStrings("ef", out[0..2]);
+    try std.testing.expect(sr.chunk_buf == null);
+
+    // Push string (oversized -> split into chunk_buf), empty string (skipped), Uint8Array, and ArrayBuffer
+    const empty_val = c.newStringLen(ctx, "", 0);
+    defer c.freeValue(ctx, empty_val);
+    try std.testing.expect(readable_stream.pushChunk(ctx, h, empty_val));
+    const str_val = c.newStringLen(ctx, "hello!", 6);
+    defer c.freeValue(ctx, str_val);
+    try std.testing.expect(readable_stream.pushChunk(ctx, h, str_val));
+    const u8_val = c.newUint8ArrayCopy(ctx, "XY", 2);
+    defer c.freeValue(ctx, u8_val);
+    try std.testing.expect(readable_stream.pushChunk(ctx, h, u8_val));
+    const ab_val = c.newArrayBufferCopy(ctx, "ZQ", 2);
+    defer c.freeValue(ctx, ab_val);
+    try std.testing.expect(readable_stream.pushChunk(ctx, h, ab_val));
+
+    const n3 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 4), n3);
+    try std.testing.expectEqualStrings("hell", out[0..4]);
+    const n4 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 2), n4);
+    try std.testing.expectEqualStrings("o!", out[0..2]);
+    const n5 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 2), n5);
+    try std.testing.expectEqualStrings("XY", out[0..2]);
+    const n6 = readStreamChunk(slot, sr, &out, out.len, &flags);
+    try std.testing.expectEqual(@as(h2.ssize, 2), n6);
+    try std.testing.expectEqualStrings("ZQ", out[0..2]);
+
+    st_payload.releaseRespStream();
+    try std.testing.expect(st_payload.resp_stream == null);
+    readable_stream.closeStream(ctx, h);
+    c.runGC(rt);
+}
