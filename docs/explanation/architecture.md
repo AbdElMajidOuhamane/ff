@@ -133,7 +133,7 @@ spill to the heap, and every HTTP/2 connection allocates a `Session`.
 
 ## Lazy Global API Registry
 
-To keep cold starts fast even with 34 built-in subsystems, `src/engine/lazy_api.zig` registers 63 globals on `globalThis` as lightweight, self-replacing getter/setter accessors backed by a single shared C callback (`magic` index into a `comptime` table):
+To keep cold starts fast even with 36 built-in subsystems, `src/engine/lazy_api.zig` registers 71 globals on `globalThis` as lightweight, self-replacing getter/setter accessors backed by a single shared C callback (`magic` index into a `comptime` table):
 
 - **Zero eager setup** — unused APIs allocate no prototypes, C function tables, or sockets at boot.
 - **Deferred event loop** — entries mark `needs_loop: bool`; purely synchronous scripts never even initialize `libxev`.

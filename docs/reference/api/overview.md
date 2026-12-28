@@ -27,7 +27,8 @@ flag a global needs; `—` means it is always available. Full model:
 | `Headers` | Case-insensitive header collection | — | [Request/Response](/docs/reference/api/request-response) |
 | `Request` | Fetch request object | — | [Request/Response](/docs/reference/api/request-response) |
 | `Response` | Fetch response object + `json`/`redirect`/`error`/`file` | — (`read` for `Response.file`) | [Request/Response](/docs/reference/api/request-response) |
-| `ReadableStream` | WHATWG readable stream with `pull` on demand, `getReader()`, `cancel()`, `pipeTo()`, `pipeThrough()`, `tee()`, `values()`, `[Symbol.asyncIterator]`. Supports HTTP/1.1 chunked and HTTP/2 streaming. | — | [Streams](/docs/reference/api/streams) |
+| `ReadableStream` | WHATWG readable stream with `pull` on demand, `getReader()` (default and `{ mode: "byob" }`), `cancel()`, `pipeTo()`, `pipeThrough()`, `tee()`, `values()`, `[Symbol.asyncIterator]`, and `ReadableStream.from()`. Supports HTTP/1.1 chunked and HTTP/2 streaming. | — | [Streams](/docs/reference/api/streams) |
+| `ReadableStreamDefaultReader`, `ReadableStreamBYOBReader`, `ReadableStreamDefaultController`, `ReadableByteStreamController`, `ReadableStreamBYOBRequest` | Reader, controller, and BYOB request classes for readable and byte streams | — | [Streams](/docs/reference/api/streams) |
 | `AbortController`, `AbortSignal` | Cancellation controller + signal (`abort()`, `timeout(ms)`, `any(signals)`) | — | [fetch](/docs/reference/api/fetch) |
 | `structuredClone` | Deep binary structured clone (max 4 MB) | — | [Worker](/docs/reference/api/worker) |
 | `Blob`, `File` | Immutable binary blob and `File` (`name`, `lastModified`) | — | [Blob/FormData](/docs/reference/api/blobs-formdata) |
@@ -36,14 +37,15 @@ flag a global needs; `—` means it is always available. Full model:
 | `fetch` | HTTP client (16 slots, HTTP/1.1) | `net` | [fetch](/docs/reference/api/fetch) |
 | `WebSocket` | WebSocket client (max 64 sockets) | `net` | [WebSocket](/docs/reference/api/websocket) |
 | `Worker` | OS-thread worker (max 8) | — (restricted scope) | [Worker](/docs/reference/api/worker) |
+| `MessageChannel`, `MessagePort` | Entangled same-thread ports with queued delivery, EventTarget listeners, structured clone, and ArrayBuffer/MessagePort transfer (max 512 live ports) | — | [MessageChannel](/docs/reference/api/message-channel) |
 | `http` | `http.serve(options, handler)` with `hostname` + routes support | `net` (+ `read` for TLS files) | [http](/docs/reference/api/http) |
 | `tcp` | Direct TCP socket client (`tcp.connect`, max 128 sockets) | `net` | [tcp](/docs/reference/api/tcp) |
-| `ff` | Runtime utilities, cron scheduler (`ff.cron`, max 32 jobs), embedded standalone assets (`ff.embed`), live metrics (`ff.metrics()`), and stateless OS-process sandbox (`ff.Sandbox`) | — (sandbox scopes attenuated against parent policy) | [Cron](/docs/reference/api/cron) · [Embed](/docs/reference/api/embed) · [Permissions](/docs/explanation/permissions#programmatic-sandbox-ffsandbox) |
+| `ff` | Runtime utilities, cron scheduler (`ff.cron`, max 32 jobs), embedded standalone assets (`ff.embed`), live metrics (`ff.metrics()`), and stateless OS-process sandbox (`ff.Sandbox`) | — (sandbox scopes attenuated against parent policy) | [Cron](/docs/reference/api/cron) · [Embed](/docs/reference/api/embed) · [Metrics](/docs/reference/api/metrics) · [Permissions](/docs/explanation/permissions#programmatic-sandbox-ffsandbox) |
 | `udp` | Datagram sockets (`udp.socket`, max 64) | `net` | [udp](/docs/reference/api/udp) |
 | `fs` | Sync + Promise filesystem calls | `read` / `write` | [fs](/docs/reference/api/fs) |
 | `process` | `argv`, `env`, `stdout`, `stdin`, `exit`, `pid`, `on`, `kill`, `memoryUsage`… | `env`; `read` for `chdir`; `run` for external `kill` | [process](/docs/reference/api/process) |
 | `child_process` | Subprocesses: `spawn` / `exec` / `execSync` (max 8, POSIX) | `run` | [child_process](/docs/reference/api/child-process) |
-| `crypto` | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), `bcrypt` (`hash`, `verify` off-event-loop) | — | [crypto](/docs/reference/api/crypto) |
+| `crypto`, `Crypto`, `CryptoKey`, `SubtleCrypto` | `randomUUID`, `getRandomValues`, WebCrypto Level 2 `subtle` (digest, HMAC, AES, RSA, ECDSA/ECDH, Ed25519/X25519, HKDF/PBKDF2, key wrap), `bcrypt` (`hash`, `verify` off-event-loop) | — | [crypto](/docs/reference/api/crypto) |
 | `btoa`, `atob` | Base64 encode / decode | — | [crypto](/docs/reference/api/crypto) |
 | `Database` | SQLite (`Database.open(path)`) | `read` + `write` | [SQLite](/docs/reference/api/sqlite) |
 | `KV` | Persistent native key-value store (`KV.open(path?, options?)`) | `read` + `write` (`:memory:` needs none) | [KV](/docs/reference/api/kv) |
@@ -62,7 +64,7 @@ flag a global needs; `—` means it is always available. Full model:
 | `Logger`, `log` | Structured JSON logger with child bindings | — | [Logger](/docs/reference/api/logger) |
 | `Router`, `URLPattern` | URL pattern matching and route dispatch | — | [http](/docs/reference/api/http#router-and-urlpattern) |
 | `escapeHtml` | HTML entity escaping helper | — | [Global helpers](/docs/reference/api/global-helpers) |
-| `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` | Web Streams writable, transform, and queuing primitives | — | [Streams](/docs/reference/api/streams) |
+| `WritableStream`, `WritableStreamDefaultWriter`, `WritableStreamDefaultController`, `TransformStream`, `TransformStreamDefaultController`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` | Web Streams writable, transform, and queuing primitives | — | [Streams](/docs/reference/api/streams) |
 | `CompressionStream`, `DecompressionStream` | Streaming `gzip`, `deflate`, `deflate-raw` (plus `zstd` decompression) | — | [Streams](/docs/reference/api/streams) |
 | `Event`, `CustomEvent`, `ErrorEvent`, `MessageEvent`, `CloseEvent`, `PromiseRejectionEvent`, `EventTarget`, `DOMException` | Standard Web event primitives | — | [Web events](/docs/reference/api/web-events) |
 | `navigator`, `reportError` | `navigator.userAgent` and global error reporter | — | [Global helpers](/docs/reference/api/global-helpers) |
@@ -114,7 +116,7 @@ t.ref();        // hold the process again
 
 ```js
 Response.json({ ok: true });              // Response with JSON content-type
-Response.redirect("/login");              // 302 status only — no Location header
+Response.redirect("https://example.com/login"); // 302 + Location header
 URL.parse("not a url");                   // null instead of throwing
 new URL("/a/b", "https://x.example");     // base resolution
 crypto.randomUUID();                      // v4 UUID
@@ -131,7 +133,7 @@ Full tables: [Response statics and Database methods](#quick-reference).
 | Method | Signature | Description |
 |---|---|---|
 | `Response.json(value, init?)` | `(any, { status?, headers? }) → Response` | JSON response shortcut |
-| `Response.redirect(url, status?)` | `(string, number?) → Response` | Redirect status (default 302) — Known issue: no `Location` header emitted |
+| `Response.redirect(url, status?)` | `(string, number?) → Response` | Redirect with `Location` header. `url` must be absolute; `status` defaults to `302` and must be `301`, `302`, `303`, `307`, or `308` |
 | `Response.error()` | `() → Response` | Error response, status `0` |
 | `Response.file(path)` | `(string) → Response` | Sync file response (needs `--allow-read`, 50 MB read cap, MIME by extension) |
 
@@ -148,9 +150,10 @@ Full tables: [Response statics and Database methods](#quick-reference).
 | `db.lastInsertRowId()` | `() → number` | Rowid of the last insert |
 | `db.transaction(fn)` | `(Function) → any` | Auto-commit / rollback |
 | `db.busyTimeout(ms)` | `(number) → undefined` | Busy timeout (default 5000) |
+| `db.prepare(sql)` | `(string) → Statement` | Explicit prepared statement with `run` / `get` / `all` / `columns` / `finalize` |
 | `db.close()` | `() → undefined` | Close the handle |
 
-`Database.open(":memory:")` is exempt from the path gates.
+`Database.open(":memory:")` is exempt from the path gates. Queries accept positional arrays for `?` placeholders and plain objects for named `:name` / `$name` / `@name` parameters.
 
 ### `sql` / `SQL` methods
 

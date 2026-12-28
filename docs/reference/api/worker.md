@@ -72,10 +72,10 @@ Globals available inside the worker file:
 | `queueMicrotask` | |
 | `structuredClone` | Deep binary structured clone (max 4 MB) |
 | `pubsub`, `BroadcastChannel` | In-process and cross-Worker pub/sub and named broadcast channels (see [PubSub](/docs/reference/api/pubsub)) |
-| `crypto`, `btoa`, `atob` | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), and Base64 helpers (`crypto.bcrypt` throws) |
+| `crypto`, `Crypto`, `CryptoKey`, `SubtleCrypto`, `btoa`, `atob` | Full WebCrypto `subtle` surface (digest, HMAC, AES, RSA, ECDSA/ECDH, Ed25519/X25519, HKDF/PBKDF2, wrap/unwrap), `randomUUID`, `getRandomValues`, and Base64 helpers (`crypto.bcrypt` throws in workers) |
 | `performance` | `performance.now()` — **own** origin |
 
-Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `Redis`/`redis`, `S3Client`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`/`TextEncoderStream`/`TextDecoderStream`, `URL`/`URLSearchParams`/`URLPattern`, `Headers`/`Request`/`Response`, `Blob`/`File`/`FormData`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream`, `AbortController`/`AbortSignal`, `Event`/`CustomEvent`/`ErrorEvent`/`MessageEvent`/`CloseEvent`/`PromiseRejectionEvent`/`EventTarget`/`DOMException`, `Uint8Array.fromBase64`/`fromHex`/`concat` and `.toBase64()`/`.toHex()`/`.indexOfBytes()`, `WebSocket`, `tcp`, `udp`, `ff`, `Router`, `jwt`, `Schema`/`validate`, `cookies`/`Cache`/`RateLimiter`, `Logger`/`log`, `escapeHtml`, `navigator`, `reportError`, `child_process`, `ffi`, `permissions`, `Worker`.
+Not available: `fetch`, `fs`, `http`, `Database`, `sql`, `Redis`/`redis`, `S3Client`, `process`, `crypto.bcrypt`, `import`, `TextEncoder`/`TextDecoder`/`TextEncoderStream`/`TextDecoderStream`, `URL`/`URLSearchParams`/`URLPattern`, `Headers`/`Request`/`Response`, `Blob`/`File`/`FormData`, `ReadableStream`/`WritableStream`/`TransformStream`, `CompressionStream`/`DecompressionStream`, `MessageChannel`/`MessagePort`, `AbortController`/`AbortSignal`, `Event`/`CustomEvent`/`ErrorEvent`/`MessageEvent`/`CloseEvent`/`PromiseRejectionEvent`/`EventTarget`/`DOMException`, `Uint8Array.fromBase64`/`fromHex`/`concat` and `.toBase64()`/`.toHex()`/`.indexOfBytes()`, `WebSocket`, `tcp`, `udp`, `ff`, `Router`, `jwt`, `Schema`/`validate`, `cookies`/`Cache`/`RateLimiter`, `Logger`/`log`, `escapeHtml`, `navigator`, `reportError`, `child_process`, `ffi`, `permissions`, `Worker`.
 
 ```js
 // hash-worker.js

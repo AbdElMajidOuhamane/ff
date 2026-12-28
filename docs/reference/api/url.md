@@ -161,7 +161,7 @@ http.serve({ port: 3000 }, (raw) => {
 
 ## Gotchas
 
-- `URLSearchParams.size` is a **getter property** (`sp.size`), whereas `Headers.size()` and `FormData.size()` are **methods**.
+- `URLSearchParams.size`, `Headers.size`, and `FormData.size` are all **getter properties** (`sp.size`, `h.size`, `form.size`), not methods.
 - `fetch()` takes a URL *string*, not a `URL` object (`fetch(u)` rejects with `"Invalid URL"` — use `fetch(u.href)`).
 - `URL.parse` returns `null`; the **constructor throws**. Pick per context.
 - `origin` is read-only; use `href = …` to change the host.

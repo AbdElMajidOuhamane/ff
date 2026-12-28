@@ -77,7 +77,8 @@ Information-oriented technical descriptions — APIs, CLI flags, environment var
 | [`http`](/docs/reference/api/http) | `http.serve` signatures, `hostname`, routes, chunked streaming, handler contract |
 | [`fetch`](/docs/reference/api/fetch) | `fetch()` — init keys, redirects, limits |
 | [Request / Response / Headers](/docs/reference/api/request-response) | Constructors, `Response.file`, `res.body`, body readers, `Headers` |
-| [`ReadableStream`](/docs/reference/api/streams) | `ReadableStream`, reader, controller, HTTP/1.1 chunked streaming, compression |
+| [Streams](/docs/reference/api/streams) | `ReadableStream` (default, byte/BYOB, `from()`), `WritableStream`, `TransformStream`, compression, HTTP/1.1 and HTTP/2 streaming |
+| [`MessageChannel` / `MessagePort`](/docs/reference/api/message-channel) | Entangled same-thread ports with queued delivery, structured clone, and transferables |
 | [`WebSocket`](/docs/reference/api/websocket) | Client API and server socket API |
 | [`tcp`](/docs/reference/api/tcp) | Direct TCP client sockets (`tcp.connect`) |
 | [`udp`](/docs/reference/api/udp) | Datagram sockets — bind, sendto, recvfrom, connected send/recv |
@@ -89,9 +90,10 @@ Information-oriented technical descriptions — APIs, CLI flags, environment var
 | [`process`](/docs/reference/api/process) | `argv`, `env`, `stdout`, `stdin`, `pid`, `on`/`kill`, `memoryUsage`, `stats` |
 | [`child_process`](/docs/reference/api/child-process) | `spawn` / `exec` / `execSync`, output capture, signals |
 | [`URL`](/docs/reference/api/url) | `URL`, `URLSearchParams`, `URL.parse`, `URL.canParse` |
-| [`crypto`](/docs/reference/api/crypto) | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), `bcrypt`, `btoa`/`atob` |
+| [`crypto`](/docs/reference/api/crypto) | `randomUUID`, `getRandomValues`, WebCrypto Level 2 `subtle` (digest, HMAC, AES, RSA, ECDSA/ECDH, Ed25519/X25519, HKDF/PBKDF2, key wrap), `bcrypt`, `btoa`/`atob` |
 | [Text encoding](/docs/reference/api/text-encoding) | `TextEncoder` / `TextDecoder` |
 | [`performance`](/docs/reference/api/performance) | `performance.now()` |
+| [Runtime metrics (`ff.metrics`)](/docs/reference/api/metrics) | On-demand memory, HTTP, event-loop, and CPU snapshots plus Prometheus text |
 | [`Worker`](/docs/reference/api/worker) | `postMessage`, `terminate`, worker-side globals |
 | [`pubsub` & `BroadcastChannel`](/docs/reference/api/pubsub) | In-process and cross-Worker topic fan-out |
 | [Blob and FormData](/docs/reference/api/blobs-formdata) | Binary payloads and HTML forms |

@@ -1,6 +1,6 @@
 ---
 title: Request / Response / Headers
-description: Constructors, body readers, statics, and the Headers quirks (getAll, size()).
+description: Constructors, body readers, statics, and Headers behavior including getAll, size, and array-returning iteration methods.
 order: 13
 ---
 
@@ -90,8 +90,8 @@ console.log(await res.text());         // "OKABCDEFGH" — original intact
 Response.json({ ok: true });                      // application/json body
 Response.json({ ok: true }, { status: 201 });
 Response.file("./public/index.html");             // reads file, requires --allow-read
-Response.redirect("/login");                      // 302 status only — no Location header
-Response.redirect("/login", 307);
+Response.redirect("https://example.com/login");   // 302 + Location header
+Response.redirect("https://example.com/login", 307);
 Response.error();                                 // status 0 — a network-failure marker
 ```
 
@@ -99,7 +99,7 @@ Response.error();                                 // status 0 — a network-fail
 |---|---|---|
 | `Response.json(value, init?)` | `(any, { status?, statusText?, headers? }) → Response` | Sets `content-type: application/json` |
 | `Response.file(path)` | `(string) → Response` | Synchronously reads file (`--allow-read`, 50 MB read cap; `http.serve` enforces 10 MB wire cap), guesses `Content-Type` by extension |
-| `Response.redirect(url, status?)` | `(string, number?) → Response` | Throws `Response.redirect requires a URL` if missing. Known issue: no `Location` header is emitted, so no client follows it — send `Location` yourself (see [fetch Gotchas](/docs/reference/api/fetch#gotchas)) |
+| `Response.redirect(url, status?)` | `(string, number?) → Response` | Requires an absolute URL and sets the `Location` header. `status` defaults to `302` and must be `301`, `302`, `303`, `307`, or `308`; other values throw `RangeError`. A missing/invalid URL throws `TypeError` |
 | `Response.error()` | `() → Response` | `status: 0`, `type: "error"` |
 
 ### In an HTTP handler
@@ -167,11 +167,11 @@ h.getAll("accept");      // ["application/json", "text/plain"]
 h.has("accept");         // true
 h.set("x-trace", "1");
 h.delete("x-trace");
-h.size();                // total number of header entries (including duplicates) ← METHOD
+h.size;                  // total number of header entries (including duplicates) ← getter
 h.toString();            // "accept: application/json\r\naccept: text/plain"
 ```
 
-| Method | Signature | Notes |
+| Member | Signature | Notes |
 |---|---|---|
 | `get(name)` | `(string) → string \| null` | Multi-values joined with `, ` (except `cookie` → `; `, and `set-cookie` → first value only) |
 | `getAll(name)` | `(string) → string[]` | **Non-standard** (removed from the spec) |
@@ -180,7 +180,7 @@ h.toString();            // "accept: application/json\r\naccept: text/plain"
 | `set(name, value)` | `(string, string)` | Replaces existing entries for `name` (uses swap-remove) |
 | `append(name, value)` | `(string, string)` | |
 | `delete(name, value?)` | `(string, string?) → void` | Deletes all entries for `name`, or only the first entry matching `(name, value)` if `value` is given |
-| `size()` | `() → number` | **A method**, not a property; counts raw entries including duplicates |
+| `size` | `number` (getter) | Counts raw entries including duplicates; read it as `h.size`, not `h.size()` |
 | `entries()` / `keys()` / `values()` | `() → string[][]` / `string[]` / `string[]` | Return **arrays**, not iterators (`keys()` deduplicates names; `entries()`/`values()` return all raw entries) |
 | `forEach(fn)` | `((value, key, parent) => void)` | |
 | `toString()` | `() → string` | Raw `name: value` entries joined with `\r\n` (duplicates not merged) |
@@ -202,16 +202,15 @@ res.headers.forEach((v, k) => console.log(k, v));
   `true` once a body reader has run, while on `Request` it stays `false`. In
   neither case does it block subsequent reads, so don't use it to guard against
   re-reading.
-- **Status code range (100–999)** — `status` is bounded to valid 3-digit HTTP status codes. Out-of-range numbers (negative, `< 100`, or `> 999`) fall back to default (`200`, or `302` for `Response.redirect`).
-- **Stream binary chunks** — In HTTP/1.1 chunked streaming, oversized binary chunks (`> 16352` bytes, up to 10 MiB) copy their remaining unsent suffix into owned runtime storage so detaching (`ArrayBuffer.transfer(0)`) or mutating the JS buffer mid-stream does not affect pending slices.
-- **HTTP/2 stream responses** — Returning a `ReadableStream` body over HTTP/2 returns `501 Not Implemented`.
-- **`headers.size` is a method** — `h.size` evaluates to a function, not a
-  number; call `h.size()` for the count (same for `FormData.size()`, whereas `URLSearchParams.size` is a getter property).
+- **Status code range (100–999)** — on `new Response`, out-of-range numbers (negative, `< 100`, or `> 999`) fall back to the default `200`. `Response.redirect` instead validates the status and throws `RangeError` for anything other than `301`, `302`, `303`, `307`, or `308`.
+- **Stream binary chunks** — In HTTP/1.1 chunked streaming, oversized binary chunks (`> 16352` bytes, up to 10 MiB) copy their remaining unsent suffix into owned runtime storage so detaching (`ArrayBuffer.transfer(0)`) or mutating the JS buffer mid-stream does not affect pending slices. String chunks are retained zero-copy. Chunks over 10 MiB terminate the connection.
+- **HTTP/2 stream responses** — Streaming `ReadableStream` responses work over HTTP/2 as well as HTTP/1.1. A bare returned stream is accepted over HTTP/2; over HTTP/1.1 wrap streams in `new Response(stream)` or `{ status, body }`.
+- **`headers.size` is a getter property** — read `h.size` (not `h.size()`), matching `FormData.size` and `URLSearchParams.size`.
 - `clone()` snapshots headers and buffered body; the source stays readable. A `ReadableStream` body is not carried over — the clone's `body` is an empty, already-closed stream.
 - `new Response(body)` copies the bytes; mutating the original afterwards
   does not change the response.
-- `Response.redirect(url)` without a URL **throws** — and with one it still sends no `Location` header, so clients never follow it.
-- **Do not use `val instanceof Response`** — `Response` is a native factory without a standard JS prototype chain, so `val instanceof Response` throws `TypeError: operand 'prototype' property is not an object`. Duck-type instead (for example, `typeof val?.status === "number" && val.headers && typeof val.text === "function"`).
+- **`Response.redirect(url)` requires an absolute URL.** Relative paths such as `"/login"` throw `TypeError: Response.redirect: invalid URL`; pass a full URL. On success the response carries `Location` and clients can follow it.
+- **Do not use `instanceof` for `Request`, `Response`, or `Headers`.** These constructors are native factories without a linked `.prototype` object, so `value instanceof Response` throws `TypeError: operand 'prototype' property is not an object`. Use `Object.prototype.toString.call(value)` (for example `"[object Response]"`) or duck-type. `Blob`, `File`, and `FormData` do support `instanceof`.
 - In a handler, the third argument (`body`) is already a **string** — you
   don't call `.text()` on it.
 

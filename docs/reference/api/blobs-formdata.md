@@ -104,14 +104,14 @@ form.append("avatar", blob, "avatar.png");
 | `delete(name)` | Remove the field (uses swap-remove) |
 | `entries()` / `keys()` / `values()` | Return standard JS iterators (`FormData` is iterable via `for (const [k, v] of form)`) |
 | `forEach(fn)` | Iterate `(value, key, formData)` |
-| `size()` | Field count — a **method**, not a property (unlike `Blob.size`); call it |
+| `size` | Field count as a **getter property** (`form.size`), matching `Blob.size` and `URLSearchParams.size` |
 
 ```js
 form.get("name"); // "ada"
 form.getAll("tag"); // ["x", "y"]
 form.has("avatar"); // true
 form.delete("tag");
-form.size(); // 2
+form.size; // 2
 form.forEach((value, key) => console.log(key, value));
 ```
 
@@ -189,7 +189,7 @@ curl -X POST http://127.0.0.1:3000/drop --data-binary @photo.png
 
 ## Troubleshooting
 
-**`get("field")` returns null** — the field name is misspelled (names are exact, case-sensitive) or the request wasn't multipart/urlencoded at all. Check `form.has(name)` and `form.size()` first.
+**`get("field")` returns null** — the field name is misspelled (names are exact, case-sensitive) or the request wasn't multipart/urlencoded at all. Check `form.has(name)` and `form.size` first.
 
 **Binary corrupted through the handler** — the `(url, method, body)` handler form stringifies bodies. Keep binary uploads on paths served to real `fetch` clients, or accept base64 text and decode server-side.
 

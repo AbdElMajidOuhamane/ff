@@ -70,7 +70,7 @@ boundary for hostile code.
 | Hung handler | 30s | Connection fails with `504`; async parked handlers use 52-bit monotonic tokens (no 15-bit wraparound) |
 | Graceful drain | `SHUTDOWN_DRAIN_MS = 5000` ms | Remaining active sockets force-closed after 5s on `server.close()` |
 | Framing strictness | Duplicate/ambiguous Content-Length, Transfer-Encoding, obs-fold, or BWS | Terminated with `400 Bad Request` |
-| Response status | 100..999 | Values outside 100..999 fall back to default (`200`, or `302` in `Response.redirect`) |
+| Response status | 100..999 | Values outside 100..999 fall back to `200` in `new Response`; `Response.redirect` accepts only `301`, `302`, `303`, `307`, `308` and throws `RangeError` otherwise |
 | Bind address | Defaults to `0.0.0.0`; `hostname` accepts IPv4/IPv6 literals (optional `reusePort`); `port` is coerced with JS `ToInt32` and must land in `0..65535` | No DNS hostnames, no `FF_PORT`; out-of-range ports throw `TypeError`; `--allow-net` must match `<hostname>:<port>` |
 | Server instances | One listener per process | A second `http.serve()` reuses the first listener, overwrites the global handler, and both handles report the first port |
 | Plain listener protocol | HTTP/1.1 | No HTTP/2 framing without TLS |
@@ -186,8 +186,8 @@ queueMicrotask(fn);
 | Area | Limit | When hit |
 |------|-------|----------|
 | `db.exec` | First statement only | Multi-statement SQL needs `db.execNoArgs` |
-| Statement cache | 64 prepared statements per `Database` handle (FIFO eviction; auto-evicts on `SQLITE_SCHEMA`) | Raw `Statement` objects are not exposed to JS |
-| Parameters | Positional `?` only | Named `:x` / `$x` are not supported; 32-bit signed ints bind as `INTEGER`, larger JS numbers bind as `REAL` (`double`), `BigInt` binds as `NULL` |
+| Statement cache | 64 cached statements per `Database` handle (FIFO eviction; auto-evicts on `SQLITE_SCHEMA`) | Explicit `db.prepare()` statements bypass this cache and stay alive until `finalize()` or GC |
+| Parameters | Positional `?` and named `:x` / `$x` / `@x` | 32-bit signed ints bind as `INTEGER`, larger JS numbers bind as `REAL` (`double`), `BigInt` binds as `NULL` |
 | Integer precision | ±2⁵³ | Beyond → precision loss in JS |
 | Open permissions | `read` + `write` on the file, `write` on the parent | WAL/-shm siblings need the parent; `:memory:` is exempt from path checks but authorizer still blocks `ATTACH`/`DETACH`/`VACUUM INTO`/`load_extension`/`PRAGMA temp_store_directory|data_store_directory|temp_store` |
 
@@ -230,6 +230,10 @@ queueMicrotask(fn);
 | Area | Limit | When hit |
 |------|-------|----------|
 | `CompressionStream` / `DecompressionStream` | `64 MiB` output (enforced incrementally while streaming); decompression buffers at most `64 MiB` of input | `RangeError: … exceeds 64 MiB limit` immediately on overflow |
+| WebCrypto `subtle` | `64 MiB` per `BufferSource`; `deriveBits` ≤ `65,536` bits; PBKDF2 iterations `1..10,000,000`; HMAC generated key `1..8192` bits; RSA modulus `1024..4096` bits (multiple of 8) | Operations reject with a `DOMException` such as `OperationError`, `NotSupportedError`, or `DataError` |
+| `MessageChannel` / `MessagePort` | `512` live ports; `64` queued messages per port; `64` transfer items per `postMessage` | New ports throw `RangeError` on pool exhaustion; extra messages at the queue cap are dropped silently; oversized/duplicate transfer lists throw `DataCloneError` |
+| `crypto.bcrypt` | Password `<= 72` bytes; 16-slot worker queue | Overlong passwords reject; queue exhaustion rejects with `crypto.bcrypt: queue full` |
+| `crypto.getRandomValues` | `65,536` bytes per view; integer typed arrays only | Larger views, floating-point views, and non-views throw `TypeError` |
 | `URL.searchParams` | Non-configurable, non-writable own property | Cannot be deleted/reassigned; stays safely bound across `url.href` mutations |
 | `RateLimiter` | `maxKeys` default `16,384` (max `65,536`) | Fails closed under active saturation rather than evicting active rate-limited keys |
 | `TOML` | Depth `64`; input/output `16 MiB`; `100,000` keys/array items; `32` dotted key parts | Throws on overflow; `"__proto__"` keys/tables never pollute `Object.prototype` |

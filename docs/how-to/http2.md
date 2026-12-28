@@ -114,8 +114,9 @@ What you don't get:
 
 - No server push API — there is no push handle on the socket.
 - No trailers API — set all headers up front in the `Response`.
-- No `ReadableStream` streaming responses — returning a stream body over HTTP/2 immediately responds with `501` status (chunked streaming is HTTP/1.1 only).
 - No `fetch` upgrade — the **client is HTTP/1.1 only**. Outbound `fetch("https://h2-only.example")` fails; call HTTP/1.1-capable endpoints.
+
+Streaming responses **are** supported over HTTP/2. Return `new Response(stream)`, `{ status, body: stream }`, or (over HTTP/2) a bare `ReadableStream`; chunks are sent as HTTP/2 `DATA` frames without a `Transfer-Encoding` header or `501` fallback. The stream is locked to that response until it closes or errors.
 
 ## Practical example: dual-protocol JSON API
 

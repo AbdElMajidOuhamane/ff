@@ -72,8 +72,10 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `window`, `document`, DOM | absent | backend runtime |
 | `addEventListener` | partial | Present on `EventTarget` and `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
-| `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). Supports both HTTP/1.1 chunked streaming and HTTP/2 streaming via nghttp2 deferred data providers |
+| `ReadableStream` | **present** | WHATWG stream support (`getReader`, BYOB byte streams, `ReadableStream.from()`, `locked`, `cancel`, `pull`, `controller.enqueue`/`close`/`error`/`desiredSize`). Streams over HTTP/1.1 and HTTP/2 (nghttp2 `DATA` frames) |
 | `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
+| `MessageChannel` / `MessagePort` | **present** | Same-thread entangled ports with structured clone and ArrayBuffer/MessagePort transfer |
+| WebCrypto `SubtleCrypto` | **present** | Digest, HMAC, AES-CBC/CTR/GCM/KW, RSA-OAEP/PKCS1/PSS, ECDSA/ECDH (P-256/384/521), Ed25519/X25519, HKDF, PBKDF2, key wrap/unwrap |
 | `TextEncoder#encodeInto` | **present** | `enc.encodeInto(source, destination)` |
 | `EventSource` (SSE) | absent | raw `http.serve` with `content-type: text/event-stream` |
 | `structuredClone` | **present** | |
@@ -94,9 +96,8 @@ These are the ones that bite during a port:
 | `process.env` | Filtered snapshot — only `--allow-env` names are present |
 | `process.chdir` | Needs `read` on the target; outside the scope it throws `PermissionDenied` |
 | `fetch` rejection | Ordinary failures reject with a **string** (`"Network error"`); initial permission denial is an `Error`; redirect-hop denial is a string |
-| `btoa` | Non-Latin-1 input does **not** throw — it UTF-8-encodes first (`btoa("😀")` → `"8J+YgA=="`) |
-| `atob` | Throws `TypeError: atob: invalid base64 input` |
-| `Headers.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` (`URLSearchParams.size` is a getter property) |
+| `btoa` / `atob` | Standard WHATWG behavior. `btoa` throws `DOMException` `InvalidCharacterError` for code points above `U+00FF` (encode UTF-8 with `TextEncoder` first); `atob` uses forgiving Base64 and rejects invalid input with `InvalidCharacterError` |
+| `Headers.size` / `FormData.size` | **Getter properties** — use `h.size` and `form.size`, matching `URLSearchParams.size`; calling them as functions throws |
 | `Headers.getAll(name)` | Non-standard; returns `string[]` |
 | `TextDecoder` | Supports UTF-8, UTF-16LE/BE, single-byte encodings, GBK/GB18030, ISO-2022-JP, `x-user-defined`, `fatal`, and `ignoreBOM` |
 | `performance.now()` | Origin is the **first call**, not navigation/start |

@@ -41,7 +41,7 @@ Everything ships in a single binary. No `npm install` needed for core features.
 | Streams & Compression | `ReadableStream` (on-demand `pull`, `pipeTo`, `pipeThrough`, `tee`), `WritableStream`, `TransformStream`, `CompressionStream`/`DecompressionStream`, `Response.file(path)` |
 | Workers | Up to 8 threads, cooperative concurrency, configurable `--worker-heap` |
 | Fetch | Outbound HTTP client with async + `AbortSignal` support |
-| Crypto | `randomUUID`, `getRandomValues`, `subtle` (`digest`, HMAC `importKey`/`sign`/`verify`/`exportKey`), `bcrypt` (`hash`/`verify`), `btoa`/`atob` |
+| Crypto | `randomUUID`, `getRandomValues`, WebCrypto Level 2 `subtle` (digest, HMAC, AES, RSA, ECDSA/ECDH, Ed25519/X25519, HKDF/PBKDF2, key wrap), `bcrypt` (`hash`/`verify`), `btoa`/`atob` |
 | File System & Stdio | Sync read/write/mkdir/rm/readdir (+ `*Async` variants), `process.stdout.write`, `process.stdin.read`/`readSync` |
 | Subprocesses & FFI | `child_process` (`spawn`/`exec`/`execSync`) and `ffi` (`dlopen` on source builds) |
 | Permissions & Sandbox | Deny-by-default `--allow-*`, `--deny-*`, `--deny-private-net`, Linux `--simple-sandbox` (Landlock + seccomp-bpf), one-way `permissions.revoke()` |

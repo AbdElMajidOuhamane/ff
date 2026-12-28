@@ -120,7 +120,7 @@ The upgrade shares the listener's net grant; no separate WebSocket flag exists.
 
 ## Server: sending and broadcast
 
-Server sockets have exactly two methods — `send` (text) and `sendBinary` (bytes). There is no `socket.id`, no `readyState`, and no server-side `close`. Identify peers by object reference in a `Set`:
+Server sockets provide `send(text)`, `sendBinary(bytes)`, and `close(code?, reason?)`, plus `readyState` (`1` open, `2` closing, `3` closed), a stable numeric `id`, and an arbitrary `data` property. Identify peers by object reference in a `Set` (or key a `Map` by `socket.id`):
 
 ```js
 // server.js — chat room that broadcasts to everyone
@@ -157,7 +157,9 @@ socket.sendBinary(new Uint8Array([1, 2, 3]));
 
 Note: `socket.send(data)` sends UTF-8 strings only (binary payloads passed to `socket.send` and empty `""` strings are silently ignored).
 
-> **Caution:** `socket.send` after the client disconnected is a silent no-op (generation-checked so retained handles never touch recycled slots), but still remove sockets in `close` to avoid leaking dead references — and never store an index or id on them (none exists).
+Use `socket.close(code?, reason?)` to close from the server. The code defaults to `1000` and must be `1000` or `3000`–`4999`; the reason is limited to 123 UTF-8 bytes. Attach per-connection state with `socket.data = { userId: 42 }`.
+
+> **Caution:** `socket.send`, `sendBinary`, and `close` after the client disconnected are silent no-ops (generation-checked so retained handles never touch recycled slots). Still remove sockets in `close` to avoid leaking dead references. `socket.id` is a connection identifier, not a reusable slot number.
 
 ## Client: connecting and messaging
 
@@ -273,7 +275,7 @@ Connect the clients with `--allow-net=127.0.0.1:3000`.
 | Control frames | Max 125 bytes payload (`123` B close reason), no reserved opcodes | Malformed control frames close connection; long close reasons truncate |
 | Text encoding | Strict UTF-8 validation | Invalid UTF-8 text message closes connection |
 | Socket handles | Generation-tagged `{slot, gen}` | Retained handles cannot address recycled slots; post-close `send` is a silent no-op |
-| Server socket API | `send` (string) / `sendBinary` only | No `id`, `readyState`, or `close` server-side |
+| Server socket API | `send`, `sendBinary`, `close(code?, reason?)`, plus `id`, `readyState`, `data` | Close code `1000` or `3000`–`4999`; reason ≤ 123 UTF-8 bytes |
 | Client send buffer | 32 KB per socket (`TX_BUF_SIZE = 32768`) | Outbound queue full or sending before `OPEN` throws `TypeError: WebSocket: send buffer full` |
 | Permission scope | Listener: `<hostname>:<port>` (default `0.0.0.0:<port>`); client: URL host and port | Denied before the socket opens; with `--deny-private-net`, private/loopback/link-local/CGNAT IPs close with code `1006` and an empty reason |
 

@@ -170,7 +170,7 @@ Construction + statics (for handlers and tests):
 | `new Response(body, init?)` | body: `string \| ArrayBuffer \| Uint8Array \| ReadableStream \| null`; init: `{ status?, statusText?, headers? }` | Defaults to `200`/`OK`; the constructor adds **no** `content-type`. The HTTP/1.1 server supplies `Content-Type: text/plain` for a body-bearing response that has none |
 | `Response.json(data, init?)` | any JSON-serializable data | Sets JSON content-type; supports `{ status?, statusText?, headers? }` |
 | `Response.file(path)` | `(string) → Response` | Synchronously reads file (`--allow-read`, 50 MB read cap; `http.serve` enforces 10 MB wire cap) |
-| `Response.redirect(url, status?)` | target + status (default 302) | Known issue: sets the status but **no `Location` header**, so no client follows it (see Gotchas) |
+| `Response.redirect(url, status?)` | target + status (default 302) | Requires an absolute URL and sets the `Location` header; `status` must be `301`, `302`, `303`, `307`, or `308` |
 | `Response.error()` | — | Status `0`, type `"error"` |
 
 ## `Request` reference
@@ -211,10 +211,10 @@ h.delete("x-id");
 h.entries(); h.keys(); h.values();
 h.forEach((value, key) => console.log(key, value));
 h.toString();
-h.size();              // header count
+h.size;                // header count (getter property)
 ```
 
-| Method | Description |
+| Member | Description |
 |--------|-------------|
 | `get(name)` | Multi-values joined with `, ` (`; ` for `cookie`, first value only for `set-cookie`), or `null` |
 | `getAll(name)` | All values as an array |
@@ -224,7 +224,7 @@ h.size();              // header count
 | `append(name, value)` | Add another value |
 | `delete(name, value?)` | Remove all entries for `name`, or only the first entry matching `(name, value)` |
 | `entries()` / `keys()` / `values()` / `forEach()` | Iterate (`entries()`/`values()` return raw entry arrays; `keys()` deduplicates names) |
-| `toString()` / `size()` | Debug string (`\r\n`-joined) / raw entry count |
+| `toString()` / `size` | Debug string (`\r\n`-joined) / raw entry count (getter property) |
 
 Invalid RFC 7230 header names or values containing CR/LF/NUL/CTLs throw a `TypeError`. Managed/hop-by-hop request headers (`host`, `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `proxy-connection`) are stripped from caller-supplied headers so requests cannot smuggle duplicate framing or spoof `Host`. URLs are normalized with the same WHATWG parser as `new URL()` before checking permissions and connecting.
 
@@ -237,7 +237,7 @@ to a host outside the scope rejects the promise with the string
 `"PermissionDenied: fetch requires --allow-net"`; when `--deny-private-net` is active, any hop (initial or redirect) resolving to a private/loopback/link-local/CGNAT IP rejects with `"PermissionDenied: private network access denied (--deny-private-net)"`. The initial request is not
 retried and no `Response` is produced.
 
-Note: redirects your own `http.serve` handler returns via `Response.redirect()` carry no `Location` header, so nothing follows them — see Gotchas.
+Note: `Response.redirect()` now sets `Location`, so its redirects can be followed like any other. Pass an absolute URL.
 
 ## Proxies
 
@@ -328,10 +328,10 @@ both, and log with `String(e)` so string rejections print something useful.
 
 **Only string bodies reach the wire intact.** Every other body value is coerced with JS `String()` semantics: a `FormData` arrives as `"[object Object]"`, a `Blob` as `"[object Blob]"`, an `ArrayBuffer` as `"[object ArrayBuffer]"`, and a `Uint8Array([104, 105])` as `"104,105"`. `URLSearchParams` survives only because its `toString()` is the query string. There is no multipart encoding and no binary-body path — serialize yourself (`JSON.stringify`, `params.toString()`, base64, or a hand-built multipart string with an explicit `content-type` header).
 
-**`Response.redirect()` sends no `Location` header.** It sets the status (default 302) and flags the object as redirected, but clients never follow it. Build the response yourself when clients must follow:
+**`Response.redirect()` needs an absolute URL.** It sets the `Location` header and a redirect status (default `302`), so clients can follow it. Relative paths throw `TypeError: Response.redirect: invalid URL`. Non-redirect statuses (`301`, `302`, `303`, `307`, and `308` are accepted) throw `RangeError`:
 
 ```js
-return new Response(null, { status: 302, headers: { Location: "/new-path" } });
+return Response.redirect("https://example.com/new-path", 302);
 ```
 
 **Rejections are mostly plain strings.** Network failures reject with `"Network error"`, full 16-slot concurrency with `"Failed to start fetch"`, bad URLs with `"Invalid URL"`, long chains with `"Too many redirects"`, oversized bodies with `"ResponseTooLarge: body exceeds limit"`, unparseable/oversized response heads with `"Failed to receive response"`, and body-send failures with `"Failed to send request body"` / `"Failed to write request body"` — those have `e.message === undefined`, so log `String(e)`. Two exceptions carry an `Error`: an abort rejects with `signal.reason` (by default name `AbortError`, so `e.message` is set), and the initial permission denial throws synchronously.

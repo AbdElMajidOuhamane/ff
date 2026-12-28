@@ -188,11 +188,12 @@ Three return shapes are accepted:
 
 | Return value | What happens |
 |--------------|--------------|
-| `Response` | Status, headers, and body sent as-is (including `ReadableStream` bodies on HTTP/1.1) |
+| `Response` | Status, headers, and body sent as-is (including `ReadableStream` bodies on HTTP/1.1 and HTTP/2) |
 | `{ status, body }` with `string`, `ArrayBuffer`, or `ReadableStream` body | Sent with that status code (any `headers` key on plain objects is ignored — use `new Response`) |
 | `Promise` of either shape above | Connection waits until it settles |
+| Bare `ReadableStream` (HTTP/2 only) | Streamed with status `200` |
 
-> **Caution:** Anything else — including a bare string or bare `ReadableStream` — produces an empty `200` response (or `501` for bare `ReadableStream` over HTTP/2). `return "hello"` does **not** send `"hello"`. Always wrap it: `return new Response("hello")`.
+> **Caution:** Anything else — including a bare string, or a bare `ReadableStream` over HTTP/1.1 — produces an empty `200` response. `return "hello"` does **not** send `"hello"`. Always wrap it: `return new Response("hello")`.
 
 ## Routing requests
 
@@ -257,7 +258,9 @@ http.serve({ port: 3000 }, () => {
 });
 ```
 
-Chunks larger than `16352` bytes (the 16 KB write buffer minus chunk framing) are emitted one slice per write, copied into the write buffer. The JS buffer is retained until its last slice drains, so mutating a `Uint8Array` before then affects the not-yet-written slices. Over HTTP/2, `ReadableStream` responses return `501` status only.
+Chunks larger than `16352` bytes (the 16 KB write buffer minus chunk framing) are emitted one slice per write. For binary chunks, the unsent suffix is copied into runtime-owned storage, so mutating or detaching the JS buffer after enqueue does not corrupt later slices. String chunks are retained zero-copy. A single HTTP/1.1 stream chunk is capped at 10 MiB.
+
+Over HTTP/2, the same `ReadableStream` works: return `new Response(stream)`, `{ status, body: stream }`, or a bare stream (which gets status `200`). Over HTTP/1.1 a bare stream is not a valid handler result, so wrap it in `Response`.
 
 ## Practical example: JSON REST API
 
@@ -337,11 +340,11 @@ needs the listener grant.
 | Request head (HTTP/1.1) | 4 KB (request line + header block) | Beyond → `431 Request Header Fields Too Large` |
 | Request headers (HTTP/2) | 64 KiB | Beyond → `431 Request Header Fields Too Large` |
 | Request body (HTTP/1.1) | 1 MB hard cap (4 KB static buffer spills to heap; 64 MB global spill budget) | Beyond 1 MB → `413 Payload Too Large`; global budget exhausted → `503 Service Unavailable` (HTTP/2 allows 10 MB/stream, 16 MB/session) |
-| Response body | 10 MB hard cap (buffered) | 64 KB HTTP/1.1 stage buffer spills to the heap (64 MB process-wide spill budget, up to 256 KB retained per slot); beyond 10 MB → `500`; spill budget exhausted → `503` for `Response`/`ArrayBuffer` bodies, `500` for plain `{status, body}` objects (`ReadableStream` is chunked on HTTP/1.1, `501` on HTTP/2) |
+| Response body | 10 MB hard cap (buffered) | 64 KB HTTP/1.1 stage buffer spills to the heap (64 MB process-wide spill budget, up to 256 KB retained per slot); beyond 10 MB → `500`; spill budget exhausted → `503` for `Response`/`ArrayBuffer` bodies, `500` for plain `{status, body}` objects (`ReadableStream` streams on both HTTP/1.1 and HTTP/2) |
 | Read/idle deadline | 30s without progress | A connection that receives no bytes for 30s while waiting for request headers/body is closed; the deadline restarts on every read, so a trickling client is never expired. The same 30s budget is the keep-alive idle timeout. Sockets stalled during a response write are not timed out. |
 | Hung handler | 30s | Connection fails with `504` |
 | Framing strictness | Duplicate/ambiguous Content-Length, Transfer-Encoding, obs-fold, or BWS | Connection terminated with `400 Bad Request` |
-| Response status | 100..999 | Out-of-range falls back to default (`200`, or `302` for `Response.redirect`) |
+| Response status | 100..999 | Out-of-range falls back to `200` in `new Response`; `Response.redirect` accepts only redirect statuses and throws `RangeError` otherwise |
 | Bind address | Default `0.0.0.0` (`options.hostname`) | IPv4/IPv6 literals only; `--allow-net` checks `<hostname>:<port>` |
 | Plain protocol | HTTP/1.1 | HTTP/2 needs TLS (see the TLS guide) |
 

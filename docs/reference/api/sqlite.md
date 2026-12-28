@@ -109,7 +109,17 @@ console.log(all.length); // 0 when empty — never null
 | `row` | `row(sql, params?)` | First matching row as an object, or `null` |
 | `rows` | `rows(sql, params?)` | Array of row objects (empty array when none) |
 
-Row objects map column names to values. `params` is an array bound to `?` placeholders in order — always prefer placeholders over string interpolation (no escaping bugs, no injection). Each `Database` handle maintains a 64-entry prepared-statement cache (with pre-interned column property atoms and automatic eviction on `SQLITE_SCHEMA`). Parameter binding maps 32-bit signed integers to `INTEGER`, other JS numbers (`double`) to `REAL`, strings to `TEXT`, `ArrayBuffer`/`Uint8Array` to `BLOB`, booleans to `0`/`1`, and `null`/`undefined`/`BigInt` or other non-buffer objects (plain objects, arrays, other TypedArrays) to `NULL`.
+Row objects map column names to values. `params` can be:
+
+- an array bound to `?` placeholders in order;
+- a plain object for named parameters: `{ id: 42 }` binds `:id`, `$id`, or `@id`, and keys may include the prefix (`{ ":id": 42 }`).
+
+Prefer placeholders over string interpolation — no escaping bugs, no injection. Each `Database` handle maintains an internal 64-entry prepared-statement cache (with pre-interned column property atoms and automatic eviction on `SQLITE_SCHEMA`). Parameter binding maps 32-bit signed integers to `INTEGER`, other JS numbers (`double`) to `REAL`, strings to `TEXT`, `ArrayBuffer`/`Uint8Array` to `BLOB`, booleans to `0`/`1`, and `null`/`undefined`/`BigInt` or other non-buffer objects (plain objects, arrays, other TypedArrays) to `NULL`.
+
+```js
+db.row("SELECT text FROM notes WHERE id = :id", { id: 1 });
+db.rows("SELECT text FROM notes WHERE id = $id", { $id: 1 });
+```
 
 ## Writing: `exec` / `execNoArgs`
 
@@ -138,6 +148,41 @@ try {
 
 Permission errors are the exception: they are real `Error` objects thrown by
 `Database.open`, with `name` and `code` set.
+
+## Prepared statements: `db.prepare(sql)`
+
+Use an explicit `Statement` when you want to prepare once outside the internal
+64-entry cache and run the same SQL repeatedly with different parameters:
+
+```js
+const insert = db.prepare("INSERT INTO notes (text) VALUES (:text)");
+insert.run({ text: "first" });
+const result = insert.run({ text: "second" }); // { changes: 1, lastInsertRowid: 2 }
+
+const find = db.prepare("SELECT id, text FROM notes WHERE id = ?");
+find.get([2]);            // { id: 2, text: "second" }
+find.all();               // all rows (no parameters)
+find.columns();           // ["id", "text"]
+find.finalize();
+```
+
+| Method | Signature | Description |
+|---|---|---|
+| `db.prepare(sql)` | `(string) → Statement` | Compiles one statement. `VACUUM INTO` is rejected, and SQL errors throw like other query methods |
+| `stmt.run(params?)` | `(array \| object?) → { changes, lastInsertRowid }` | Executes a write statement; bindings reset between calls |
+| `stmt.get(params?)` | `(array \| object?) → object \| null` | First row or `null` |
+| `stmt.all(params?)` | `(array \| object?) → object[]` | All rows (empty array when none) |
+| `stmt.columns()` | `() → string[]` | Column names for the prepared statement |
+| `stmt.finalize()` | `() → undefined` | Releases the native statement immediately; idempotent |
+
+Statements are reusable: after each call the statement is reset and its bindings
+are cleared. The same statement object cannot be re-entered while a call is in
+progress (`TypeError: statement is already in use`), and calling methods after
+`finalize()` throws `TypeError: statement is finalized`. Unfinalized statements
+are finalized automatically by the GC finalizer.
+
+Named and positional bindings work the same way as the shorter helpers, and the
+same JS-to-SQLite type mapping applies.
 
 ## Introspection: `changes` / `lastInsertRowId`
 

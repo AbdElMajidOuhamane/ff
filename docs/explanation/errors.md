@@ -145,7 +145,6 @@ Permission denial is different:
 | Handler throws or its Promise rejects | `500 Internal Server Error` |
 | Handler never settles | `504 Gateway Timeout` after 30 s |
 | Response body over 10 MB | `500` |
-| HTTP/2 `ReadableStream` response body | `501 Not Implemented` |
 | Request head / URL over 4096 bytes (HTTP/1.1) or `:path` over 512 bytes (HTTP/2) | `431 Request Header Fields Too Large` (HTTP/1.1) or `400 Bad Request` (HTTP/2) before routing (route-level `414` is unreachable) |
 | HTTP/1.1 malformed framing | `400 Bad Request` |
 | Request headers over 4 KB (HTTP/1.1) or 64 KB (HTTP/2) | `431 Request Header Fields Too Large` |
@@ -188,7 +187,7 @@ Strings you'll see in practice — useful for assertions in tests:
 | `queueMicrotask requires a function argument` | microtasks |
 | `WebSocket: WebSocket constructor requires a URL` | `new WebSocket` |
 | `WebSocket: send buffer full` | client `WebSocket` (`ws.send` / `ws.sendBinary`) |
-| `subtle.importKey: algorithm must be 'HMAC' or { name: 'HMAC', hash: 'SHA-...' }` | `crypto.subtle.importKey` |
+| `Unsupported key algorithm` / `Unsupported format or algorithm` / `Invalid key data` (rejected as `DOMException`) | `crypto.subtle` key operations (`NotSupportedError` / `DataError`) |
 | `too many workers (max 8)` | `new Worker` |
 | `Worker requires a module path` | `new Worker` |
 | `value could not be cloned` | `postMessage` / `structuredClone` with a function/WeakMap/native object/… |
@@ -203,7 +202,7 @@ Strings you'll see in practice — useful for assertions in tests:
 | `SQL: TLS setup failed (...)` | Postgres TLS |
 | `fs.writeFileAsync: data exceeds the 10 MiB limit` | `fs.writeFileAsync` (throws `TypeError` synchronously; sync `fs.writeFile` currently returns `undefined` without throwing in JS) |
 | `Request requires a URL string as first argument` | `new Request` |
-| `Response.redirect requires a URL` | `Response.redirect` |
+| `Response.redirect requires a URL` / `Response.redirect: invalid URL` / `Invalid redirect status` | `Response.redirect` (`TypeError` for missing/invalid URL, `RangeError` for non-redirect status) |
 | `Invalid URL` | `fetch`, `URL` |
 | `fetch requires a URL string or Request as first argument` | `fetch` |
 | `FileNotFound` | `fs.*Async` rejection |

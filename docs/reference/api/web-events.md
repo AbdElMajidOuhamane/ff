@@ -127,7 +127,7 @@ Phase constants are available on the constructor and prototype:
 |---|---|---|
 | `new CustomEvent(type, init?)` | `detail` (default `null`) | `type` |
 | `new ErrorEvent(type, init?)` | `message` (`""`), `filename` (`""`), `lineno` (`0`), `colno` (`0`), `error` (`undefined`) | `type` |
-| `new MessageEvent(type, init?)` | `data` (`null`), `origin` (`""`), `lastEventId` (`""`), `source` (`null`), `ports` (always `[]`; `init.ports` is ignored) | `type` |
+| `new MessageEvent(type, init?)` | `data` (`null`), `origin` (`""`), `lastEventId` (`""`), `source` (`null`), `ports` (always `[]`; `init.ports` is ignored by the constructor — `MessagePort` delivery attaches transferred ports separately) | `type` |
 | `new CloseEvent(type, init?)` | `reason` (`""`), `code` (`0`, masked to 16 bits), `wasClean` (`false`) | `type` |
 | `new PromiseRejectionEvent(type, init)` | `promise`, `reason` | `type` and an object `init` |
 

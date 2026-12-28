@@ -191,7 +191,7 @@ http.serve(
 WebSocket upgrades share the listener's net grant:
 `--allow-net=<hostname>:<port>` (default `0.0.0.0:3000`).
 
-Server sockets expose `send` / `sendBinary` only — track peers by object reference in a `Set` (see the WebSocket guide).
+Server sockets expose `send`, `sendBinary`, `close`, `readyState`, `id`, and `data` — see the [WebSocket API](/docs/reference/api/websocket#server-sending-and-broadcast) for details.
 
 ## Handler reference
 
@@ -208,10 +208,11 @@ Return one of:
 
 | Return value | Effect |
 |--------------|--------|
-| `Response` | Status, headers, and body sent as-is (including `ReadableStream` bodies on HTTP/1.1) |
+| `Response` | Status, headers, and body sent as-is (including `ReadableStream` bodies on HTTP/1.1 and HTTP/2) |
 | `{ status, body }` (`string \| ArrayBuffer \| ReadableStream`) | Sent with that status code (any `headers` property on plain objects is ignored — use `new Response`) |
 | `Promise` of either shape | Connection parks until it settles |
-| Anything else (incl. bare strings or bare `ReadableStream`) | Empty `200` response (or `501` for bare `ReadableStream` over HTTP/2) |
+| Bare `ReadableStream` (HTTP/2 only) | Streamed as a `200` response over HTTP/2 |
+| Anything else (incl. bare strings or bare `ReadableStream` over HTTP/1.1) | Empty `200` response |
 
 ### Routes object (`http.serve(options, routes)`)
 
@@ -261,12 +262,13 @@ http.serve({ port: 3000 }, (url, method, body, headers) => {
   - `pattern.test(input)` — accepts a pathname, full URL string, or `{ pathname }`; returns `boolean`.
   - `pattern.exec(input)` — same input; returns `{ pathname: { input, groups } }` or `null`.
 
-### Streaming responses (HTTP/1.1)
+### Streaming responses (HTTP/1.1 and HTTP/2)
 
 Return `new Response(stream, init?)` or `{ status, body: stream }` with a [`ReadableStream`](/docs/reference/api/streams):
 
 - **HTTP/1.1**: emits `Transfer-Encoding: chunked` (default `content-type: text/plain` if unset). Accepts `string`, `Uint8Array`, and `ArrayBuffer` chunks (up to 10 MiB per chunk); oversized binary chunks (`> 16352` bytes) copy their remaining unsent suffix into owned runtime memory so detaching or mutating the JS buffer mid-stream cannot corrupt or invalidate pending slices. Supports both `controller.enqueue()` push and `pull(controller)`. `controller.close()` writes `0\r\n\r\n` and keeps keep-alive; `controller.error()` closes the connection. `HEAD`/`204`/`304` suppress the body.
-- **HTTP/2**: returns `501` status only (chunked streaming is HTTP/1.1 only).
+- **HTTP/2**: streams `DATA` frames as chunks are enqueued. `Response(stream)`, `{ status, body: stream }`, and a bare returned `ReadableStream` (status `200`) are all supported. Streaming over HTTP/2 no longer returns `501`.
+- A live `ReadableStream` can back only one response at a time. Reusing a locked or already-attached stream produces `500`.
 
 Async handlers work — the 30s watchdog still applies:
 
@@ -297,8 +299,8 @@ return new Response("missing", { status: 404 });      // custom status
 return Response.json({ hello: "world" });             // JSON + content-type, optional init
 return Response.json({ id: 1 }, { status: 201 });     // with status
 return Response.file("./public/index.html");        // file from disk (needs --allow-read)
-return Response.redirect("/new-path");                // 302 status only — no Location header
-return Response.redirect("/moved", 301);              // 301 status only — no Location header
+return Response.redirect("https://example.com/new-path"); // 302 + Location header
+return Response.redirect("https://example.com/moved", 301);
 ```
 
 | Helper | Signature | Notes |
@@ -306,7 +308,7 @@ return Response.redirect("/moved", 301);              // 301 status only — no 
 | `new Response(body, init?)` | `body`: `string \| ArrayBuffer \| Uint8Array \| ReadableStream \| null`; `init`: `{ status?, statusText?, headers? }` | Defaults to `200`/`OK`; adds **no** `content-type` header (the HTTP/1.1 server supplies `Content-Type: text/plain` for body-bearing responses that have none; HTTP/2 does not) |
 | `Response.json(data, init?)` | `(any, { status?, statusText?, headers? })` | Sets `content-type: application/json` |
 | `Response.file(path)` | `(string) → Response` | Synchronous read (`--allow-read`, 50 MB file cap; `http.serve` enforces 10 MB response cap), guesses `Content-Type` by extension |
-| `Response.redirect(url, status?)` | redirect target + status (default 302) | Known issue: sets the status but **no `Location` header**, so no client follows it — send `Location` yourself (see [fetch Gotchas](/docs/reference/api/fetch#gotchas)) |
+| `Response.redirect(url, status?)` | redirect target + status (default 302) | Requires an absolute URL, sets `Location`, and accepts only `301`, `302`, `303`, `307`, or `308` (other statuses throw `RangeError`; invalid URL throws `TypeError`) |
 | `Response.error()` | — | Status `0`, type `"error"` (fetch-network-error shape) |
 
 Read bodies back with `text()` / `json()` / `arrayBuffer()` / `bytes()` / `blob()` / `formData()` — all work on `Request` and `Response`. Bodies can be re-read freely (`Response.bodyUsed` flips to `true` after the first read as an informational flag, while `Request.bodyUsed` stays `false`; `bytes()` returns `ArrayBuffer`).
@@ -333,7 +335,7 @@ http.serve({ port: 3000 }, (url, method, body) => {
   const path = new URL(url, "http://localhost").pathname;
 
   if (path === "/json") return Response.json({ ok: true });
-  if (path === "/old") return Response.redirect("/json", 301);
+  if (path === "/old") return Response.redirect("http://localhost:3000/json", 301);
   if (path === "/echo" && method === "POST") {
     return new Response(body, {
       headers: { "content-type": "text/plain" },
@@ -366,7 +368,7 @@ the permission check. See the [env guide](/docs/reference/env#ff_echo--smoke-mod
 
 ## Limits (summary)
 
-Full table lives in the Limitations reference; the ones that bite here: 512 concurrent HTTP/WS connections by default (configurable via `--max-connections` up to `65534`; TLS/HTTP/2 connections remain capped at `512`), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` chunked streaming on HTTP/1.1, `501` on HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200`, or `302` for `Response.redirect`), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
+Full table lives in the Limitations reference; the ones that bite here: 512 concurrent HTTP/WS connections by default (configurable via `--max-connections` up to `65534`; TLS/HTTP/2 connections remain capped at `512`), 4 KB HTTP/1.1 request head — request line plus headers (→ `431`; 64 KiB of header bytes for HTTP/2), 1 MB max HTTP/1.1 request body (4 KB static buffer spills to the heap, 64 MB global spill budget; → `413` / `503`; HTTP/2 allows 10 MB per stream / 16 MB per session), 10 MB max buffered response body (the 64 KB HTTP/1.1 staging buffer spills to the heap, 64 MB process-wide spill budget; `ReadableStream` streaming on HTTP/1.1 and HTTP/2), 30s read deadline without progress (a trickling request is never expired; also the keep-alive idle timeout), 30s handler watchdog (→ `504`), strict HTTP framing (ambiguous Content-Length/Transfer-Encoding, obs-fold, or BWS rejected with 400 Bad Request), Response status validated to `100..999` (out-of-range falls back to `200` in `new Response`; `Response.redirect` rejects non-redirect statuses), plain listeners speak HTTP/1.1 (HTTP/2 needs TLS), bind defaults to `0.0.0.0` (configurable via `options.hostname`).
 
 ## See also
 

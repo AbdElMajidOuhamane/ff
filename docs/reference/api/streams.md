@@ -1,12 +1,15 @@
 ---
 title: Streams
-description: ReadableStream, WritableStream, TransformStream, and queuing strategies — pull on demand, HTTP/1.1 chunked streaming, and fixed bounds.
+description: ReadableStream (default and byte/BYOB), WritableStream, TransformStream, compression, and HTTP streaming integration.
 order: 18
 ---
 
 # Streams
 
-Lightweight WHATWG `ReadableStream`, `WritableStream`, `TransformStream`, `CountQueuingStrategy`, and `ByteLengthQueuingStrategy` implementations are available globally with **no imports** and **no permission flags**.
+Fairyfly implements the WHATWG streams surface globally with **no imports** and **no
+permission flags**: `ReadableStream`, `WritableStream`, `TransformStream`, their
+readers/controllers, queuing strategies, `CompressionStream`, and
+`DecompressionStream`.
 
 ## Quick look
 
@@ -21,62 +24,114 @@ const stream = new ReadableStream({
   },
 });
 
-const reader = stream.getReader();
-while (true) {
-  const { value, done } = await reader.read();
-  if (done) break;
-  process.stdout.write(value);
+for await (const chunk of stream) {
+  process.stdout.write(chunk);
 }
 ```
 
-## Constructor
-
-```js
-new ReadableStream(underlyingSource?)
-```
-
-| Callback | Behavior |
-|---|---|
-| `start(controller)` | Runs synchronously during construction (`this` is `underlyingSource`). Any returned Promise is not awaited, and synchronous throws are not automatically routed to `controller.error()`. |
-| `pull(controller)` | Invoked automatically when the internal chunk queue is empty during `reader.read()` or HTTP/1.1 chunked writes. Synchronous throws (including `--cpu-budget` interrupts) automatically call `controller.error(err)`. Async rejections are not auto-caught. |
-
-- `underlyingSource.cancel` and the second `queuingStrategy` constructor argument are ignored.
-- Exceeding `1024` live streams throws `TypeError: Max ReadableStreams exceeded`.
-
 ## `ReadableStream`
 
-| Member | Signature / Type | Description |
-|---|---|---|
-| `locked` | `boolean` (getter) | `true` while locked to a `ReadableStreamDefaultReader`. |
-| `getReader()` | `() → ReadableStreamDefaultReader` | Locks the stream and returns its reader. Throws `TypeError: ReadableStream is already locked by a reader` if already locked. |
-| `cancel(reason?)` | `(any?) → Promise<undefined>` | Closes the stream and discards buffered chunks (`reason` is ignored). Throws `TypeError: Cannot cancel a locked stream` if locked. |
-| `pipeTo(writable)` | `(WritableStream) → Promise<undefined>` | Pipes chunks from this readable stream to `writable`. |
-| `pipeThrough(transform)` | `({ readable, writable }) → ReadableStream` | Pipes this stream through `transform.writable` and returns `transform.readable`. |
-| `tee()` | `() → [ReadableStream, ReadableStream]` | Forks this stream into two independent readable branches. |
-| `values()` / `[Symbol.asyncIterator]()` | `() → AsyncIterator` | Enables `for await (const chunk of stream)`. |
+```js
+new ReadableStream(underlyingSource?, queuingStrategy?)
+```
 
-**Not implemented:** BYOB (`{ mode: "byob" }`) readers.
+`underlyingSource` supports:
 
-## `ReadableStreamDefaultReader`
+| Member | Behavior |
+|---|---|
+| `start(controller)` | Runs synchronously during construction with `this === underlyingSource`. A returned Promise is ignored, and synchronous throws are not automatically routed to `controller.error()` |
+| `pull(controller)` | Called when the queue is empty during `read()`, iteration, piping, or HTTP streaming. Synchronous throws automatically error the stream. A returned Promise is **not awaited** by the core stream, so async pulls must attach their own `.then(..., error => controller.error(error))` handling |
+| `type: "bytes"` | Creates a **byte stream** whose `controller` is a `ReadableByteStreamController` and which supports BYOB readers |
+| `autoAllocateChunkSize` | Positive integer for byte streams; automatically allocates a `Uint8Array` of that size for each pull and exposes it through `controller.byobRequest` |
+| `cancel` | Ignored by the core stream implementation |
 
-| Member | Signature / Type | Description |
-|---|---|---|
-| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes or cancels; rejects if the stream errors or the reader is invalid. |
-| `read()` | `() → Promise<{ value, done }>` | Calls `pull(controller)` if empty, rejects if errored, resolves `{ value, done: false }` if queued, resolves `{ value: undefined, done: true }` once closed & empty, or queues a pending reader (max 4). |
-| `releaseLock()` | `() → undefined` | Unlocks the stream and invalidates the reader. Throws `TypeError: Cannot release lock with pending reads` while reads are pending, or `TypeError: Reader is closed or already released` if already released. |
-| `cancel(reason?)` | `(any?) → Promise<undefined>` | Closes the stream, drops queued chunks, unlocks the stream, and invalidates the reader. |
+The queuing strategy argument is accepted but the native queue uses its fixed slot
+capacity rather than a configurable high-water mark.
 
-- Calling `read()` on a released/invalid reader throws `TypeError: Stream is closed, released, or invalid`.
-- Calling `read()` with 4 reads already pending throws `TypeError: Max concurrent reads exceeded`.
+### Constructors and helpers
 
-## `ReadableStreamDefaultController`
+| Member | Description |
+|---|---|
+| `new ReadableStream(source?)` | Default readable stream |
+| `new ReadableStream({ type: "bytes" })` | Byte stream for binary data and BYOB reads |
+| `ReadableStream.from(iterable)` | Creates a stream that pulls from a synchronous or async iterable (`[Symbol.asyncIterator]` preferred over `[Symbol.iterator]`) |
+| `stream.locked` | `true` while a reader or HTTP response owns the stream |
+| `stream.getReader()` / `getReader({ mode: "byob" })` | Acquires a default or BYOB reader; throws if locked, or if BYOB is requested for a non-byte stream |
+| `stream.cancel(reason?)` | Closes and drains the stream and resolves `undefined`; throws if locked |
+| `stream.pipeTo(writable)` | Pipes chunks to a `WritableStream`; rejects if either side is locked |
+| `stream.pipeThrough(transform)` | Pipes through `{ writable, readable }` and returns its `readable` |
+| `stream.tee()` | Returns two readable branches that both receive every chunk |
+| `stream.values()` / `stream[Symbol.asyncIterator]()` | Async iteration over chunks |
 
-| Member | Signature / Type | Description |
-|---|---|---|
-| `enqueue(chunk)` | `(any) → undefined` | Delivers `chunk` to the next waiting reader or pushes to the internal queue (capacity 8). Throws `TypeError: Stream queue full or stream not readable` if full or not readable. |
-| `close()` | `() → undefined` | Marks the stream closed; resolves waiting readers with `{ value: undefined, done: true }` once drained and finishes HTTP/1.1 chunked encoding (`0\r\n\r\n`). |
-| `error(err?)` | `(any?) → undefined` | Marks the stream errored (defaults to `new Error()`) and rejects all pending and subsequent reads. |
-| `desiredSize` | `number \| null` (getter) | `8 - queueLen` when readable, `0` when closed or errored, `null` if controller is invalid. |
+`ReadableStream.from()` handles both iterable kinds:
+
+```js
+const fromArray = ReadableStream.from([1, 2, 3]);
+const fromAsync = ReadableStream.from(async function* () {
+  yield "a";
+  yield "b";
+}());
+```
+
+The returned stream is lazy: iterator `.next()` is called only as chunks are pulled.
+An iterable whose `.next()` rejects errors the stream.
+
+### `ReadableStreamDefaultReader`
+
+| Member | Description |
+|---|---|
+| `read()` | Resolves `{ value, done }`; pulls from the source when empty and queues pending reads (max `4`) |
+| `releaseLock()` | Unlocks the stream and invalidates the reader. Throws while reads are pending or if already released |
+| `cancel(reason?)` | Closes the stream, unlocks it, and invalidates the reader |
+| `closed` | Promise that resolves on close/cancel or rejects on error |
+
+An active reader retains its parent stream until it is released, cancelled, or
+closed, so the stream cannot be collected while the reader can still observe it.
+Reads issued after release throw `TypeError: Stream is closed, released, or invalid`.
+A fifth concurrent pending read throws `TypeError: Max concurrent reads exceeded`.
+
+### Byte streams and BYOB
+
+A stream created with `{ type: "bytes" }` supports `getReader({ mode: "byob" })`.
+The resulting `ReadableStreamBYOBReader` reads into the caller-provided buffer:
+
+```js
+const bytes = new ReadableStream({
+  type: "bytes",
+  pull(controller) {
+    controller.enqueue(new Uint8Array([1, 2, 3]));
+    controller.close();
+  },
+});
+
+const reader = bytes.getReader({ mode: "byob" });
+const view = new Uint8Array(8);
+const { value, done } = await reader.read(view);
+console.log(value); // Uint8Array(3) [1, 2, 3]
+```
+
+- `getReader({ mode: "byob" })` on a non-byte stream throws `TypeError`.
+- `reader.read(view)` requires an `ArrayBufferView` with `byteLength > 0`.
+- The result is a view over the supplied buffer containing exactly the bytes filled.
+- Byte-stream `controller.enqueue()` accepts `ArrayBufferView` / `ArrayBuffer` data and
+  appends to an internal byte buffer with a 64 KiB target window.
+- With `autoAllocateChunkSize`, the controller exposes `byobRequest` and pull can call
+  `controller.byobRequest.respond(n)` to fill the pending view.
+
+Globals exposed for this surface:
+
+- `ReadableStreamDefaultReader`, `ReadableStreamBYOBReader`
+- `ReadableStreamDefaultController`, `ReadableByteStreamController`
+- `ReadableStreamBYOBRequest` (`view`, `respond(bytesWritten)`, `respondWithNewView(view)`)
+
+### `ReadableStreamDefaultController`
+
+| Member | Description |
+|---|---|
+| `enqueue(chunk)` | Delivers to a waiting reader or appends to the native queue (`8` chunks). Throws `TypeError: Stream queue full or stream not readable` when full or no longer readable |
+| `close()` | Marks the stream closed; waiting reads finish with `{ done: true }` once queued chunks are drained |
+| `error(err?)` | Errors the stream and rejects current and future reads (default error is a new `Error`) |
+| `desiredSize` | Approximate remaining queue capacity when readable, `0` when closed/errored, `null` on an invalid controller |
 
 ## `WritableStream`
 
@@ -89,6 +144,9 @@ const writable = new WritableStream({
   close() {
     console.log("done:", chunks.length);
   },
+  abort(reason) {
+    console.log("aborted:", reason);
+  },
 });
 
 const writer = writable.getWriter();
@@ -96,23 +154,14 @@ await writer.write("hello");
 await writer.close();
 ```
 
-| Member | Signature / Type | Description |
-|---|---|---|
-| `new WritableStream(underlyingSink?, strategy?)` | `(object?, object?) → WritableStream` | Accepts `{ write?, close?, abort? }` (`start` is not called). Max `512` live writable streams. |
-| `locked` | `boolean` (getter) | `true` while locked to a writer. |
-| `getWriter()` | `() → WritableStreamDefaultWriter` | Locks the stream and returns a writer. |
-| `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
-| `close()` | `() → Promise<undefined>` | Closes the stream. |
+`new WritableStream(underlyingSink?, strategy?)` accepts `{ write?, close?, abort? }`.
+`start` is not called and the strategy argument is accepted but not used for
+backpressure. The runtime allows at most `512` live writable streams; exceeding the
+limit throws `RangeError: WritableStream limit exceeded`.
 
-### `WritableStreamDefaultWriter`
-
-| Member | Signature | Description |
-|---|---|---|
-| `closed` | `Promise<undefined>` (getter) | Resolves when the stream closes; rejects if the stream errors or the writer is invalid. |
-| `write(chunk)` | `(any) → Promise<undefined>` | Writes `chunk` to the underlying sink. |
-| `close()` | `() → Promise<undefined>` | Closes the stream. |
-| `abort(reason?)` | `(any?) → Promise<undefined>` | Aborts the stream. |
-| `releaseLock()` | `() → undefined` | Releases the writer's lock on the stream. |
+`WritableStreamDefaultWriter` provides `write(chunk)`, `close()`, `abort(reason?)`,
+`releaseLock()`, and a `closed` Promise. A writer's returned Promise settles when the
+corresponding sink callback completes or rejects.
 
 ## `TransformStream`
 
@@ -121,32 +170,45 @@ const upper = new TransformStream({
   transform(chunk, controller) {
     controller.enqueue(String(chunk).toUpperCase());
   },
+  flush(controller) {
+    controller.enqueue("\n");
+  },
 });
 
-const out = readable.pipeThrough(upper);
+const out = ReadableStream.from(["a", "b"]).pipeThrough(upper);
 ```
 
-| Member | Signature / Type | Description |
-|---|---|---|
-| `new TransformStream(transformer?, writableStrategy?, readableStrategy?)` | `(object?, object?, object?) → TransformStream` | Accepts `{ transform?(chunk, controller), flush?(controller) }` (`start` is not called). |
-| `readable` | `ReadableStream` | Output readable side. |
-| `writable` | `WritableStream` | Input writable side. |
-
-`TransformStreamDefaultController` provides `enqueue(chunk)` and `terminate()`.
+`new TransformStream(transformer?, writableStrategy?, readableStrategy?)` accepts
+`transform(chunk, controller)` and `flush(controller)` (`start` is not called).
+`transform.readable` is the output `ReadableStream`, and `transform.writable` is the
+input `WritableStream`. `TransformStreamDefaultController` provides `enqueue(chunk)`
+and `terminate()`.
 
 ## Queuing strategies
 
-- `new CountQueuingStrategy({ highWaterMark })` — counts each chunk as size `1`.
-- `new ByteLengthQueuingStrategy({ highWaterMark })` — measures chunk size via `chunk.byteLength`.
+- `new CountQueuingStrategy({ highWaterMark })` — `size(chunk)` is always `1`.
+- `new ByteLengthQueuingStrategy({ highWaterMark })` — `size(chunk)` returns
+  `chunk.byteLength`.
+
+These objects expose the standard `.highWaterMark` and `.size` properties for
+interoperability, but the current native stream queues do not resize based on them.
 
 ## `CompressionStream` and `DecompressionStream`
 
-- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"` (`"zstd"` throws `TypeError`).
-- `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`, and `"zstd"`.
-- Both accept any `BufferSource` (`Uint8Array`, `ArrayBuffer`, `DataView`, etc.) and cap output at `64 MiB` (`RangeError`). Decompression enforces the `64 MiB` output cap **incrementally while streaming** (aborting decompression bombs immediately without unbounded allocation) and caps buffered input at `64 MiB`.
-- `gzip` input is checked for a valid header and its CRC-32 / ISIZE trailer; `deflate` is checked for a valid zlib header and its Adler-32 trailer; `deflate-raw` has no wrapper checksum; `zstd` validation is delegated to the decoder. For decompression, invalid or truncated compressed data rejects on `close()` with `TypeError: DecompressionStream: invalid compressed data`, while trailing bytes written after a complete compressed stream reject `write()` with `TypeError: DecompressionStream: trailing data after end of compressed stream`.
+- `new CompressionStream(format)` supports `"gzip"`, `"deflate"`, and `"deflate-raw"`.
+  `"zstd"` is not supported for compression and throws `TypeError`.
+- `new DecompressionStream(format)` supports `"gzip"`, `"deflate"`, `"deflate-raw"`,
+  and `"zstd"`.
+- Both accept `BufferSource` chunks and cap buffered input and output at `64 MiB`.
+  Decompression enforces the output cap incrementally, so compressed bombs fail without
+  unbounded allocation; failures reject with `RangeError`.
+- `gzip` validates its header and CRC-32/ISIZE trailer, `deflate` validates its zlib
+  header and Adler-32 trailer, and `deflate-raw` has no checksum. Invalid or truncated
+  compressed input rejects on `close()` with `TypeError: DecompressionStream: invalid
+  compressed data`; trailing input after a complete stream rejects `write()` with
+  `TypeError: DecompressionStream: trailing data after end of compressed stream`.
 
-## HTTP & `Response` integration
+## HTTP and `Response` integration
 
 ```js
 http.serve({ port: 3000 }, () => {
@@ -166,24 +228,69 @@ http.serve({ port: 3000 }, () => {
 });
 ```
 
-- Pass a `ReadableStream` to `new Response(stream, init?)` or return `{ status, body: stream }` from an `http.serve` handler. (Returning a bare `ReadableStream` is not a Response — HTTP/1.1 emits an empty `200`, HTTP/2 returns `501`.)
-- `res.body` returns the original `ReadableStream` when constructed with one, `null` when empty, or a closed `ReadableStream` holding one `ArrayBuffer` chunk for buffered responses (including `fetch()` and `Response.file()`).
-- **HTTP/1.1:** Emits `Transfer-Encoding: chunked` (default `Content-Type: text/plain` if unset). Accepts `string`, `Uint8Array`, and `ArrayBuffer` chunks; chunks larger than `16352` bytes (`16384 - 32`) are sliced transparently across writes, borrowing a `Uint8Array`'s backing buffer across slices (do not mutate a queued `Uint8Array` mid-stream). `HEAD`, `204`, and `304` suppress the body; `controller.error()` closes the connection.
-- **HTTP/2:** Streaming responses are not supported over HTTP/2 — any `ReadableStream` body responds with **`501`** (status-only).
-- **`Response` body readers on `new Response(stream)`:** `res.text()` only pops synchronously-queued chunks (does not await async chunks or `pull()`), and `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`, and `clone()` read buffered bytes only. Read via `res.body.getReader()` instead.
+- Pass a `ReadableStream` to `new Response(stream, init?)` or set it as `body` on a
+  plain response object returned from an `http.serve` handler.
+- Return `{ status, body: stream }` from a handler to choose the status and stream the
+  body. Over **HTTP/2**, a bare `ReadableStream` returned directly from the handler is
+  also accepted as a `200` response. Over **HTTP/1.1**, a bare stream is not a response
+  and produces an empty `200`; wrap it in `new Response(stream)`.
+- A stream can be attached to only one HTTP response at a time. It is locked while
+  attached; reusing a live stream produces `500` ("ReadableStream is locked or already
+  in use").
+
+### Transport behavior
+
+| Transport | Behavior |
+|---|---|
+| **HTTP/1.1** | Emits `Transfer-Encoding: chunked` and streams as chunks are enqueued. Defaults `Content-Type` to `text/plain` when no header is supplied. Accepts `string`, `Uint8Array`, and `ArrayBuffer` chunks. A single chunk is capped at `10 MiB`; larger chunks terminate the connection. Binary chunks larger than one write slice (`16352` bytes) have their unsent suffix copied into runtime-owned storage, so mutating or detaching the JS buffer after enqueue does not corrupt later slices. `HEAD`, `204`, and `304` suppress the body; `controller.error()` closes the connection |
+| **HTTP/2** | Streams `DATA` frames as chunks are enqueued. `Response(ReadableStream)`, `{ status, body: ReadableStream }`, and a bare returned stream are all supported. `ReadableStream` responses no longer return `501` |
+| **Fetch** | `fetch()` buffers the full response body and returns a `Response` whose `.body` is a closed stream |
+
+### `Response` body readers with streams
+
+When `new Response(stream)` is constructed directly from a `ReadableStream`:
+
+- `res.body` returns the original stream.
+- `res.text()` synchronously pops only chunks already queued at the moment of the
+  call; it does not invoke `pull()` or wait for async enqueues.
+- `json()`, `arrayBuffer()`, `bytes()`, `blob()`, `formData()`, and `clone()` look
+  only at buffered body bytes, which are empty for a stream-backed response.
+- Use `res.body.getReader()` (or stream through `http.serve`) to consume the stream.
+
+For buffered responses created from strings, buffers, `fetch()`, or `Response.file()`,
+the normal body readers are re-readable as described in
+[Request / Response](/docs/reference/api/request-response).
 
 ## Limits
 
 | Area | Cap | When hit |
 |---|---|---|
-| Live `ReadableStream`s | `1024` | `ReadableStream` throws `TypeError: Max ReadableStreams exceeded`; `TransformStream` / `CompressionStream` / `DecompressionStream` throw `RangeError: ReadableStream limit exceeded` |
+| Live `ReadableStream`s | `1024` | `new ReadableStream()` throws `TypeError: Max ReadableStreams exceeded`; wrapper constructors throw `RangeError: ReadableStream limit exceeded` |
 | Live `WritableStream`s | `512` | Throws `RangeError: WritableStream limit exceeded` |
-| Queue capacity per stream | `8` chunks | `controller.enqueue()` throws `TypeError: Stream queue full or stream not readable` |
-| Concurrent pending reads per stream | `4` | `reader.read()` throws `TypeError: Max concurrent reads exceeded` |
-| HTTP/1.1 write slice | `16352` bytes | Larger chunks slice across sequential writes |
+| Queue capacity per readable stream | `8` chunks | `controller.enqueue()` throws `TypeError: Stream queue full or stream not readable` |
+| Pending reads per stream | `4` | `reader.read()` throws `TypeError: Max concurrent reads exceeded` |
+| Byte-stream buffered target | `64 KiB` | Internal byte-stream buffer window |
+| Compression input / output | `64 MiB` | Decompression/output rejects with `RangeError` |
+| HTTP/1.1 chunk | `10 MiB` | Connection is closed |
+| HTTP/1.1 write slice | `16352` bytes | Larger chunks are split across sequential writes |
+
+## Gotchas
+
+- **`start()` is synchronous and not awaited.** Do not return a Promise from `start`
+  expecting the constructor to wait.
+- **Async `pull()` is not awaited automatically.** Attach rejection handling or use
+  `ReadableStream.from(asyncIterable)`, which wraps iterator promises for you.
+- **The core does not call `underlyingSource.cancel`.** `stream.cancel()` and
+  `reader.cancel()` close and drain the stream, but cleanup hooks on the source object
+  are not invoked.
+- **A stream has one consumer.** Locking by a reader or HTTP response prevents a
+  second consumer; use `tee()` for two branches.
+- **Do not reuse a live response stream.** Each HTTP response must receive its own
+  unlocked stream.
 
 ## Related
 
 - [Request / Response / Headers](/docs/reference/api/request-response)
 - [HTTP Server](/docs/how-to/http-server)
 - [`http` API](/docs/reference/api/http)
+- [HTTP/2](/docs/how-to/http2)

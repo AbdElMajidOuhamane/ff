@@ -121,7 +121,20 @@ grant covers both: `--allow-net=0.0.0.0:3000`.
 
 ## Server: sending and broadcast
 
-Server sockets have exactly two methods — `send` (text) and `sendBinary` (bytes). There is no `socket.id`, no `readyState`, and no server-side `close`. Identify peers by object reference in a `Set`:
+Server sockets expose `send`, `sendBinary`, `close`, and the `id`, `readyState`, and `data` properties. You can still identify peers by object reference in a `Set`; `id` is useful as a map key.
+
+| Member | Description |
+|---|---|
+| `send(text)` | Send a UTF-8 text frame. Non-string input and the empty string are silently ignored |
+| `sendBinary(bytes)` | Send a binary frame from an `ArrayBuffer`, `Uint8Array`, or other typed-array view |
+| `close(code?, reason?)` | Send a close frame. `code` defaults to `1000` and must be `1000` or `3000`–`4999` (otherwise `RangeError`); `reason` is at most 123 UTF-8 bytes and must be valid UTF-8 |
+| `readyState` | Numeric state: `1` open, `2` closing, `3` closed (or `3` for an invalidated handle) |
+| `id` | Stable numeric connection identifier for this socket (not the reusable slot index) |
+| `data` | Arbitrary per-connection JS value, readable and writable |
+
+```js
+socket.data = { userId: 42, rooms: new Set(["general"]) };
+```
 
 ```js
 // server.js — chat room that broadcasts to everyone
@@ -158,7 +171,7 @@ socket.sendBinary(new Uint8Array([1, 2, 3]));
 
 Note: `socket.send(data)` sends UTF-8 strings only (binary payloads passed to `socket.send` and empty `""` strings are silently ignored).
 
-> **Caution:** `socket.send` after the client disconnected is a silent no-op (generation-checked so retained handles never touch recycled slots), but still remove sockets in `close` to avoid leaking dead references — and never store an index or id on them (none exists).
+> **Caution:** `socket.send`, `sendBinary`, and `close` after the client disconnected are silent no-ops (generation-checked so retained handles never touch recycled slots). Still remove sockets in `close` to avoid leaking dead references. `socket.id` is a connection identifier and is not reused for a new connection.
 
 ## Client: connecting and messaging
 
@@ -296,7 +309,7 @@ Connect clients with `--allow-net=127.0.0.1:3000`.
 | Control frames | Max 125 bytes payload, no reserved opcodes | Malformed control frames close connection |
 | Text encoding | Strict UTF-8 validation | Invalid UTF-8 text message closes connection |
 | Socket handles | Generation-tagged `{slot, gen}` | Retained JS handles cannot address recycled slots |
-| Server socket API | `send` / `sendBinary` only | No `id`, `readyState`, or `close` server-side |
+| Server socket API | `send`, `sendBinary`, `close(code?, reason?)`, plus `id`, `readyState`, and `data` | `close` code must be `1000` or `3000`–`4999`; reason ≤ 123 UTF-8 bytes |
 | Client send buffer | 32 KB per socket (`TX_BUF_SIZE = 32768`) | Outbound queue full or sending before `OPEN` throws `TypeError: WebSocket: send buffer full` |
 
 ## Troubleshooting

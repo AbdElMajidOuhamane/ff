@@ -1,225 +1,386 @@
 ---
 title: crypto
-description: randomUUID, getRandomValues, subtle (digest, HMAC importKey/sign/verify/exportKey), bcrypt (hash, verify) — and btoa/atob, with their deviations.
+description: Random values, WebCrypto SubtleCrypto, bcrypt, and Base64 — supported algorithms, key formats, limits, and error behavior.
 order: 11
 ---
 
 # `crypto`
 
-Random values, digests, HMAC signing/verification, native off-loop bcrypt, and base64.
-Everything is synchronous except `crypto.subtle` methods (which resolve on the
-microtask queue) and `crypto.bcrypt` (which runs off the event loop on a dedicated thread pool).
+Fairyfly provides a WebCrypto Level 2 `crypto.subtle` implementation, secure random
+values, bcrypt password hashing off the event loop, and the standard `btoa` / `atob`
+helpers. Everything is available globally with **no permission flag**.
 
 ```js
-const id = crypto.randomUUID();           // "3f8a1c2e-…"
-const key = new Uint8Array(32);
-crypto.getRandomValues(key);              // filled in place
-
-const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"));
-const pwHash = await crypto.bcrypt.hash("supersecret", { cost: 12 });
-const valid = await crypto.bcrypt.verify("supersecret", pwHash);
+const id = crypto.randomUUID();
+const key = await crypto.subtle.generateKey(
+  { name: "AES-GCM", length: 256 },
+  true,
+  ["encrypt", "decrypt"],
+);
+const iv = crypto.getRandomValues(new Uint8Array(12));
+const ciphertext = await crypto.subtle.encrypt(
+  { name: "AES-GCM", iv },
+  key,
+  new TextEncoder().encode("secret"),
+);
 ```
 
-## `crypto.randomUUID()`
+## Global surface
+
+| Global | What it is |
+|---|---|
+| `crypto` | `Crypto` instance exposing `randomUUID`, `getRandomValues`, `subtle`, and `bcrypt` |
+| `Crypto` | Global constructor; instances are created by the runtime |
+| `CryptoKey` | Key object returned by `generateKey`, `importKey`, `unwrapKey`, `deriveKey` |
+| `SubtleCrypto` | Constructor for `crypto.subtle`; methods are called on the existing instance |
+| `btoa`, `atob` | Base64 encode/decode helpers |
+
+`crypto.subtle` is also available inside [`Worker`](/docs/reference/api/worker) threads.
+`crypto.bcrypt` is main-thread only.
+
+## Random values and UUIDs
+
+### `crypto.randomUUID()`
 
 | | |
 |---|---|
 | Signature | `() → string` |
-| Returns | RFC 4122 **v4** UUID, lowercase hex |
+| Returns | RFC 4122 version 4 UUID, lowercase hexadecimal |
 
 ```js
-crypto.randomUUID();
-// "3f8a1c2e-6b4d-4e2a-9c3f-1a2b3c4d5e6f"
+crypto.randomUUID(); // "3f8a1c2e-6b4d-4e2a-9c3f-1a2b3c4d5e6f"
 ```
 
-Use it for request ids, session ids, and primary keys:
-
-```js
-http.serve({ port: 3000 }, (url) => Response.json({ requestId: crypto.randomUUID() }));
-```
-
-## `crypto.getRandomValues(typedArray)`
+### `crypto.getRandomValues(typedArray)`
 
 | | |
 |---|---|
-| Signature | `(Uint8Array) → Uint8Array` |
-| Length bounds | `1` to `65536` elements (`0` or `> 65536` throws `TypeError: getRandomValues: max 65536 bytes`) |
-| Returns | The **same array**, filled with random bytes |
+| Signature | `(ArrayBufferView) → ArrayBufferView` |
+| Returns | The **same** array, filled in place |
+| Size limit | At most `65536` bytes in the view |
 
 ```js
 const bytes = new Uint8Array(16);
-crypto.getRandomValues(bytes);          // returns `bytes` itself
+crypto.getRandomValues(bytes) === bytes; // true
 ```
 
-> **Caution:** Non-`Uint8Array` TypedArrays (e.g. `Uint32Array`) and non-empty plain arrays (`[0, 0]`) do **not** throw, but each element only receives **one random byte (`0..255`)** rather than filling its element width. Empty arrays (`[]`, `new Uint8Array(0)`) throw `TypeError: getRandomValues: max 65536 bytes`, and primitives/strings throw:
+The whole view is filled: `new Uint32Array(4)` receives 16 random bytes, not four
+one-byte values. Floating-point typed arrays (`Float32Array`, `Float64Array`,
+`Float16Array`) throw `TypeError`, and empty views are returned unchanged. Non-views
+and views larger than 65,536 bytes throw `TypeError`.
 
-```js
-crypto.getRandomValues("nope");
-// TypeError: getRandomValues requires a TypedArray argument
-```
+## `crypto.subtle` (WebCrypto)
 
-## `crypto.subtle.digest(algorithm, data)`
+Every `subtle` method returns a Promise. Failures reject with a `DOMException` whose
+`name` is the specification error — for example `DataError`, `InvalidAccessError`,
+`NotSupportedError`, `OperationError`, or `SyntaxError`. Wrong argument shapes can
+also reject with `TypeError`.
 
-| | |
-|---|---|
-| Signature | `(string \| { name: string }, ArrayBuffer \| TypedArray) → Promise<ArrayBuffer>` |
-| Algorithms | `SHA-1`, `SHA-256`, `SHA-384`, `SHA-512` (case-insensitive) |
+> **CPU-bound operation:** despite returning Promises, `crypto.subtle` performs its
+> work synchronously on the event loop. Large RSA key generation, PBKDF2 with many
+> iterations, and large AES/RSA operations block timers and I/O until they finish.
+> Use `crypto.bcrypt` for password hashing and an FFI library or a [`Worker`](/docs/reference/api/worker)
+> when a cryptographic operation must not stall the loop.
 
-```js
-const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc"));
-[...new Uint8Array(buf)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
-// "ba7816bf"   (SHA-256 of "abc" — matches every other implementation)
-```
+### Algorithm support at a glance
 
-Errors are `TypeError`s thrown synchronously (before the Promise):
+`SHA-1` / `SHA-256` / `SHA-384` / `SHA-512` are accepted anywhere a hash is named.
+All algorithm names are case-insensitive; the algorithm argument may be a string or an
+object such as `{ name: "HMAC", hash: "SHA-256" }`.
 
-| Condition | Message |
-|---|---|
-| Fewer than 2 arguments | `subtle.digest requires algorithm and data` |
-| Unknown algorithm | `subtle.digest: unsupported algorithm (SHA-1/SHA-256/SHA-384/SHA-512)` |
-| Data not bytes | `subtle.digest: data must be ArrayBuffer or TypedArray` |
-
-### Hashing a stream of chunks
-
-```js
-async function sha256Hex(chunks) {
-  // digests don't chain — concatenate first, then digest
-  const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-  let off = 0;
-  for (const c of chunks) { all.set(c, off); off += c.length; }
-  const buf = await crypto.subtle.digest("SHA-256", all);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-```
-
-## `crypto.subtle` HMAC (`importKey`, `sign`, `verify`, `exportKey`)
-
-`crypto.subtle` supports HMAC keys and constant-time verification across
-`SHA-1`, `SHA-256`, `SHA-384`, and `SHA-512`:
-
-| Method | Signature | Description |
+| Family | Algorithms | Operations |
 |---|---|---|
-| `subtle.importKey(format, keyData, algorithm, extractable, keyUsages)` | `("raw", ArrayBuffer \| TypedArray, "HMAC" \| { name: "HMAC", hash? }, boolean, string[]) → Promise<CryptoKey>` | Imports raw bytes as an HMAC `CryptoKey` (empty `keyData` throws `TypeError: subtle.importKey: keyData must not be empty`; `hash` defaults to `"SHA-256"`; usages must contain `"sign"` and/or `"verify"`) |
-| `subtle.sign(algorithm, key, data)` | `("HMAC" \| { name: "HMAC", hash? }, CryptoKey, ArrayBuffer \| TypedArray) → Promise<ArrayBuffer>` | Computes the HMAC tag; requires `"sign"` in `key.usages` (matching `hash` if passed as object) |
-| `subtle.verify(algorithm, key, signature, data)` | `("HMAC" \| { name: "HMAC", hash? }, CryptoKey, ArrayBuffer \| TypedArray, ArrayBuffer \| TypedArray) → Promise<boolean>` | Verifies `signature` against `data` in constant time; requires `"verify"` in `key.usages` |
-| `subtle.exportKey(format, key)` | `("raw", CryptoKey) → Promise<ArrayBuffer>` | Exports the raw key bytes; requires `key.extractable === true` |
+| Digest | `SHA-1`, `SHA-256`, `SHA-384`, `SHA-512` | `digest` |
+| HMAC | `HMAC` | `generateKey`, `importKey`, `exportKey`, `sign`, `verify` |
+| AES | `AES-CBC`, `AES-CTR`, `AES-GCM`, `AES-KW` | `generateKey`, `importKey`, `exportKey`, `encrypt`/`decrypt` (not `AES-KW`), `wrapKey`/`unwrapKey` (AES-GCM/CBC/CTR/KW) |
+| RSA | `RSA-OAEP`, `RSASSA-PKCS1-v1_5`, `RSA-PSS` | `generateKey`, `importKey`, `exportKey`, `encrypt`/`decrypt` (`RSA-OAEP`), `sign`/`verify` (the two signature schemes), `wrapKey`/`unwrapKey` (`RSA-OAEP`) |
+| Elliptic curve | `ECDSA`, `ECDH` on `P-256`, `P-384`, `P-521` | `generateKey`, `importKey`, `exportKey`, `sign`/`verify` (`ECDSA`), `deriveBits`/`deriveKey` (`ECDH`) |
+| Edwards / Montgomery | `Ed25519`, `X25519` | `generateKey`, `importKey`, `exportKey`, `sign`/`verify` (`Ed25519`), `deriveBits`/`deriveKey` (`X25519`) |
+| Key derivation | `HKDF`, `PBKDF2` | `importKey`, `deriveBits`, `deriveKey` |
 
-All validation errors across `subtle` (`digest`, `importKey`, `sign`, `verify`, `exportKey`) throw `TypeError` synchronously before returning a Promise. Returned `CryptoKey` objects expose `{ type: "secret", extractable, algorithm: { name: "HMAC", hash: { name }, length }, usages }`.
+The asymmetric and AES primitives require the BoringSSL-enabled build used by the
+official binaries. `generateKey` is not defined for `HKDF` or `PBKDF2`; import raw key
+material instead.
+
+### `digest(algorithm, data)`
 
 ```js
-const enc = new TextEncoder();
-const key = await crypto.subtle.importKey(
+const digest = await crypto.subtle.digest(
+  "SHA-256",
+  new TextEncoder().encode("abc"),
+);
+// ArrayBuffer(32): ba7816bf...
+```
+
+`data` must be an `ArrayBuffer` or `ArrayBufferView`. The result is a new
+`ArrayBuffer` sized to the hash. Streams are not hashed incrementally — concatenate
+chunks first.
+
+### Generating, importing, and exporting keys
+
+```js
+// Symmetric key
+const aesKey = await crypto.subtle.generateKey(
+  { name: "AES-GCM", length: 256 },
+  true, // extractable
+  ["encrypt", "decrypt"],
+);
+
+// Asymmetric key pair
+const signing = await crypto.subtle.generateKey(
+  { name: "ECDSA", namedCurve: "P-256" },
+  true,
+  ["sign", "verify"],
+);
+
+// Import an existing secret
+const hmacKey = await crypto.subtle.importKey(
   "raw",
-  enc.encode("webhook-secret"),
+  new TextEncoder().encode("webhook-secret"),
   { name: "HMAC", hash: "SHA-256" },
   false,
   ["sign", "verify"],
 );
-
-const payload = enc.encode('{"event":"paid"}');
-const sig = await crypto.subtle.sign("HMAC", key, payload);
-const ok = await crypto.subtle.verify("HMAC", key, sig, payload);
-console.log(ok); // true
 ```
 
-> Asymmetric algorithms (RSA, ECDSA, Ed25519), symmetric encryption (`encrypt` /
-> `decrypt`), and key generation (`generateKey`) are not built in. Use
-> [`ffi`](/docs/reference/api/ffi) with a native library when you need those primitives.
+`generateKey(algorithm, extractable, keyUsages)` returns a `CryptoKey` for secret
+algorithms and `{ publicKey, privateKey }` for key pairs. The key usage list is
+validated against the algorithm and key type.
 
-## `crypto.bcrypt` (`hash`, `verify`)
+| Algorithm | Key lengths / parameters | Supported formats |
+|---|---|---|
+| `HMAC` | Optional `length` in bits, defaulting to the hash block size; custom lengths `1..8192` bits | `raw`, `jwk` |
+| `AES-*` | Required `length`: `128`, `192`, or `256` | `raw`, `jwk` |
+| `RSA-*` | `modulusLength` `1024..4096`, multiple of 8; `publicExponent` 1–8 bytes (usually `[1, 0, 1]`); required `hash` | `spki` (public), `pkcs8` (private), `jwk` |
+| `ECDSA`, `ECDH` | Required `namedCurve`: `P-256`, `P-384`, or `P-521` | `raw` (public point), `spki`, `pkcs8`, `jwk` |
+| `Ed25519`, `X25519` | No curve parameter | `raw` (public), `spki`, `pkcs8`, `jwk` |
+| `HKDF`, `PBKDF2` | Raw import only; keys are always non-extractable | `raw` |
 
-Native promise-based bcrypt password hashing running on a dedicated background
-worker pool off the event loop. Hashing or verifying passwords will never starve
-or stutter HTTP traffic, WebSocket connections, or timer callbacks.
+`importKey(format, keyData, algorithm, extractable, keyUsages)` accepts an
+`ArrayBuffer`/view for `raw`, `spki`, and `pkcs8`, and a JWK object for `jwk`.
+`exportKey(format, key)` requires `key.extractable === true`; `exportKey("jwk", …)`
+returns an object and the binary formats return an `ArrayBuffer`. Symmetric JWKs use
+`kty: "oct"`, EC keys use `kty: "EC"`, OKP keys use `kty: "OKP"`, and RSA keys use
+`kty: "RSA"`. `HKDF` and `PBKDF2` keys cannot be exported.
+
+A `CryptoKey` exposes `type` (`"secret"`, `"public"`, or `"private"`), `extractable`,
+`algorithm`, and `usages`. Public keys generated as part of a pair are always
+extractable; their usage list must fit the public half of the algorithm (for example
+`verify` for a signing key, or no usages for an ECDH/X25519 public key).
+
+### Encrypting and decrypting
+
+Supported ciphers are `AES-CBC`, `AES-CTR`, `AES-GCM`, and `RSA-OAEP`.
+
+| Algorithm | Parameters | Notes |
+|---|---|---|
+| `AES-CBC` | `iv` (exactly 16 bytes) | PKCS#7 padding; ciphertext is block-aligned |
+| `AES-CTR` | `counter` (exactly 16 bytes), `length` (`1..128` bits) | `length` is the number of low counter bits incremented per block |
+| `AES-GCM` | `iv` (required, non-empty), optional `additionalData`, optional `tagLength` | `tagLength` is one of `32`, `64`, `96`, `104`, `112`, `120`, `128` bits; default `128` |
+| `RSA-OAEP` | `hash` comes from the key; optional `label` | Ciphertext length equals the RSA modulus size |
+
+```js
+const iv = crypto.getRandomValues(new Uint8Array(12));
+const aad = new TextEncoder().encode("header");
+const encrypted = await crypto.subtle.encrypt(
+  { name: "AES-GCM", iv, additionalData: aad },
+  aesKey,
+  plaintext,
+);
+const decrypted = await crypto.subtle.decrypt(
+  { name: "AES-GCM", iv, additionalData: aad },
+  aesKey,
+  encrypted,
+);
+```
+
+AES-GCM decrypt verifies the authentication tag; tampered ciphertext, wrong AAD, or a
+wrong key rejects with `OperationError`. AES-CBC is unauthenticated — use AES-GCM when
+you need integrity.
+
+### Signing and verifying
+
+| Algorithm | Key / parameters | Signature format |
+|---|---|---|
+| `HMAC` | Secret key; hash is fixed by the key (`"HMAC"` or `{ name: "HMAC" }` is accepted) | Raw MAC bytes (20/32/48/64 bytes) |
+| `RSASSA-PKCS1-v1_5` | Private key signs, public key verifies; hash from the key | RSA signature bytes |
+| `RSA-PSS` | Same key split as above; optional `saltLength` (default is the hash length) | RSA signature bytes |
+| `ECDSA` | Private key signs, public key verifies; `hash` is supplied to `sign`/`verify` | Fixed-width IEEE P1363 `r || s` (64 bytes for P-256, 96 for P-384, 132 for P-521) |
+| `Ed25519` | Private key signs, public key verifies | 64 bytes |
+
+```js
+const signature = await crypto.subtle.sign(
+  { name: "ECDSA", hash: "SHA-256" },
+  signing.privateKey,
+  message,
+);
+const valid = await crypto.subtle.verify(
+  { name: "ECDSA", hash: "SHA-256" },
+  signing.publicKey,
+  signature,
+  message,
+);
+```
+
+`verify` resolves to `false` for a well-formed but incorrect signature (including
+tampered data) and rejects only for invalid arguments, key/algorithm mismatches, or
+unsupported operations. HMAC verification uses a constant-time comparison.
+
+### Deriving keys and bits
+
+`HKDF` and `PBKDF2` take raw input key material and derive bytes or a new symmetric
+key. `ECDH` and `X25519` derive a shared secret from a private key and the peer's
+public key.
+
+```js
+// PBKDF2: password -> AES-GCM key
+const base = await crypto.subtle.importKey(
+  "raw",
+  new TextEncoder().encode("password"),
+  "PBKDF2",
+  false,
+  ["deriveKey"],
+);
+const derived = await crypto.subtle.deriveKey(
+  { name: "PBKDF2", hash: "SHA-256", salt, iterations: 210_000 },
+  base,
+  { name: "AES-GCM", length: 256 },
+  false,
+  ["encrypt", "decrypt"],
+);
+
+// ECDH: two parties derive the same secret
+const sharedA = await crypto.subtle.deriveBits(
+  { name: "ECDH", public: partyB.publicKey },
+  partyA.privateKey,
+  256,
+);
+```
+
+| Base key | Derivation parameters | `deriveKey` output |
+|---|---|---|
+| `HKDF` | `hash`, `salt`, `info` | AES-* or HMAC key |
+| `PBKDF2` | `hash`, `salt`, `iterations` (`1..10,000,000`) | AES-* or HMAC key |
+| `ECDH` / `X25519` | `public` peer `CryptoKey` | Uses the derived bytes as requested |
+
+`deriveBits(algorithm, baseKey, length)` requires `length` to be a non-negative
+multiple of 8 and at most 65,536 bits. ECDH output cannot exceed the curve's shared
+secret size; X25519 output is limited to 32 bytes. `deriveKey` only produces AES-CBC,
+AES-CTR, AES-GCM, AES-KW, or HMAC keys.
+
+### Wrapping and unwrapping keys
+
+`wrapKey` exports a key and encrypts it with a wrapping key; `unwrapKey` decrypts and
+imports the result. The wrapping key must have `wrapKey`/`unwrapKey` usage and its
+algorithm must support encryption or key wrapping.
+
+```js
+const wrapping = await crypto.subtle.generateKey(
+  { name: "AES-KW", length: 256 },
+  false,
+  ["wrapKey", "unwrapKey"],
+);
+const wrapped = await crypto.subtle.wrapKey("raw", aesKey, wrapping, "AES-KW");
+const unwrapped = await crypto.subtle.unwrapKey(
+  "raw",
+  wrapped,
+  wrapping,
+  "AES-KW",
+  { name: "AES-GCM", length: 256 },
+  false,
+  ["encrypt", "decrypt"],
+);
+```
+
+`AES-KW` requires input in 8-byte multiples (minimum 16 bytes). Other wrapping
+algorithms apply their normal encryption path to the exported key bytes. Wrapped
+bytes are returned as an `ArrayBuffer`; `unwrapKey` performs the same import and
+usage validation as `importKey`.
+
+### Key usage matrix
+
+| Algorithm | Secret / private key usages | Public key usages |
+|---|---|---|
+| `HMAC`, `AES-CBC`, `AES-CTR`, `AES-GCM` | `sign`, `verify` (HMAC); `encrypt`, `decrypt`, `wrapKey`, `unwrapKey` (AES) | — |
+| `AES-KW` | `wrapKey`, `unwrapKey` | — |
+| `RSA-OAEP` | `decrypt`, `unwrapKey` | `encrypt`, `wrapKey` |
+| `RSASSA-PKCS1-v1_5`, `RSA-PSS`, `ECDSA`, `Ed25519` | `sign` | `verify` |
+| `ECDH`, `X25519` | `deriveKey`, `deriveBits` | none |
+| `HKDF`, `PBKDF2` | `deriveKey`, `deriveBits` | — |
+
+Using a key without the required usage, or passing an algorithm that does not match
+the key, rejects with `InvalidAccessError`. Invalid usage arrays reject with
+`SyntaxError` or `TypeError`.
+
+## `crypto.bcrypt`
+
+Native promise-based bcrypt runs on a dedicated background thread pool, so hashing
+does not stutter HTTP traffic, timers, or other event-loop work.
 
 | Method | Signature | Description |
 |---|---|---|
-| `crypto.bcrypt.hash(password, options?)` | `(string, ({ cost?: number } \| number)?) → Promise<string>` | Hashes password into standard modular crypt `$2b$` format. `cost` defaults to `12` (range `4`–`14`; floats truncate to integer). |
-| `crypto.bcrypt.verify(password, hash)` | `(string, string) → Promise<boolean>` | Verifies password against a `$2b$`, `$2a$`, or `$2y$` modular crypt hash using Zig's std bcrypt verifier (the KDF dominates timing). |
+| `crypto.bcrypt.hash(password, options?)` | `(string, ({ cost?: number } \| number)?) → Promise<string>` | Produces `$2b$` modular-crypt output. `cost` defaults to `12` and accepts integers `4..14` |
+| `crypto.bcrypt.verify(password, hash)` | `(string, string) → Promise<boolean>` | Verifies `$2b$`, `$2a$`, or `$2y$` hashes |
 
 ```js
-// Hash a password with default cost 12
-const hash = await crypto.bcrypt.hash("correct-horse-battery-staple");
-// "$2b$12$..."
-
-// Custom cost (4 to 14)
-const fastHash = await crypto.bcrypt.hash("temp-pin", { cost: 10 });
-
-// Verify password
-const isValid = await crypto.bcrypt.verify("correct-horse-battery-staple", hash);
-console.log(isValid); // true
-
-const isInvalid = await crypto.bcrypt.verify("wrong-password", hash);
-console.log(isInvalid); // false
+const hash = await crypto.bcrypt.hash("correct-horse-battery-staple", { cost: 12 });
+const ok = await crypto.bcrypt.verify("correct-horse-battery-staple", hash);
 ```
 
-### Safety & Constraints
+Constraints:
 
-- **Passwords ≤ 72 bytes:** Per bcrypt design, `crypto.bcrypt.hash` rejects passwords exceeding 72 bytes (`Error: bcrypt: password exceeds 72 bytes`). `crypto.bcrypt.verify` resolves to `false` on passwords `> 72` bytes or malformed/`> 128`-byte hashes (missing or non-string arguments throw `TypeError` synchronously on both methods before returning a Promise).
-- **Bounded worker queue:** Backed by a dedicated thread pool (2–4 threads with
-  1 MB stacks) and a fixed 16-slot ring queue. If all 16 slots are busy, calls
-  reject immediately with `Error: crypto.bcrypt: queue full` rather than growing
-  unbounded memory.
-- **Off-event-loop execution:** Key derivation and crypt rounds execute strictly on
-  worker threads. CSPRNG salt generation occurs synchronously on dispatch; no
-  allocations occur on the hot path after initialization.
-- **Main-thread only:** Calling `crypto.bcrypt` inside a `Worker` thread throws
-  `TypeError: crypto.bcrypt is not available in workers`.
-- **No sync methods:** `hashSync` and `verifySync` are intentionally not provided
-  to prevent developers from blocking the event loop.
+- Passwords are limited to **72 bytes**; longer input is rejected by `hash` and
+  resolves to `false` in `verify`.
+- The worker pool has 16 queue slots. When all are occupied, calls reject with
+  `Error: crypto.bcrypt: queue full`.
+- `crypto.bcrypt` throws inside workers; there are no synchronous variants.
+- Missing or non-string arguments throw a `TypeError` synchronously, before a
+  Promise is returned. Invalid options and queue exhaustion reject the returned
+  Promise.
 
-## `btoa` / `atob` (globals)
+## `btoa` / `atob`
 
-```js
-btoa("hi!");        // "aGkh"
-atob("aGkh");       // "hi!"
-```
-
-| Function | Signature | Behaviour |
+| Function | Signature | Behavior |
 |---|---|---|
-| `btoa(str)` | `(string) → string` | Base64-encode |
-| `atob(str)` | `(string) → string` | Base64-decode |
-
-**`btoa` deviates from the spec in your favour:** non-Latin-1 input does
-**not** throw — it encodes the **UTF-8 bytes**, and `atob` decodes them
-straight back, so Unicode round-trips with no workaround:
+| `btoa(str)` | `(string) → string` | Encodes Latin-1 code points as Base64 |
+| `atob(str)` | `(string) → string` | Decodes Base64 using the WHATWG forgiving-base64 algorithm |
 
 ```js
-btoa("😀");                  // "8J+YgA=="   (browser btoa throws)
-atob("8J+YgA==");           // "😀" — UTF-8-decoded, not Latin-1 bytes
-atob(btoa("héllo"));        // "héllo"
+btoa("hello"); // "aGVsbG8="
+atob("aGVsbG8="); // "hello"
+atob("aGVs bG8="); // whitespace is ignored
 ```
 
-`atob` **does** throw on malformed input:
+Following the web standard, `btoa` rejects strings containing code points above
+`U+00FF` with a `DOMException` named `InvalidCharacterError`. It does **not** encode
+UTF-8 automatically — encode text with `TextEncoder` first if you need bytes:
 
 ```js
-atob("!!!");
-// TypeError: atob: invalid base64 input
+const bytes = new TextEncoder().encode("😀");
+btoa(String.fromCharCode(...bytes)); // "8J+YgA=="
 ```
 
-## Not provided
+`atob` strips ASCII whitespace and optional trailing `=` padding, and throws
+`InvalidCharacterError` for invalid characters or lengths.
 
-| Missing | Instead |
-|---|---|
-| `crypto.subtle.encrypt` / `decrypt` / `generateKey` | `ffi` + a native crypto library |
-| `crypto.createHash` / `createHmac` | `crypto.subtle.digest` / `crypto.subtle.sign` (HMAC) |
-| `crypto.timingSafeEqual` | `crypto.subtle.verify` (uses constant-time comparison) |
-| `crypto.randomBytes` (Node) | `crypto.getRandomValues(new Uint8Array(n))` |
-| PBKDF2 / scrypt / HKDF | not available in-runtime (for password hashing, use `crypto.bcrypt`) |
+## Limitations
 
-## Gotchas
-
-- `crypto.subtle` methods compute synchronously and resolve on the microtask
-  queue — awaiting them does not free the loop for I/O.
-- `getRandomValues` requires `1..65536` elements (empty arrays throw `TypeError: getRandomValues: max 65536 bytes`) and is best used with `Uint8Array`: non-`Uint8Array` TypedArrays (e.g. `Uint32Array`) and non-empty plain arrays do not throw, but each element only gets a single byte (`0..255`). Primitives and strings throw `TypeError`.
-- `btoa` / `atob` don't throw on non-Latin-1 — both sides go through
-  UTF-8, so Unicode round-trips (unlike browsers).
-- `crypto.subtle` keys only support `"raw"` HMAC — for TLS server certificates,
-  see [TLS](/docs/how-to/tls).
+- No streaming or incremental hash/MAC API. `crypto.subtle.digest` and HMAC operate
+  on one `BufferSource`.
+- No `crypto.createHash`, `createHmac`, `randomBytes`, or `timingSafeEqual` Node
+  compatibility APIs. Use `subtle.digest`, `subtle.sign`, `getRandomValues`, and
+  `subtle.verify`.
+- `subtle` operations are not offloaded from the main event loop (see the warning
+  above). The maximum accepted `BufferSource` is 64 MiB, and `deriveBits` is capped
+  at 65,536 bits.
+- PBKDF2 iterations are capped at 10,000,000; prefer `crypto.bcrypt` or a native
+  library for high-cost password hashing.
+- No `crypto.subtle.deriveKey` output for arbitrary key types; only AES and HMAC
+  targets are supported.
 
 ## See also
 
 - [Text encoding](/docs/reference/api/text-encoding)
-- [`fetch`](/docs/reference/api/fetch)
-- [FFI](/docs/reference/api/ffi)
+- [`Web Crypto` in Workers](/docs/reference/api/worker)
+- [FFI](/docs/reference/api/ffi) — native crypto libraries when a primitive is missing
 - [Compatibility](/docs/reference/compatibility)
