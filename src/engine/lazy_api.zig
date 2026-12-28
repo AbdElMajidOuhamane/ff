@@ -36,6 +36,7 @@ const embed_api = @import("../api/embed.zig");
 const metrics_api = @import("../api/metrics.zig");
 const sandbox_api = @import("../api/sandbox_api.zig");
 const pubsub_api = @import("../api/pubsub.zig");
+const message_channel_api = @import("../api/message_channel.zig");
 const dns_api = @import("../api/dns.zig");
 const toml_native = @import("../api/toml_native.zig");
 const csv_native = @import("../api/csv_native.zig");
@@ -80,6 +81,7 @@ pub const ApiId = enum(u6) {
     kv,
     queue,
     pubsub,
+    message_channel,
     dns,
     toml,
     csv,
@@ -111,6 +113,9 @@ const ENTRIES = [_]Entry{
     .{ .name = "http", .api = .http, .needs_loop = true },
     .{ .name = "ff", .api = .cron, .needs_loop = true },
     .{ .name = "crypto", .api = .crypto, .needs_loop = true },
+    .{ .name = "Crypto", .api = .crypto, .needs_loop = true },
+    .{ .name = "CryptoKey", .api = .crypto, .needs_loop = true },
+    .{ .name = "SubtleCrypto", .api = .crypto, .needs_loop = true },
     .{ .name = "btoa", .api = .crypto, .needs_loop = true },
     .{ .name = "atob", .api = .crypto, .needs_loop = true },
     .{ .name = "URL", .api = .url, .needs_loop = false },
@@ -126,7 +131,12 @@ const ENTRIES = [_]Entry{
     .{ .name = "fs", .api = .fs, .needs_loop = true },
     .{ .name = "permissions", .api = .permissions, .needs_loop = false },
     .{ .name = "WritableStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "WritableStreamDefaultWriter", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "WritableStreamDefaultController", .api = .writable_stream, .needs_loop = false },
     .{ .name = "TransformStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "TransformStreamDefaultController", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "MessageChannel", .api = .message_channel, .needs_loop = false },
+    .{ .name = "MessagePort", .api = .message_channel, .needs_loop = false },
     .{ .name = "CountQueuingStrategy", .api = .writable_stream, .needs_loop = false },
     .{ .name = "ByteLengthQueuingStrategy", .api = .writable_stream, .needs_loop = false },
     .{ .name = "CompressionStream", .api = .compression, .needs_loop = false },
@@ -229,6 +239,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .kv => kv_api.setup(ctx.?),
         .queue => queue_api.setup(ctx.?),
         .pubsub => pubsub_api.setup(ctx.?),
+        .message_channel => message_channel_api.setup(ctx),
         .dns => dns_api.setup(ctx.?),
         .toml => toml_native.setup(ctx.?),
         .csv => csv_native.setup(ctx.?),

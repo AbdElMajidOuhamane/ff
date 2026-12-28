@@ -230,4 +230,6 @@ test {
     _ = @import("security/deny.zig");
     _ = @import("net/tls.zig");
     _ = @import("util/counting_allocator.zig");
+    _ = @import("api/message_channel.zig");
+    _ = @import("api/webcrypto.zig");
 }
