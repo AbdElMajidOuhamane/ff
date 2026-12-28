@@ -391,7 +391,7 @@ var req_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 pub var stat_req_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_req_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
 // ── TLS (https/wss): pooled BoringSSL engine + bidirectional iobuf ──
-var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = undefined;
+var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = @splat(.{});
 var tls_iobuf_pool: [MAX_TLS_CONN][tls_mod.IOBUF_LEN]u8 = undefined;
 var tls_slot: []u16 = &.{};
 var tls_pool: StaticSlotPool(MAX_TLS_CONN) = .{};
