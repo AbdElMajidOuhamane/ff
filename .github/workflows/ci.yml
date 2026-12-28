@@ -197,7 +197,7 @@ jobs:
 
       - name: memcheck — parser smoke
         run: |
-          valgrind --error-exitcode=1 --track-origins=yes \
+          valgrind -q --error-exitcode=1 --track-origins=yes \
             --errors-for-leak-kinds=none \
             ./zig-out/bin/fuzz smoke
 
