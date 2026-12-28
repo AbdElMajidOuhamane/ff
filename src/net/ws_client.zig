@@ -838,7 +838,9 @@ fn initiateClose(s: usize, cn: *http.Client.Connection, code: u16, reason: []con
         rx_code[s] = code;
         rx_err_len[s] = 0;
         const rl = @min(reason.len, CLOSE_REASON_MAX);
-        @memcpy(rx_reason[s][0..rl], reason[0..rl]);
+        if (rl > 0 and @intFromPtr(&rx_reason[s][0]) != @intFromPtr(reason.ptr)) {
+            @memcpy(rx_reason[s][0..rl], reason[0..rl]);
+        }
         rx_reason_len[s] = @intCast(rl);
     }
     return writeCloseFrame(s, cn, code, reason);
