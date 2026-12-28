@@ -373,6 +373,7 @@ pub const Pool = struct {
 
     fn startConn(self: *Pool) !void {
         const loop = g_loop orelse return error.NoLoop;
+        if (perm.global().checkNet(self.config.host, self.config.port) == .denied) return error.PermissionDenied;
         const addr = try resolveHost(self.config.host, self.config.port);
         if (perm.global().checkResolvedIp(addr) == .denied) return error.PermissionDenied;
         const tcp = try xev.TCP.init(addr);

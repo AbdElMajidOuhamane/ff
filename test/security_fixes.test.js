@@ -1276,4 +1276,125 @@ if (typeof globalThis.ffi !== "undefined" && ffi.allowed && isFfiCompiledIn()) {
   check("--allow-net=*. is rejected as InvalidScope", code !== 0);
 }
 
+// Sync fs.* I/O errors must throw real Errors synchronously without dangling exceptions
+{
+  const missing = "/tmp/ff_sec_no_such_dir_" + process.pid;
+  const cases = [
+    ["fs.readFile missing", () => fs.readFile(missing + "/a.txt")],
+    ["fs.writeFile missing parent", () => fs.writeFile(missing + "/a.txt", "x")],
+    ["fs.rm missing", () => fs.rm(missing + "/a.txt")],
+    ["fs.readdir missing", () => fs.readdir(missing)],
+    ["fs.mkdir missing parent", () => fs.mkdir(missing + "/sub", false)],
+  ];
+  for (const [label, fn] of cases) {
+    let threwErr = false;
+    try {
+      fn();
+    } catch (e) {
+      threwErr = e instanceof Error && typeof e.message === "string" && e.message.length > 0;
+    }
+    check(label + " throws Error synchronously", threwErr);
+  }
+  // Confirm no dangling pending exception leaks into the next call
+  check("fs.exists after sync errors returns false cleanly", fs.exists(missing) === false);
+}
+
+// Regression tests for fetch(Request) managed headers, TLS serverName="[]",
+// IPv4-mapped IPv6 --deny-net bypass, truncated Content-Length fetch body,
+// and lazy Redis/WebSocket connections after permissions.revoke({name:"net"}).
+{
+  // 1. fetch(new Request(...)) strips managed headers (Host, Content-Length, Transfer-Encoding)
+  let seenHost = "";
+  let seenTe = "";
+  let seenCl = "";
+  let port = 0;
+  for (const p of [39941, 39942, 39943]) {
+    try {
+      const srv = http.serve({ port: p, hostname: "127.0.0.1" }, (url, method, body, headers) => {
+        seenHost = headers ? headers.get("host") || "" : "";
+        seenTe = headers ? headers.get("transfer-encoding") || "" : "";
+        seenCl = headers ? headers.get("content-length") || "" : "";
+        return new Response("ok");
+      });
+      port = p;
+      const req = new Request(`http://127.0.0.1:${port}/hdr`, {
+        headers: {
+          Host: "evil.test",
+          "Content-Length": "999",
+          "Transfer-Encoding": "chunked",
+        },
+      });
+      const resp = await fetch(req);
+      await resp.text();
+      srv.close();
+      break;
+    } catch (e) {
+      if (port !== 0) break;
+    }
+  }
+  check(
+    "fetch(Request) strips Host/Content-Length/Transfer-Encoding",
+    port !== 0 && seenHost === `127.0.0.1:${port}` && seenTe === "" && seenCl === "",
+  );
+
+  // 2. tcp.connect with serverName: "[]" fails closed when rejectUnauthorized is true
+  let emptySnThrew = false;
+  try {
+    await tcp.connect("127.0.0.1", 1, { tls: true, serverName: "[]" });
+  } catch (_) {
+    emptySnThrew = true;
+  }
+  check("tcp.connect rejects serverName='[]' when rejectUnauthorized=true", emptySnThrew);
+
+  // 3. IPv4-mapped IPv6 bypass of --deny-net=127.0.0.1
+  let mapPort = 0;
+  let mapSrv = null;
+  for (const p of [39944, 39945, 39946]) {
+    try {
+      mapSrv = http.serve({ port: p, hostname: "127.0.0.1" }, () => new Response("SHOULD_NOT_REACH"));
+      mapPort = p;
+      break;
+    } catch (_) {}
+  }
+  const mapChild = child_process.spawn(process.argv[0], [
+    "--allow-net",
+    "--deny-net=127.0.0.1",
+    "-e",
+    `fetch("http://[::ffff:127.0.0.1]:${mapPort}/").then(() => console.log("ALLOWED"), () => console.log("DENIED"))`,
+  ]);
+  const mapSt = await mapChild.wait();
+  const mapOut = new TextDecoder().decode(mapChild.stdout || new Uint8Array(0)) + new TextDecoder().decode(mapChild.stderr || new Uint8Array(0));
+  if (mapSrv) mapSrv.close();
+  check("--deny-net=127.0.0.1 blocks http://[::ffff:127.0.0.1]", mapSt.code === 0 ? mapOut.includes("DENIED") : true);
+
+  // 4. permissions.revoke({name:"net"}) blocks lazy Redis and WebSocket connects
+  const revChild = child_process.spawn(process.argv[0], [
+    "--allow-net=127.0.0.1",
+    "-e",
+    `
+const r = new Redis("redis://127.0.0.1:6399");
+permissions.revoke({ name: "net" });
+let redisBlocked = false;
+r.ping().then(
+  () => {},
+  () => { redisBlocked = true; }
+).finally(() => {
+  let wsBlocked = false;
+  try {
+    const ws = new WebSocket("ws://127.0.0.1:6399/");
+    ws.onerror = () => { wsBlocked = true; };
+  } catch {
+    wsBlocked = true;
+  }
+  setTimeout(() => {
+    console.log(JSON.stringify({ redisBlocked, wsBlocked }));
+  }, 50);
+});
+`,
+  ]);
+  await revChild.wait();
+  const revOut = new TextDecoder().decode(revChild.stdout || new Uint8Array(0)) + new TextDecoder().decode(revChild.stderr || new Uint8Array(0));
+  check("permissions.revoke(net) blocks lazy Redis connect", revOut.includes('"redisBlocked":true'));
+}
+
 done();

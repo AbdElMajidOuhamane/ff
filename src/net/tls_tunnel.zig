@@ -189,7 +189,7 @@ pub fn connect(
             .write_buffer = socket_write_buffer,
             .entropy = &random_buffer,
             .realtime_now = client.now.?,
-            .allow_truncation_attacks = true,
+            .allow_truncation_attacks = false,
         },
     ) catch |err| switch (err) {
         error.WriteFailed => return tc.connection.stream_writer.err.?,
@@ -374,7 +374,7 @@ fn connectTlsImpl(
             .write_buffer = socket_write_buffer,
             .entropy = &random_buffer,
             .realtime_now = client.now.?,
-            .allow_truncation_attacks = true,
+            .allow_truncation_attacks = false,
         },
     ) catch |err| switch (err) {
         error.WriteFailed => return tc.connection.stream_writer.err.?,

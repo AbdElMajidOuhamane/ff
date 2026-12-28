@@ -762,7 +762,17 @@ fn parseTlsOptions(ctx: ?*c.Context, opts_val: c.Value, default_tls: bool) TlsOp
             return out;
         };
         defer c.freeCString(ctx, scs);
-        out.server_name = gpa.dupe(u8, scs[0..slen]) catch {
+        const raw_name = scs[0..slen];
+        const clean_name = if (raw_name.len >= 2 and raw_name[0] == '[' and raw_name[raw_name.len - 1] == ']')
+            raw_name[1 .. raw_name.len - 1]
+        else
+            raw_name;
+        if (out.reject_unauthorized and clean_name.len == 0) {
+            _ = c.throwTypeError(ctx, "invalid serverName");
+            out.failed = true;
+            return out;
+        }
+        out.server_name = gpa.dupe(u8, raw_name) catch {
             out.failed = true;
             return out;
         };

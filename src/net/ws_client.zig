@@ -411,6 +411,10 @@ fn connectSlot(s: usize) void {
     var req: ?http.Client.Request = null;
     defer if (req) |*r| r.deinit();
     var validated_addr: ?std.Io.net.IpAddress = null;
+    if (perm.global().checkNet(hosts[s], ports[s]) == .denied) {
+        failClose(s, null, "PermissionDenied: net permission denied", &req);
+        return;
+    }
     if (perm.global().needsIpValidation()) {
         validated_addr = perm.global().resolveAndCheckHost(hosts[s], ports[s]) catch {
             failClose(s, null, "PermissionDenied: private or denied network", &req);
@@ -484,6 +488,7 @@ fn connectSlot(s: usize) void {
                 .{ .name = "Sec-WebSocket-Version", .value = "13" },
             },
             .connection = tunnel_conn,
+            .redirect_behavior = .not_allowed,
         }) catch {
             // request() did not adopt the tunnel connection; release it into
             // its own client pool or it stays pinned in the used list.

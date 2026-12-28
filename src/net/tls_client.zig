@@ -241,14 +241,17 @@ pub fn initCustomState(
         bssl.SSL_CTX_set_verify(ctx, bssl.SSL_VERIFY_NONE, null);
     }
 
-    const ssl = bssl.SSL_new(ctx) orelse return error.OutOfMemory;
-    bssl.SSL_set_connect_state(ssl);
-
-    // Strip IPv6 brackets if caller passed "[::1]".
+    // Strip IPv6 brackets if caller passed "[::1]" before emptiness check.
     const clean_name = if (server_name.len >= 2 and server_name[0] == '[' and server_name[server_name.len - 1] == ']')
         server_name[1 .. server_name.len - 1]
     else
         server_name;
+    if (reject_unauthorized and clean_name.len == 0) {
+        return error.InvalidServerName;
+    }
+
+    const ssl = bssl.SSL_new(ctx) orelse return error.OutOfMemory;
+    bssl.SSL_set_connect_state(ssl);
 
     if (clean_name.len > 0) {
         var name_buf: [MAX_SERVER_NAME + 1]u8 = undefined;
@@ -863,4 +866,11 @@ fn initStateForTest(
     _ = shim.ff_ssl_set_tlsext_host_name(ssl, @ptrCast(&name_buf));
     _ = bssl.X509_VERIFY_PARAM_set1_host(param, @ptrCast(&name_buf), server_name.len);
     return tls_engine.init(&st.eng, ssl, &st.iobuf);
+}
+
+test "initCustomState rejects empty bracketed serverName when reject_unauthorized=true" {
+    if (!available) return error.SkipZigTest;
+    var st: TlsState = .{};
+    try std.testing.expectError(error.InvalidServerName, initCustomState(&st, "[]", null, true));
+    try std.testing.expectError(error.InvalidServerName, initCustomState(&st, "", null, true));
 }

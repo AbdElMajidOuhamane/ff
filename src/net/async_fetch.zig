@@ -895,48 +895,34 @@ fn runJob(slot_id: u16) void {
                         const b = body_stage_bufs[s][0..len];
                         const n = reader.readSliceShort(b) catch |err| read_b: {
                             if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                            body_incomplete = true;
                             break :read_b 0;
                         };
-                        if (n == 0) {
+                        if (body_incomplete or n != len) {
                             body_incomplete = true;
-                        } else if (n == len) {
+                        } else {
                             owned_body = b;
                             owned_heap = false;
-                        } else {
-                            const hb = gpa.alloc(u8, n) catch null;
-                            if (hb) |h| {
-                                @memcpy(h, b[0..n]);
-                                owned_body = h;
-                                owned_heap = true;
-                            } else body_incomplete = true;
-                            _ = stat_body_heap.fetchAdd(1, .release);
                         }
                     } else {
                         _ = stat_body_heap.fetchAdd(1, .release);
                         const buf = gpa.alloc(u8, len) catch |err| alloc_b: {
                             if (builtin.mode == .debug) std.debug.print("[fetch] body alloc error: {s}\n", .{@errorName(err)});
+                            body_incomplete = true;
                             break :alloc_b null;
                         };
                         if (buf) |b| {
                             const n = reader.readSliceShort(b) catch |err| read_b: {
                                 if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                                body_incomplete = true;
                                 break :read_b 0;
                             };
-                            if (n == 0) {
+                            if (body_incomplete or n != len) {
                                 gpa.free(b);
                                 body_incomplete = true;
-                            } else if (n == len) {
+                            } else {
                                 owned_body = b;
                                 owned_heap = true;
-                            } else {
-                                const shrunk = gpa.realloc(b, n) catch null;
-                                if (shrunk) |sh| {
-                                    owned_body = sh;
-                                    owned_heap = true;
-                                } else {
-                                    gpa.free(b);
-                                    body_incomplete = true;
-                                }
                             }
                         }
                     }
@@ -953,9 +939,10 @@ fn runJob(slot_id: u16) void {
                 for (0..MAX_RESPONSE_BODY + 1) |_| {
                     const n = reader.readSliceShort(chunk[0..]) catch |err| acc_b: {
                         if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s} after {d} bytes\n", .{ @errorName(err), total });
+                        body_incomplete = true;
                         break :acc_b 0;
                     };
-                    if (n == 0) break;
+                    if (body_incomplete or n == 0) break;
                     if (total + n > MAX_RESPONSE_BODY) {
                         failSlot(s, "ResponseTooLarge: body exceeds limit");
                         return;
@@ -1002,7 +989,14 @@ fn runJob(slot_id: u16) void {
                 }
             }
             if (body_incomplete) {
-                req.connection.?.closing = true;
+                if (req.connection) |cn| cn.closing = true;
+                if (owned_heap) {
+                    if (owned_body) |ob| gpa.free(ob);
+                    owned_body = null;
+                    owned_heap = false;
+                }
+                failSlot(s, "FetchError: truncated response body");
+                return;
             }
         }
         if (owned_body) |b| {

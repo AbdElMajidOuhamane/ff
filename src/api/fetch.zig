@@ -716,6 +716,7 @@ fn fetchCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
         in_flight_headers.reserve(rd.headers.len(), rd.headers.names.items.len, rd.headers.values.items.len);
         for (0..rd.headers.len()) |i| {
             const pair = rd.headers.getPair(i);
+            if (isManagedRequestHeader(pair.name)) continue;
             in_flight_headers.appendEntry(pair.name, pair.value) catch |err| {
                 in_flight_headers.deinit();
                 return switch (err) {
