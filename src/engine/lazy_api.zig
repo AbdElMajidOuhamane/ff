@@ -34,6 +34,7 @@ const kv_api = @import("../api/kv.zig");
 const queue_api = @import("../api/queue.zig");
 const embed_api = @import("../api/embed.zig");
 const metrics_api = @import("../api/metrics.zig");
+const sandbox_api = @import("../api/sandbox_api.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 const dns_api = @import("../api/dns.zig");
 const toml_native = @import("../api/toml_native.zig");
@@ -205,6 +206,7 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
             cron_api.setup(ctx.?);
             embed_api.setup(ctx.?);
             metrics_api.setup(ctx.?);
+            sandbox_api.setup(ctx.?);
         },
         .crypto => crypto_api.setup(ctx.?),
         .url => url_api.setup(ctx.?),

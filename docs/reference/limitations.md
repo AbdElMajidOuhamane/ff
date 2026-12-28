@@ -24,7 +24,7 @@ designing are:
 | Run scopes | Basename or absolute path; `exec` / `execSync` also need `/bin/sh` |
 | FFI | Bare `--allow-ffi` only; gates every `ffi` entry point except startup snapshot `ffi.allowed`; trust-equivalent to full access |
 | Module loading | `import` and `new Worker(path)` work without `--allow-read` only inside the entry script's directory (`entry_dir`); paths outside require `--allow-read` and `--deny-read` is always enforced |
-| Isolation | All `fs.*` ops, `KV.open`/`compact`, `Response.file`, TLS cert/key, CA bundles, and Postgres `sslrootcert` use `safe_open` (`O_NOFOLLOW` descriptor walks and `*at` syscalls), and `Database.open`/`Queue.open` use the `ff_safe_vfs` symlink-rejecting SQLite VFS. POSIX hardlinks inside an allowed directory pointing to an inode also linked outside cannot be distinguished by path-scoped permissions. On Linux, `--simple-sandbox` adds Landlock LSM ABI v1–v4+ (failing closed below v3 on write restrictions; TCP port rules on v4+ for explicit port scopes) + seccomp-bpf (25 blocked syscalls, `clone3` → `ENOSYS`, `clone` namespace flags blocked, `io_uring_enter` allowed), failing closed on non-Linux OSes |
+| Isolation | All `fs.*` ops, `KV.open`/`compact`, `Response.file`, TLS cert/key, CA bundles, and Postgres `sslrootcert` use `safe_open` (`O_NOFOLLOW` descriptor walks and `*at` syscalls), and `Database.open`/`Queue.open` use the `ff_safe_vfs` symlink-rejecting SQLite VFS. POSIX hardlinks inside an allowed directory pointing to an inode also linked outside cannot be distinguished by path-scoped permissions. On Linux, `--simple-sandbox` adds Landlock LSM ABI v1–v4+ (failing closed below v3 on write restrictions; TCP port rules on v4+ for explicit port scopes) + seccomp-bpf (26 blocked syscalls on aarch64 / 28 on x86_64 incl. `reboot` and x86_64 `fork`/`vfork`, `clone3` → `ENOSYS`, `clone` namespace flags blocked, `io_uring_enter` allowed), failing closed on non-Linux OSes |
 | Granularity | Process-global (dynamically updatable via `permissions.revoke`); no per-request or per-user scopes |
 | Deny flags | `--deny-read=<paths>`, `--deny-write=<paths>`, `--deny-net=<hosts>` override matching `--allow-*` / `--allow-all` grants (scope required; no `--deny-env` / `--deny-run` / `--deny-ffi`) |
 | SSRF guard | `--deny-private-net` enforces post-DNS blocking of loopback, RFC1918, CGNAT, link-local/cloud-metadata (`169.254.169.254`), and private IPv6 across `fetch`, `WebSocket`, `tcp.connect`, outbound `udp`, `dns`, Postgres `sql`, `Redis`, and `S3Client`; pins proxy `CONNECT` targets to validated IPs and fails closed on proxied plain-HTTP hostnames |
@@ -32,6 +32,18 @@ designing are:
 `run` and `ffi` execute arbitrary code with the process's authority. Use
 permissions to reduce mistakes in code you mostly trust, not as the only
 boundary for hostile code.
+
+## Programmatic sandbox (`ff.Sandbox`)
+
+| Area | Limit | When hit |
+|---|---|---|
+| Live instances | `16` (`MAX_SANDBOXES`) | Throws `Error: too many sandboxes (max 16)` |
+| Inline code size | `65536` bytes (`64 KiB`) | `run()` rejects with code size error |
+| Scopes per category | `16` (`MAX_SCOPES`), max `256` B each | Throws `TypeError` |
+| Timeout (`timeoutMs`) | `1`–`300000` ms (default `5000`) | Hard `SIGKILL`; sets `timedOut: true` |
+| Child heap (`maxHeapMb`) | `8`–`512` MB (default `32`, clamped to parent heap) | Throws `RangeError` if outside `8`–`512` |
+| Output capture (`maxOutputBytes`) | `0`–`8 MiB` (default `1 MiB`) | Kills child; sets `truncated: true` |
+| Kernel confinement | Linux only (Landlock + seccomp-bpf) | `kernelSandbox: "required"` fails closed on non-Linux OSes |
 
 ## Runtime limits
 

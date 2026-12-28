@@ -38,7 +38,7 @@ flag a global needs; `—` means it is always available. Full model:
 | `Worker` | OS-thread worker (max 8) | — (restricted scope) | [Worker](/docs/reference/api/worker) |
 | `http` | `http.serve(options, handler)` with `hostname` + routes support | `net` (+ `read` for TLS files) | [http](/docs/reference/api/http) |
 | `tcp` | Direct TCP socket client (`tcp.connect`, max 128 sockets) | `net` | [tcp](/docs/reference/api/tcp) |
-| `ff` | Runtime utilities, cron scheduler (`ff.cron`, max 32 jobs), and embedded standalone assets (`ff.embed`) | — | [Cron](/docs/reference/api/cron) · [Embed](/docs/reference/api/embed) |
+| `ff` | Runtime utilities, cron scheduler (`ff.cron`, max 32 jobs), embedded standalone assets (`ff.embed`), live metrics (`ff.metrics()`), and stateless OS-process sandbox (`ff.Sandbox`) | — (sandbox scopes attenuated against parent policy) | [Cron](/docs/reference/api/cron) · [Embed](/docs/reference/api/embed) · [Permissions](/docs/explanation/permissions#programmatic-sandbox-ffsandbox) |
 | `udp` | Datagram sockets (`udp.socket`, max 64) | `net` | [udp](/docs/reference/api/udp) |
 | `fs` | Sync + Promise filesystem calls | `read` / `write` | [fs](/docs/reference/api/fs) |
 | `process` | `argv`, `env`, `stdout`, `stdin`, `exit`, `pid`, `on`, `kill`, `memoryUsage`… | `env`; `read` for `chdir`; `run` for external `kill` | [process](/docs/reference/api/process) |
@@ -94,6 +94,7 @@ Notes:
 - `Database.open(":memory:")` needs no path permission.
 - `tcp`: Client-only socket API (`tcp.connect(host, port)`, max 128 sockets). Hosts must be IPv4/IPv6 literals (e.g. `127.0.0.1` or `::1`). Reads and writes are capped at 16 KB per call. Requires `--allow-net`.
 - `ff.cron`: In-process cron scheduler running strictly in UTC (max 32 jobs; no cancel/unref). Shares the 128-slot timer table. Supports 5-field cron syntax (`minute hour dom month dow`, Vixie OR match for restricted DOM/DOW, ranges, and steps e.g. `0-30/5 * * * *`) and interval `@every <N>ms|s|m`. Rejects expressions with no match within 366 days at registration.
+- `ff.Sandbox`: Stateless OS-process sandbox (`new ff.Sandbox(options?)`). Each `await sbx.run(code)` or `await sbx.runFile(path)` spawns a fresh isolated `ff` child process via self-exec and returns `{ stdout, stderr, exitCode, signal, timedOut, truncated, kernelSandboxed }`. Options: `timeoutMs` (`1`–`300000`, default `5000`), `maxHeapMb` (`8`–`512`, default `32`, clamped to parent heap), `maxOutputBytes` (up to `8 MiB`, default `1 MiB`), `allowRead`, `allowWrite`, `allowNet`, `allowEnv`, `denyPrivateNet`, and `kernelSandbox` (`"auto" | "required" | "off"`). Call `await sbx.close()` to kill any in-flight run and release the slot; read-only getters `sbx.closed` and `sbx.kernelSandboxed` reflect current state.
 
 ### Timer handles
 

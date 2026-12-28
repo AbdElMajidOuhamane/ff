@@ -238,6 +238,48 @@ Details:
 - `ff start` accepts permission flags anywhere in argv; `--cert` / `--key` are CLI
   configuration reads and are not gated by `--allow-read`.
 
+## Programmatic sandbox (`ff.Sandbox`)
+
+For executing untrusted JavaScript snippets or files from inside a running
+application, use `ff.Sandbox`:
+
+```js
+const sbx = new ff.Sandbox({
+  timeoutMs: 5000,
+  maxHeapMb: 32,
+  maxOutputBytes: 1024 * 1024,
+  allowRead: [],
+  allowWrite: [],
+  allowNet: [],
+  allowEnv: [],
+  denyPrivateNet: false,
+  kernelSandbox: "auto", // "auto" | "required" | "off"
+});
+
+const res = await sbx.run("console.log(1 + 2)");
+// { stdout, stderr, exitCode, signal, timedOut, truncated, kernelSandboxed }
+const fileRes = await sbx.runFile("./plugin.js");
+await sbx.close();
+```
+
+Key security invariants:
+
+- **Stateless per run**: every `run()` / `runFile()` spawns a fresh child `ff`
+  process (self-exec only) and reaps it on exit, timeout (`SIGKILL`), or
+  `close()`. No JS state or heap persists between runs.
+- **Strict privilege attenuation**: requested `allowRead`, `allowWrite`,
+  `allowNet`, and `allowEnv` scopes must be subsets of the live parent policy
+  (re-checked at every run so `permissions.revoke()` takes effect immediately).
+  `run` and `ffi` are never granted inside a sandbox, and parent `--deny-*`
+  rules and `--deny-private-net` are always propagated.
+- **Scrubbed environment**: the child starts with an empty environment and only
+  receives explicitly allowed, non-dangerous keys (loader, proxy, toolchain, and
+  `FF_*` keys are always blocked).
+- **Kernel confinement**: `kernelSandbox: "auto"` enables Linux
+  `--simple-sandbox` (Landlock + seccomp-bpf) on Linux and runs process-isolated
+  without kernel LSM elsewhere. `kernelSandbox: "required"` fails closed on
+  non-Linux OSes.
+
 ## Program-loading carve-out
 
 Loading code inside the entry script's directory (`entry_dir`) does not require

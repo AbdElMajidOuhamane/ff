@@ -14,6 +14,7 @@ const ffi_api = @import("../api/ffi.zig");
 const fs_mod = @import("../api/fs.zig");
 const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 const child_process = @import("../api/child_process.zig");
+const sandbox_api = @import("../api/sandbox_api.zig");
 const process_api = @import("../api/process.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 
@@ -134,6 +135,7 @@ pub const EventLoop = struct {
         if (bcrypt_pool.pending.load(.acquire) > 0) return true;
         if (worker_mod.liveCount() > 0) return true;
         if (child_process.liveCount() > 0) return true;
+        if (sandbox_api.liveCount() > 0) return true;
         if (pubsub_api.hasPendingMain()) return true;
         if (@import("../api/stdio.zig").isStdinPending()) return true;
         // Queue entries only count as blocking when nothing is unref'd:
@@ -237,6 +239,7 @@ pub const EventLoop = struct {
             pubsub_api.arm(&self.loop);
             pubsub_api.drainMain(ctx);
             child_process.drainCompleted(ctx);
+            sandbox_api.drainCompleted(ctx);
             process_api.drainSignals(ctx);
             microtasks.pumpMicrotasks(ctx);
             if (did_work) {

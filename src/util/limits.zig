@@ -15,6 +15,7 @@ pub const RuntimeLimits = struct {
     max_log_bytes: usize = 0, // 0 = unlimited
     max_connections: u16 = MAX_CONNECTIONS_DEFAULT,
     sandbox: bool = false,
+    sandbox_child: bool = false,
     env_file: ?[]const u8 = null,
     // derived once; never recomputed on a hot path
     native_stack_bytes: usize = 0,
@@ -193,6 +194,8 @@ pub fn initFromArgs(args: std.process.Args) LimitsError!void {
             global_limits.max_connections = try parseMaxConnections(list.items[idx]);
         } else if (std.mem.eql(u8, a, "--simple-sandbox")) {
             global_limits.sandbox = true;
+        } else if (std.mem.eql(u8, a, "--sandbox-child")) {
+            global_limits.sandbox_child = true;
         } else if (std.mem.eql(u8, a, "--env-file")) {
             if (!has_next) return error.MissingEnvFilePath;
             idx += 1;

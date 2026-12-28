@@ -30,8 +30,28 @@ pub fn setIo(io: Io) void {
     g_io = io;
 }
 
-fn getIo() Io {
+pub fn getIo() Io {
     return g_io orelse std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn getLoop() ?*xev.Loop {
+    return g_loop;
+}
+
+var extra_reap_fn: ?*const fn () void = null;
+var extra_unreaped_fn: ?*const fn () bool = null;
+
+pub fn setExtraSigchldHooks(
+    reap_fn: ?*const fn () void,
+    has_unreaped_fn: ?*const fn () bool,
+) void {
+    extra_reap_fn = reap_fn;
+    extra_unreaped_fn = has_unreaped_fn;
+}
+
+pub fn ensureSigchldArmed() void {
+    installSigchld();
+    armSigchld();
 }
 
 pub const MAX_CHILDREN: usize = 8;
@@ -117,12 +137,18 @@ fn setNonblocking(fd: std.posix.fd_t) void {
     _ = std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(flags)))));
 }
 
+fn setCloexec(fd: std.posix.fd_t) void {
+    _ = std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+}
+
 fn installSigchld() void {
     if (sig_installed) return;
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return;
     setNonblocking(fds[0]);
     setNonblocking(fds[1]);
+    setCloexec(fds[0]);
+    setCloexec(fds[1]);
     sig_pipe = fds;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onSigchld },
@@ -167,6 +193,7 @@ fn sigchldCb(
     sig_armed = false;
     drainSignalPipe();
     reapExited();
+    if (extra_reap_fn) |f| f();
     if (anyUnreaped()) armSigchld();
     return .disarm;
 }
@@ -174,6 +201,9 @@ fn sigchldCb(
 fn anyUnreaped() bool {
     for (0..MAX_CHILDREN) |i| {
         if (states[i] == ST_RUNNING and !slots[i].flags.reaped) return true;
+    }
+    if (extra_unreaped_fn) |f| {
+        if (f()) return true;
     }
     return false;
 }
