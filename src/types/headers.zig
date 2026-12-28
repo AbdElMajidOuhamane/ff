@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("../c.zig").c;
+const web_events = @import("../api/web_events.zig");
 const gpa = std.heap.smp_allocator;
 const simd = std.simd;
 
@@ -826,12 +827,16 @@ fn headersConstructor(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
 }
 
 pub fn setup(ctx: ?*c.Context) void {
+    const rt = c.getRuntime(ctx);
     var class_def = c.ClassDef{
         .class_name = "Headers",
         .finalizer = headersFinalizer,
     };
-    _ = c.newClassID(c.getRuntime(ctx), &headers_class_id);
-    _ = c.newClass(c.getRuntime(ctx), headers_class_id, &class_def);
+    if (!web_events.isClassNamed(ctx, rt, headers_class_id, "Headers")) {
+        headers_class_id = 0;
+        _ = c.newClassID(rt, &headers_class_id);
+        _ = c.newClass(rt, headers_class_id, &class_def);
+    }
 
     const proto = c.newObject(ctx);
     const methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
@@ -847,12 +852,15 @@ pub fn setup(ctx: ?*c.Context) void {
         .{ .name = "values", .func = &headersValues, .len = 0 },
         .{ .name = "forEach", .func = &headersForEach, .len = 1 },
         .{ .name = "toString", .func = &headersToString, .len = 0 },
-        .{ .name = "size", .func = &headersSize, .len = 0 },
     };
     for (methods) |m| {
         const fn_val = c.newCFunction(ctx, m.func, m.name, m.len);
         _ = c.definePropertyValueStr(ctx, proto, m.name, fn_val, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
     }
+    const size_atom = c.newAtomLen(ctx, "size", 4);
+    defer c.freeAtom(ctx, size_atom);
+    _ = c.definePropertyGetSet(ctx, proto, size_atom, c.newCFunction(ctx, &headersSize, "get size", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, proto, "Headers");
     c.setClassProto(ctx, headers_class_id, proto);
 
     const global = c.getGlobalObject(ctx);
@@ -964,4 +972,93 @@ test "pathological oversized headers shrink instead of permanently pinning memor
         defer h2.release();
         try std.testing.expectEqual(@as(usize, 0), h2.merge_buf.capacity);
     }
+}
+
+test "headers: constructor forms, mutation, iteration, size, and error paths" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    web_events.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  // Empty, null, undefined
+        \\  const h0 = new Headers();
+        \\  const hNull = new Headers(null);
+        \\  const hUndef = new Headers(undefined);
+        \\  if (h0.size !== 0 || hNull.size !== 0 || hUndef.size !== 0) return "empty-size";
+        \\  if (Object.prototype.toString.call(h0) !== "[object Headers]") return "h-tag";
+        \\
+        \\  // Array init, object init, Headers clone init
+        \\  const hArr = new Headers([["X-A", "1"], ["x-a", "2"], ["Set-Cookie", "a=1"], ["set-cookie", "b=2"]]);
+        \\  if (hArr.size !== 4) return "arr-size:" + hArr.size;
+        \\  if (hArr.get("X-A") !== "1, 2") return "arr-get:" + hArr.get("X-A");
+        \\  if (hArr.getSetCookie().join("|") !== "a=1|b=2") return "arr-sc";
+        \\  if (hArr.getAll("set-cookie").length !== 2) return "arr-all";
+        \\  if (!hArr.has("x-a") || hArr.has("missing")) return "arr-has";
+        \\
+        \\  const hObj = new Headers({ "Content-Type": "text/plain", "X-B": "b" });
+        \\  if (hObj.get("content-type") !== "text/plain" || hObj.get("x-b") !== "b") return "obj";
+        \\
+        \\  const hClone = new Headers(hObj);
+        \\  if (hClone.size !== 2 || hClone.get("x-b") !== "b") return "clone";
+        \\
+        \\  // Mutation: set, append, delete(name), delete(name, value)
+        \\  hClone.set("X-B", "replaced");
+        \\  if (hClone.get("x-b") !== "replaced") return "set";
+        \\  hClone.append("X-B", "extra");
+        \\  if (hClone.get("x-b") !== "replaced, extra") return "append";
+        \\  hClone.delete("X-B", "replaced");
+        \\  if (hClone.get("x-b") !== "extra") return "del-val:" + hClone.get("x-b");
+        \\  hClone.delete("X-B");
+        \\  if (hClone.has("x-b")) return "del-all";
+        \\  hClone.delete(); // no-op when missing arg
+        \\
+        \\  // Iteration: entries, keys, values, forEach, toString
+        \\  const ents = hArr.entries();
+        \\  if (ents.length !== 4 || ents[0][0] !== "x-a" || ents[0][1] !== "1") return "entries";
+        \\  const ks = hArr.keys();
+        \\  if (ks.length !== 2) return "keys:" + ks.length;
+        \\  const vs = hArr.values();
+        \\  if (vs.length !== 4) return "values";
+        \\  const seen = [];
+        \\  const thisObj = { tag: "T" };
+        \\  hObj.forEach(function (v, k) { seen.push(this.tag + ":" + k + "=" + v); }, thisObj);
+        \\  if (seen.length !== 2 || !seen[0].startsWith("T:")) return "foreach";
+        \\  let feThrew = false;
+        \\  try { hObj.forEach(() => { throw new Error("boom"); }); } catch (e) { feThrew = e.message === "boom"; }
+        \\  if (!feThrew) return "fe-throw";
+        \\  const s = hObj.toString();
+        \\  if (!s.includes("content-type") || !s.includes("text/plain")) return "tostr:" + s;
+        \\
+        \\  // Error paths: missing args, invalid names/values, bad tuple
+        \\  let errs = 0;
+        \\  try { h0.set("a"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { h0.append("a"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { h0.set("", "v"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { h0.set("bad name", "v"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { h0.set("x-crlf", "a\r\nb"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { h0.append("bad:name", "v"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  if (errs !== 6) return "errs:" + errs;
+        \\
+        \\  // Large header set triggers map/index lookup paths
+        \\  const hBig = new Headers();
+        \\  for (let i = 0; i < 40; i++) hBig.set("x-k-" + i, "v-" + i);
+        \\  if (hBig.size !== 40 || hBig.get("x-k-39") !== "v-39") return "big";
+        \\  if (hBig.get("x-missing") !== null) return "big-miss";
+        \\  hBig.delete("x-k-10");
+        \\  if (hBig.size !== 39 || hBig.has("x-k-10")) return "big-del";
+        \\
+        \\  return "ok";
+        \\})()
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<headers_cov>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    const cs = c.toCString(ctx, res) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+    c.runGC(rt);
 }

@@ -1113,6 +1113,33 @@ pub fn drainCompleted(ctx: ?*c.Context) void {
         if (claimSlot(s)) completeJob(ctx, s);
     }
 }
+fn makeFetchError(ctx: ?*c.Context, msg: []const u8, is_abort: bool) c.Value {
+    if (is_abort) {
+        const global = c.getGlobalObject(ctx);
+        defer c.freeValue(ctx, global);
+        const ctor = c.getPropertyStr(ctx, global, "DOMException");
+        defer c.freeValue(ctx, ctor);
+        if (c.isFunction(ctx, ctor) != 0) {
+            const msg_v = c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
+            const name_v = c.newStringLen(ctx, "AbortError", 10);
+            defer c.freeValue(ctx, msg_v);
+            defer c.freeValue(ctx, name_v);
+            var ctor_args = [_]c.Value{ msg_v, name_v };
+            const ex = c.callConstructor(ctx, ctor, 2, &ctor_args);
+            if (c.isException(ex) == 0) return ex;
+            c.freeValue(ctx, c.getException(ctx));
+        }
+        const err = c.newError(ctx);
+        if (c.isException(err) == 0) {
+            _ = c.setPropertyStr(ctx, err, "name", c.newStringLen(ctx, "AbortError", 10));
+            _ = c.setPropertyStr(ctx, err, "message", c.newStringLen(ctx, msg.ptr, @intCast(msg.len)));
+            return err;
+        }
+    }
+    _ = c.throwTypeError(ctx, "%.*s", @as(c_int, @intCast(msg.len)), msg.ptr);
+    return c.getException(ctx);
+}
+
 fn completeJob(ctx: ?*c.Context, s: usize) void {
     // BUG-5 FIX: freeResult on the resolver-missing paths — results[s] held
     // a heap ResponseData that releaseSlot would otherwise just null out.
@@ -1139,9 +1166,8 @@ fn completeJob(ctx: ?*c.Context, s: usize) void {
         _ = c.call(ctx, resolve, c.JS_UNDEFINED, 1, &args);
     } else {
         const msg = errs[s] orelse "fetch failed";
-        const ev = c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
-        // BUG-5 FIX: same borrow semantics — one Error string leaked per
-        // failed fetch.
+        const is_abort = std.mem.eql(u8, msg, "The operation was aborted");
+        const ev = makeFetchError(ctx, msg, is_abort);
         defer c.freeValue(ctx, ev);
         var args = [_]c.Value{ev};
         _ = c.call(ctx, reject, c.JS_UNDEFINED, 1, &args);

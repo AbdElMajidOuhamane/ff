@@ -33,6 +33,7 @@ const sql_api = @import("../api/sql.zig");
 const pg_client = @import("../net/pg_client.zig");
 const redis_api = @import("../api/redis.zig");
 const redis_client = @import("../net/redis_client.zig");
+const web_events = @import("../api/web_events.zig");
 const ffi_api = @import("../api/ffi.zig");
 const udp_api = @import("../api/udp.zig");
 const dns_api = @import("../api/dns.zig");
@@ -623,16 +624,92 @@ pub const Runtime = struct {
         return qjs.JS_UNDEFINED;
     }
 
+    fn illegalPerfCtor(ctx: ?*qjs.Context, _: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+        return qjs.throwTypeError(ctx, "Illegal constructor");
+    }
+
+    fn performanceToJSON(ctx: ?*qjs.Context, this_val: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const obj = qjs.newObject(ctx);
+        if (qjs.isException(obj) != 0) return obj;
+        const origin = qjs.getPropertyStr(ctx, this_val, "timeOrigin");
+        if (qjs.isException(origin) != 0) {
+            qjs.freeValue(ctx, obj);
+            return origin;
+        }
+        _ = qjs.definePropertyValueStr(ctx, obj, "timeOrigin", origin, qjs.PROP_C_W_E);
+        return obj;
+    }
+
+    fn ensureGlobalEventTarget(ctx: ?*qjs.Context) ?qjs.Value {
+        const global = qjs.getGlobalObject(ctx);
+        defer qjs.freeValue(ctx, global);
+        const existing = qjs.getPropertyStr(ctx, global, "__ff_global_et");
+        if (qjs.isObject(existing) != 0) return existing;
+        qjs.freeValue(ctx, existing);
+        const et_ctor = qjs.getPropertyStr(ctx, global, "EventTarget");
+        defer qjs.freeValue(ctx, et_ctor);
+        if (qjs.isFunction(ctx, et_ctor) == 0) return null;
+        const et = qjs.callConstructor(ctx, et_ctor, 0, null);
+        if (qjs.isException(et) != 0) {
+            qjs.freeValue(ctx, qjs.getException(ctx));
+            return null;
+        }
+        _ = qjs.definePropertyValueStr(ctx, global, "__ff_global_et", qjs.dupValue(ctx, et), qjs.PROP_CONFIGURABLE);
+        return et;
+    }
+
+    fn globalAddEventListener(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_UNDEFINED;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "addEventListener");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
+    fn globalRemoveEventListener(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_UNDEFINED;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "removeEventListener");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
+    fn globalDispatchEvent(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_FALSE;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "dispatchEvent");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
     fn setupPerformance(ctx: ?*qjs.Context) void {
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);
-        const perf = qjs.newObject(ctx);
+
+        // self === globalThis + EventTarget delegation + global error handler slots
+        _ = qjs.definePropertyValueStr(ctx, global, "self", qjs.dupValue(ctx, global), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onerror", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onunhandledrejection", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onrejectionhandled", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "addEventListener", qjs.newCFunction(ctx, globalAddEventListener, "addEventListener", 2), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "removeEventListener", qjs.newCFunction(ctx, globalRemoveEventListener, "removeEventListener", 2), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "dispatchEvent", qjs.newCFunction(ctx, globalDispatchEvent, "dispatchEvent", 1), qjs.PROP_C_W_E);
+
+        const perf_proto = qjs.newObject(ctx);
         const now_fn = qjs.newCFunction(ctx, performanceNow, "now", 0);
-        _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, perf_proto, "now", now_fn, qjs.PROP_C_W_E);
+        const to_json_fn = qjs.newCFunction(ctx, performanceToJSON, "toJSON", 0);
+        _ = qjs.definePropertyValueStr(ctx, perf_proto, "toJSON", to_json_fn, qjs.PROP_C_W_E);
+        web_events.setToStringTag(ctx, perf_proto, "Performance");
+        const perf_ctor = qjs.newCFunction2(ctx, illegalPerfCtor, "Performance", 0, qjs.JS_CFUNC_constructor, 0);
+        _ = qjs.setConstructor(ctx, perf_ctor, perf_proto);
+        const perf = qjs.newObjectProto(ctx, perf_proto);
+        qjs.freeValue(ctx, perf_proto);
         var ts_now: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
         const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
         _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "Performance", perf_ctor, qjs.PROP_C_W_E);
         _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
 
         const nav = qjs.newObject(ctx);

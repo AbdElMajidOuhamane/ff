@@ -1593,8 +1593,11 @@ pub fn setup(ctx: *c.Context) void {
             .class_name = "URLSearchParams",
             .finalizer = spFinalizer,
         };
-        if (sp_class_id == 0) _ = c.newClassID(rt, &sp_class_id);
-        _ = c.newClass(rt, sp_class_id, &sp_def);
+        if (!web_events.isClassNamed(ctx, rt, sp_class_id, "URLSearchParams")) {
+            sp_class_id = 0;
+            _ = c.newClassID(rt, &sp_class_id);
+            _ = c.newClass(rt, sp_class_id, &sp_def);
+        }
         const sp_proto = c.newObject(ctx);
         const sp_methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
             .{ .name = "get", .func = &spGet, .len = 1 },
@@ -1634,8 +1637,11 @@ pub fn setup(ctx: *c.Context) void {
             .finalizer = spIterFinalizer,
             .gc_mark = spIterGcMark,
         };
-        if (sp_iter_class_id == 0) _ = c.newClassID(rt, &sp_iter_class_id);
-        _ = c.newClass(rt, sp_iter_class_id, &iter_def);
+        if (!web_events.isClassNamed(ctx, rt, sp_iter_class_id, "URLSearchParams Iterator")) {
+            sp_iter_class_id = 0;
+            _ = c.newClassID(rt, &sp_iter_class_id);
+            _ = c.newClass(rt, sp_iter_class_id, &iter_def);
+        }
         const iter_proto = c.newObject(ctx);
         _ = c.definePropertyValueStr(ctx, iter_proto, "next", c.newCFunction(ctx, &spIterNext, "next", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
         _ = c.definePropertyValue(ctx, iter_proto, sym_atom, c.newCFunction(ctx, &spIterSelf, "[Symbol.iterator]", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
@@ -1654,8 +1660,11 @@ pub fn setup(ctx: *c.Context) void {
             .class_name = "URL",
             .finalizer = urlFinalizer,
         };
-        if (url_class_id == 0) _ = c.newClassID(rt, &url_class_id);
-        _ = c.newClass(rt, url_class_id, &url_def);
+        if (!web_events.isClassNamed(ctx, rt, url_class_id, "URL")) {
+            url_class_id = 0;
+            _ = c.newClassID(rt, &url_class_id);
+            _ = c.newClass(rt, url_class_id, &url_def);
+        }
         const url_proto = c.newObject(ctx);
         const url_methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
             .{ .name = "toString", .func = &urlToString, .len = 0 },

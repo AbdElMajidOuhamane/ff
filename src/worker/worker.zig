@@ -11,6 +11,7 @@ const thread_marker = @import("thread_marker.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const web_events = @import("../api/web_events.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
@@ -553,6 +554,9 @@ fn setupWorkerGlobals(ctx: *qjs.Context, initial_payload: ?[]u8) void {
     _ = qjs.definePropertyValueStr(ctx, global, "postMessage", pm, qjs.PROP_C_W_E);
 
     _ = qjs.definePropertyValueStr(ctx, global, "self", qjs.dupValue(ctx, global), qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onerror", qjs.JS_NULL, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onunhandledrejection", qjs.JS_NULL, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onrejectionhandled", qjs.JS_NULL, qjs.PROP_C_W_E);
 
     const wd = if (initial_payload) |j| serialize.parse(ctx, j) catch qjs.JS_UNDEFINED else qjs.JS_UNDEFINED;
     _ = qjs.definePropertyValueStr(ctx, global, "workerData", wd, qjs.PROP_C_W_E);
@@ -568,13 +572,41 @@ fn setupWorkerGlobals(ctx: *qjs.Context, initial_payload: ?[]u8) void {
     const qm = qjs.newCFunction(ctx, wQueueMicrotask, "queueMicrotask", 1);
     _ = qjs.definePropertyValueStr(ctx, global, "queueMicrotask", qm, qjs.PROP_C_W_E);
 
-    const perf = qjs.newObject(ctx);
+    const perf_proto = qjs.newObject(ctx);
     const now_fn = qjs.newCFunction(ctx, wPerformanceNow, "now", 0);
-    _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, perf_proto, "now", now_fn, qjs.PROP_C_W_E);
+    const to_json_fn = qjs.newCFunction(ctx, wPerformanceToJSON, "toJSON", 0);
+    _ = qjs.definePropertyValueStr(ctx, perf_proto, "toJSON", to_json_fn, qjs.PROP_C_W_E);
+    web_events.setToStringTag(ctx, perf_proto, "Performance");
+    const perf_ctor = qjs.newCFunction2(ctx, wIllegalCtor, "Performance", 0, qjs.JS_CFUNC_constructor, 0);
+    _ = qjs.setConstructor(ctx, perf_ctor, perf_proto);
+    const perf = qjs.newObjectProto(ctx, perf_proto);
+    qjs.freeValue(ctx, perf_proto);
+    var ts_now: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
+    const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
+    _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "Performance", perf_ctor, qjs.PROP_C_W_E);
     _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
     serialize.setup(ctx);
     crypto_api.setup(ctx);
     pubsub_api.setupWorker(ctx);
+}
+
+fn wIllegalCtor(ctx: ?*qjs.Context, _: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+    return qjs.throwTypeError(ctx, "Illegal constructor");
+}
+
+fn wPerformanceToJSON(ctx: ?*qjs.Context, this_val: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+    const obj = qjs.newObject(ctx);
+    if (qjs.isException(obj) != 0) return obj;
+    const origin = qjs.getPropertyStr(ctx, this_val, "timeOrigin");
+    if (qjs.isException(origin) != 0) {
+        qjs.freeValue(ctx, obj);
+        return origin;
+    }
+    _ = qjs.definePropertyValueStr(ctx, obj, "timeOrigin", origin, qjs.PROP_C_W_E);
+    return obj;
 }
 
 fn jsWorkerPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {

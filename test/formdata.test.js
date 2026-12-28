@@ -5,7 +5,7 @@ const fd = new FormData();
 fd.append("a", "1");
 fd.append("a", "2");
 fd.append("b", "3");
-check("size", fd.size() === 3);
+check("size", fd.size === 3);
 check("get-first", fd.get("a") === "1");
 check("getAll", JSON.stringify(fd.getAll("a")) === '["1","2"]');
 check("has", fd.has("b") === true);
@@ -15,7 +15,7 @@ check("has-missing", fd.has("zzz") === false);
 fd.set("a", "9");
 check("set", fd.get("a") === "9" && fd.getAll("a").length === 1);
 fd.delete("b");
-check("delete", fd.has("b") === false && fd.size() === 1);
+check("delete", fd.has("b") === false && fd.size === 1);
 
 // --- keys/values/entries/forEach ---
 const fd2 = new FormData();

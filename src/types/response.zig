@@ -10,6 +10,8 @@ const safe_open = @import("../security/safe_open.zig");
 const deny = @import("../security/deny.zig");
 const readable_stream = @import("readable_stream.zig");
 const json_native = @import("../api/json_native.zig");
+const web_events = @import("../api/web_events.zig");
+const whatwg_url = @import("../api/whatwg_url.zig");
 
 fn guessContentType(path: []const u8) []const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return "application/octet-stream";
@@ -793,26 +795,45 @@ fn responseStaticJson(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Val
     return buildResponseJSObject(ctx, data);
 }
 
+fn isValidRedirectStatus(status: u16) bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
 fn responseStaticRedirect(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     if (argc < 1) {
         _ = c.throwTypeError(ctx, "Response.redirect requires a URL");
         return c.JS_EXCEPTION;
     }
+    var status: u16 = 302;
+    if (argc > 1 and c.isUndefined(argv[1]) == 0) {
+        status = extractIntFromVal(ctx, argv[1], 302);
+        if (!isValidRedirectStatus(status)) {
+            _ = c.throwRangeError(ctx, "Invalid redirect status");
+            return c.JS_EXCEPTION;
+        }
+    }
     var url_buf: [512]u8 = undefined;
+    const u = extractStringAuto(ctx, argv[0], &url_buf) orelse {
+        _ = c.throwTypeError(ctx, "Response.redirect: invalid URL");
+        return c.JS_EXCEPTION;
+    };
+    defer u.deinit();
+    var parsed = whatwg_url.parse(gpa, u.slice, null) catch {
+        _ = c.throwTypeError(ctx, "Response.redirect: invalid URL");
+        return c.JS_EXCEPTION;
+    };
+    defer parsed.deinit(gpa);
+    const href = parsed.formatHref(gpa) catch return c.throwOutOfMemory(ctx);
+    defer gpa.free(href);
+
     // C1 FIX: pooled shell (was gpa.create per call).
     const data = acquireInitialized(ctx) orelse return c.JS_EXCEPTION;
-    if (extractStringAuto(ctx, argv[0], &url_buf)) |u| {
-        defer u.deinit();
-        data.setUrl(u.slice) catch |err|
-            return failResponse(ctx, data, err);
-    }
-    data.status = 302;
-    data.setStatusText("Found") catch |err|
+    data.headers.setEntry("location", href) catch |err|
         return failResponse(ctx, data, err);
-    data.redirected = true;
-    if (argc > 1) {
-        data.status = extractIntFromVal(ctx, argv[1], 302);
-    }
+    data.status = status;
+    data.setStatusText(if (status == 302) "Found" else "") catch |err|
+        return failResponse(ctx, data, err);
+    data.redirected = false;
     return buildResponseJSObject(ctx, data);
 }
 
@@ -973,12 +994,16 @@ pub fn buildResponseJSObject(ctx: ?*c.Context, data: *ResponseData) c.Value {
 }
 
 pub fn setup(ctx: ?*c.Context) void {
+    const rt = c.getRuntime(ctx);
     var class_def = c.ClassDef{
         .class_name = "Response",
         .finalizer = responseFinalizer,
     };
-    _ = c.newClassID(c.getRuntime(ctx), &response_class_id);
-    _ = c.newClass(c.getRuntime(ctx), response_class_id, &class_def);
+    if (!web_events.isClassNamed(ctx, rt, response_class_id, "Response")) {
+        response_class_id = 0;
+        _ = c.newClassID(rt, &response_class_id);
+        _ = c.newClass(rt, response_class_id, &class_def);
+    }
 
     const proto = c.newObject(ctx);
     const methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
@@ -1010,6 +1035,7 @@ pub fn setup(ctx: ?*c.Context) void {
         defer c.freeAtom(ctx, atom);
         _ = c.definePropertyGetSet(ctx, proto, atom, c.newCFunction(ctx, g.func, g.name, 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
     }
+    web_events.setToStringTag(ctx, proto, "Response");
     c.setClassProto(ctx, response_class_id, proto);
 
     const global = c.getGlobalObject(ctx);
@@ -1184,4 +1210,180 @@ test "ResponseData covers pool reuse, owned/cold/oversized pool release, clone, 
     try std.testing.expectEqualStrings("text/plain; charset=utf-8", guessContentType("a.txt"));
     try std.testing.expectEqualStrings("application/wasm", guessContentType("a.wasm"));
     try std.testing.expectEqualStrings("application/octet-stream", guessContentType("noext"));
+}
+
+test "Response.redirect sets Location header and validates status and URL" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    headers_mod.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  const r = Response.redirect("https://example.com/next", 307);
+        \\  if (r.status !== 307) return "status";
+        \\  if (r.headers.get("location") !== "https://example.com/next") return "loc:" + r.headers.get("location");
+        \\  if (r.redirected !== false) return "redirected";
+        \\  if (Object.prototype.toString.call(r) !== "[object Response]") return "r-tag";
+        \\  if (Object.prototype.toString.call(r.headers) !== "[object Headers]") return "h-tag";
+        \\  if (r.headers.size !== 1) return "h-size";
+        \\  let badStatus = false;
+        \\  try { Response.redirect("https://example.com/", 200); } catch (e) { badStatus = e instanceof RangeError; }
+        \\  if (!badStatus) return "bad-status";
+        \\  let badUrl = false;
+        \\  try { Response.redirect("not a url"); } catch (e) { badUrl = e instanceof TypeError; }
+        \\  if (!badUrl) return "bad-url";
+        \\  return "ok";
+        \\})()
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<redirect_test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    const cs = c.toCString(ctx, res) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+}
+
+test "response: constructor, static helpers, body readers, clone, and file" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    web_events.setup(ctx);
+    headers_mod.setup(ctx);
+    blob_mod.setup(ctx);
+    formdata_mod.setup(ctx);
+    readable_stream.setup(ctx);
+    setup(ctx);
+
+    // Cover every branch of guessContentType directly.
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", guessContentType("a.html"));
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", guessContentType("a.htm"));
+    try std.testing.expectEqualStrings("text/css; charset=utf-8", guessContentType("a.css"));
+    try std.testing.expectEqualStrings("application/javascript; charset=utf-8", guessContentType("a.js"));
+    try std.testing.expectEqualStrings("application/javascript; charset=utf-8", guessContentType("a.mjs"));
+    try std.testing.expectEqualStrings("application/json", guessContentType("a.json"));
+    try std.testing.expectEqualStrings("image/png", guessContentType("a.png"));
+    try std.testing.expectEqualStrings("image/jpeg", guessContentType("a.jpg"));
+    try std.testing.expectEqualStrings("image/jpeg", guessContentType("a.jpeg"));
+    try std.testing.expectEqualStrings("image/svg+xml", guessContentType("a.svg"));
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", guessContentType("a.txt"));
+    try std.testing.expectEqualStrings("application/wasm", guessContentType("a.wasm"));
+    try std.testing.expectEqualStrings("application/octet-stream", guessContentType("a.bin"));
+    try std.testing.expectEqualStrings("application/octet-stream", guessContentType("noext"));
+
+    const js =
+        \\globalThis.__resp_cov = "pending";
+        \\(async () => {
+        \\  // Empty constructor + default getters
+        \\  const r0 = new Response();
+        \\  if (r0.status !== 200 || r0.statusText !== "OK" || !r0.ok) return "r0";
+        \\  if (r0.url !== "" || r0.type !== "basic" || r0.redirected !== false) return "r0-meta";
+        \\  if (r0.bodyUsed !== false) return "r0-used";
+        \\  if (await r0.text() !== "") return "r0-text";
+        \\  if (r0.body !== null) return "r0-body";
+        \\
+        \\  // String body + object headers + 404 ok=false
+        \\  const r1 = new Response("hello", { status: 404, statusText: "Not Found", headers: { "X-A": "1" } });
+        \\  if (r1.ok !== false || r1.status !== 404 || r1.statusText !== "Not Found") return "r1-meta";
+        \\  if (r1.headers.get("x-a") !== "1") return "r1-hdr";
+        \\  if (await r1.text() !== "hello") return "r1-text";
+        \\  if (!r1.bodyUsed) return "r1-used";
+        \\  let cloneUsed = false;
+        \\  try { r1.clone(); } catch (_) { cloneUsed = true; }
+        \\  if (cloneUsed) return "r1-clone-unexpected";
+        \\
+        \\  // ArrayBuffer, Uint8Array, Blob, FormData, ReadableStream bodies
+        \\  const ab = new Uint8Array([65, 66, 67]).buffer;
+        \\  const rab = new Response(ab, { headers: [["X-T", "ab"], ["X-T", "2"]] });
+        \\  if (rab.headers.get("x-t") !== "ab, 2") return "rab-hdr";
+        \\  const gotAb = await rab.arrayBuffer();
+        \\  if (new Uint8Array(gotAb).join(",") !== "65,66,67") return "rab-bytes";
+        \\
+        \\  const ru8 = new Response(new Uint8Array([1, 2, 3, 4]), { headers: new Headers({ "x-u": "1" }) });
+        \\  if (ru8.headers.get("x-u") !== "1") return "ru8-hdr";
+        \\  const bs = await ru8.bytes();
+        \\  const bsView = new Uint8Array(bs);
+        \\  if (bsView.byteLength !== 4 || bsView[3] !== 4) return "ru8-bytes";
+        \\
+        \\  const rblob = new Response("blob-data", { headers: { "content-type": "text/plain" } });
+        \\  const bOut = await rblob.blob();
+        \\  if (await bOut.text() !== "blob-data") return "rblob";
+        \\
+        \\  const rfd = new Response("a=1&b=2", { headers: { "content-type": "application/x-www-form-urlencoded" } });
+        \\  const parsedFd = await rfd.formData();
+        \\  if (parsedFd.get("a") !== "1") return "rfd";
+        \\  const rfdBad = new Response("x", { headers: { "content-type": "text/plain" } });
+        \\  let fdBad = false;
+        \\  try { await rfdBad.formData(); } catch (_) { fdBad = true; }
+        \\  if (!fdBad) return "rfd-bad";
+        \\
+        \\  const rs = new ReadableStream({ start(c) { c.enqueue("s1"); c.close(); } });
+        \\  const rrs = new Response(rs);
+        \\  if (!(rrs.body instanceof ReadableStream)) return "rrs-body";
+        \\  if (rrs.bodyUsed) return "rrs-used";
+        \\
+        \\  // Clone both readable
+        \\  const rorig = new Response('{"a":1,"b":"ok"}', { status: 201, headers: { "content-type": "application/json" } });
+        \\  const rcl = rorig.clone();
+        \\  if (rcl.status !== 201 || rcl.headers.get("content-type") !== "application/json") return "rcl-meta";
+        \\  const j1 = await rorig.json();
+        \\  const j2 = await rcl.json();
+        \\  if (j1.a !== 1 || j2.b !== "ok") return "rcl-json";
+        \\
+        \\  // Bad JSON rejects
+        \\  let badJson = false;
+        \\  try { await new Response("{bad").json(); } catch (_) { badJson = true; }
+        \\  if (!badJson) return "bad-json";
+        \\
+        \\  // Response.json() + init + unserializable
+        \\  const rj = Response.json({ x: 42 }, { status: 201, statusText: "Created", headers: { "x-j": "1" } });
+        \\  if (rj.status !== 201 || rj.statusText !== "Created" || rj.headers.get("x-j") !== "1") return "rj-meta";
+        \\  if ((await rj.json()).x !== 42) return "rj-val";
+        \\  let badRj = false;
+        \\  try { Response.json(undefined); } catch (e) { badRj = e instanceof TypeError; }
+        \\  if (!badRj) return "bad-rj";
+        \\
+        \\  // Response.error()
+        \\  const re = Response.error();
+        \\  if (re.status !== 0 || re.type !== "error" || re.ok !== false) return "re";
+        \\
+        \\  // Response.redirect() all valid statuses + error cases
+        \\  for (const st of [301, 302, 303, 307, 308]) {
+        \\    const rr = Response.redirect("https://example.com/" + st, st);
+        \\    if (rr.status !== st || rr.headers.get("location") !== "https://example.com/" + st) return "rr-" + st;
+        \\  }
+        \\  let rMissing = false;
+        \\  try { Response.redirect(); } catch (e) { rMissing = e instanceof TypeError; }
+        \\  if (!rMissing) return "r-missing";
+        \\  let rBadType = false;
+        \\  try { Response.redirect(Symbol("x")); } catch (e) { rBadType = e instanceof TypeError; }
+        \\  if (!rBadType) return "r-bad-type";
+        \\
+        \\  // Response.file() error paths
+        \\  let rfNonStr = false;
+        \\  try { Response.file(123); } catch (e) { rfNonStr = e instanceof TypeError; }
+        \\  if (!rfNonStr) return "rf-nonstr";
+        \\  let rfMiss = false;
+        \\  try { Response.file("/tmp/__ff_nonexistent_file_xyz__.txt"); } catch (_) { rfMiss = true; }
+        \\  if (!rfMiss) return "rf-miss";
+        \\
+        \\  return "ok";
+        \\})().then(v => { globalThis.__resp_cov = v; }, e => { globalThis.__resp_cov = "ERR:" + e + "\n" + (e && e.stack); });
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<resp_cov>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    const rv = c.getPropertyStr(ctx, g, "__resp_cov");
+    defer c.freeValue(ctx, rv);
+    const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+    c.runGC(rt);
 }

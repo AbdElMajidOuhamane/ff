@@ -32,22 +32,39 @@ if (!fs.existsSync(path.join(wptRoot, "resources", "testharness.js"))) {
   process.exit(2);
 }
 
-function collectAnyJs(dir) {
+function collectAnyJs(targetPath) {
   const out = [];
-  if (!fs.existsSync(dir)) return out;
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) {
-      out.push(...collectAnyJs(full));
-    } else if (ent.isFile() && ent.name.endsWith(".any.js")) {
-      const head = fs.readFileSync(full, "utf8").slice(0, 1024);
-      // Skip tests explicitly restricted to Window-only (DOM/HTMLDocument/iframe)
-      const gMatch = /^\/\/\s*META:\s*global=(.+)$/m.exec(head);
-      if (gMatch) {
-        const globals = gMatch[1].split(",").map((s) => s.trim());
-        if (globals.length === 1 && globals[0] === "window") continue;
+  if (fs.existsSync(targetPath)) {
+    const st = fs.statSync(targetPath);
+    if (st.isFile()) {
+      if (targetPath.endsWith(".any.js")) out.push(targetPath);
+      return out;
+    }
+    for (const ent of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      const full = path.join(targetPath, ent.name);
+      if (ent.isDirectory()) {
+        out.push(...collectAnyJs(full));
+      } else if (ent.isFile() && ent.name.endsWith(".any.js")) {
+        const head = fs.readFileSync(full, "utf8").slice(0, 1024);
+        // Skip tests explicitly restricted to Window-only (DOM/HTMLDocument/iframe)
+        const gMatch = /^\/\/\s*META:\s*global=(.+)$/m.exec(head);
+        if (gMatch) {
+          const globals = gMatch[1].split(",").map((s) => s.trim());
+          if (globals.length === 1 && globals[0] === "window") continue;
+        }
+        out.push(full);
       }
-      out.push(full);
+    }
+    return out.sort();
+  }
+  // Support file-prefix suites like "streams/queuing-strategies" matching queuing-strategies.any.js
+  const parentDir = path.dirname(targetPath);
+  const basePrefix = path.basename(targetPath);
+  if (fs.existsSync(parentDir) && fs.statSync(parentDir).isDirectory()) {
+    for (const ent of fs.readdirSync(parentDir, { withFileTypes: true })) {
+      if (ent.isFile() && ent.name.startsWith(basePrefix) && ent.name.endsWith(".any.js")) {
+        out.push(path.join(parentDir, ent.name));
+      }
     }
   }
   return out.sort();
