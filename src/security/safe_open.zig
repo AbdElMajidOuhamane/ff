@@ -137,6 +137,20 @@ fn openPinnedImpl(canon_path: []const u8, leaf_flags: std.posix.O, mode: std.pos
 
 /// Walk `canon_path` (must be an absolute canonical path starting with `/`)
 /// component-by-component using `O_NOFOLLOW` at every hop.
+/// Open `canon_path` (must already be canonicalized) read-only without blocking on FIFOs
+/// or following symlinks, and verify the opened descriptor is a regular file.
+pub fn openPinnedReadNonBlocking(canon_path: []const u8) !std.posix.fd_t {
+    const fd = try openPinnedImpl(
+        canon_path,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+        0,
+    );
+    errdefer closeFd(fd);
+    if (!isFdRegularFile(fd)) return error.NotDir;
+    return fd;
+}
+
+/// Open `canon_path` (must already be canonicalized) read-only via pinned walk.
 pub fn openPinnedRead(canon_path: []const u8) !std.posix.fd_t {
     return openPinnedImpl(canon_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
 }

@@ -290,7 +290,7 @@ try {
 } finally {
   fs.rm(base, true);
   fs.rm(secret);
-  fs.rm(outside);
+  try { fs.rm(outside); } catch {}
 }
 
 done("permissions");

@@ -141,7 +141,8 @@ fn isRuntimeFlag(arg: []const u8) bool {
         std.mem.startsWith(u8, arg, "--max-log-bytes=") or
         std.mem.eql(u8, arg, "--max-connections") or
         std.mem.startsWith(u8, arg, "--max-connections=") or
-        std.mem.eql(u8, arg, "--simple-sandbox");
+        std.mem.eql(u8, arg, "--simple-sandbox") or
+        std.mem.eql(u8, arg, "--sandbox-child");
 }
 
 fn skipRuntimeFlag(arg: []const u8, it: *std.process.Args.Iterator) void {
@@ -456,7 +457,9 @@ fn run(init: std.process.Init) !void {
             const size = buf.len;
 
             if (std.mem.endsWith(u8, first_arg, ".ffbc")) {
-                permissions.setEntryDir(std.fs.path.dirname(first_arg) orelse ".");
+                if (!limits.get().sandbox_child) {
+                    permissions.setEntryDir(std.fs.path.dirname(first_arg) orelse ".");
+                }
                 if (!runtime.evalBytecode(buf[0..size])) microtasks.had_error = true;
                 runAndExit(runtime);
             } else {

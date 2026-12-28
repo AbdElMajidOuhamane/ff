@@ -710,7 +710,7 @@ pub const Runtime = struct {
     // script parsing fails — import/export cannot parse as a script. The cost
     // is one extra parse for modules, zero for scripts, and only at startup.
     pub fn evalModule(self: *Runtime, source: []const u8, filename: [:0]const u8) bool {
-        if (!std.mem.startsWith(u8, filename, "<")) {
+        if (!std.mem.startsWith(u8, filename, "<") and !limits.get().sandbox_child) {
             perm.setEntryDir(std.fs.path.dirname(filename) orelse ".");
         }
         var stripped_heap: ?[:0]u8 = null;

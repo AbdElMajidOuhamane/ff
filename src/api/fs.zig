@@ -26,11 +26,11 @@ fn jsPathArg(ctx: ?*c.Context, argc: c_int, argv: [*c]const c.Value, index: c_in
     defer c.freeCString(ctx, str_ptr);
 
     if (std.mem.indexOfScalar(u8, str_ptr[0..str_len], 0) != null) {
-        throwErr(ctx, "path contains a NUL byte");
+        _ = throwErr(ctx, "path contains a NUL byte");
         return null;
     }
     if (str_len >= buf.len) {
-        throwErr(ctx, "path too long");
+        _ = throwErr(ctx, "path too long");
         return null;
     }
 
@@ -38,9 +38,12 @@ fn jsPathArg(ctx: ?*c.Context, argc: c_int, argv: [*c]const c.Value, index: c_in
     return buf[0..str_len];
 }
 
-fn throwErr(ctx: ?*c.Context, msg: []const u8) void {
+fn throwErr(ctx: ?*c.Context, msg: []const u8) c.Value {
+    const err = c.newError(ctx);
+    if (c.isException(err) != 0) return c.JS_EXCEPTION;
     const msg_val = c.newStringLen(ctx, msg.ptr, msg.len);
-    _ = c.throw(ctx, msg_val);
+    _ = c.setPropertyStr(ctx, err, "message", msg_val);
+    return c.throw(ctx, err);
 }
 
 fn jsBoolArg(ctx: ?*c.Context, argc: c_int, argv: [*c]const c.Value, index: c_int) bool {
@@ -57,15 +60,13 @@ fn readFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
     const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
         if (perm.global().checkPath(.read, path) == .denied)
             return deny.throw(ctx, "fs.readFile", .read, path);
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     if (perm.global().checkPath(.read, canon) == .denied)
         return deny.throw(ctx, "fs.readFile", .read, canon);
 
     const content = safe_open.readFileCanon(gpa, canon, MAX_READ) catch |err| {
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     defer gpa.free(content);
 
@@ -74,7 +75,7 @@ fn readFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
     // fs.readFile(path, "buffer" | "binary") -> ArrayBuffer (PNG fix)
     if (argc >= 2 and c.isString(argv[1]) != 0) {
         var mode_len: usize = 0;
-        const mode_ptr = c.toCStringLen(ctx, &mode_len, argv[1]) orelse return c.JS_UNDEFINED;
+        const mode_ptr = c.toCStringLen(ctx, &mode_len, argv[1]) orelse return argFail(ctx);
         defer c.freeCString(ctx, mode_ptr);
         const mode = mode_ptr[0..mode_len];
         if (std.mem.eql(u8, mode, "buffer") or std.mem.eql(u8, mode, "binary")) {
@@ -97,29 +98,26 @@ fn writeFileCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c
     if (argc < 2) return c.JS_UNDEFINED;
     const data_val = argv[1];
     var str_len: usize = 0;
-    const str_ptr = c.toCStringLen(ctx, &str_len, data_val) orelse return c.JS_UNDEFINED;
+    const str_ptr = c.toCStringLen(ctx, &str_len, data_val) orelse return argFail(ctx);
     defer c.freeCString(ctx, str_ptr);
     // Do not silently truncate. The old `@min(str_len, MAX_READ)` wrote a
     // shorter file and reported success — data corruption for any caller
     // (a dump, a migration) that happened to exceed 10 MiB.
     if (str_len > MAX_READ) {
-        throwErr(ctx, "fs.writeFile: data exceeds the 10 MiB limit (nothing written)");
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, "fs.writeFile: data exceeds the 10 MiB limit (nothing written)");
     }
 
     // Re-canonicalize and re-check after toCStringLen so a toString() hook
     // calling process.chdir() or permissions.revoke() cannot escape scope.
     var canon_buf: [MAX_PATH]u8 = undefined;
     const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     if (perm.global().checkPath(.write, canon) == .denied)
         return deny.throw(ctx, "fs.writeFile", .write, canon);
 
     safe_open.writeFileCanon(canon, str_ptr[0..str_len]) catch |err| {
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     return c.JS_UNDEFINED;
 }
@@ -150,15 +148,14 @@ fn mkdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
     const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
         if (perm.global().checkPath(.write, path) == .denied)
             return deny.throw(ctx, "fs.mkdir", .write, path);
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     if (perm.global().checkPath(.write, canon) == .denied)
         return deny.throw(ctx, "fs.mkdir", .write, canon);
 
     const recursive = jsBoolArg(ctx, argc, argv, 1);
     safe_open.mkdirCanon(canon, recursive) catch |err| {
-        throwErr(ctx, @errorName(err));
+        return throwErr(ctx, @errorName(err));
     };
     return c.JS_UNDEFINED;
 }
@@ -172,15 +169,14 @@ fn rmCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
     const canon = perm.canonicalizeInputNoFollowLeaf(path, &canon_buf) catch |err| {
         if (perm.global().checkPath(.write, path) == .denied)
             return deny.throw(ctx, "fs.rm", .write, path);
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     if (perm.global().checkPathCanon(.write, canon) == .denied)
         return deny.throw(ctx, "fs.rm", .write, canon);
 
     const recursive = jsBoolArg(ctx, argc, argv, 1);
     safe_open.rmCanon(canon, recursive) catch |err| {
-        throwErr(ctx, @errorName(err));
+        return throwErr(ctx, @errorName(err));
     };
     return c.JS_UNDEFINED;
 }
@@ -195,15 +191,13 @@ fn readdirCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
     const canon = perm.canonicalizeInput(path, &canon_buf) catch |err| {
         if (perm.global().checkPath(.read, path) == .denied)
             return deny.throw(ctx, "fs.readdir", .read, path);
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     if (perm.global().checkPath(.read, canon) == .denied)
         return deny.throw(ctx, "fs.readdir", .read, canon);
 
     const names = safe_open.readdirCanon(gpa, canon) catch |err| {
-        throwErr(ctx, @errorName(err));
-        return c.JS_UNDEFINED;
+        return throwErr(ctx, @errorName(err));
     };
     defer {
         for (names) |n| gpa.free(n);

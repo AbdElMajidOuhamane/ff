@@ -75,9 +75,9 @@ pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 
 pub const MAX_BPF_INSNS: usize = 64;
 
-fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[25]u32 {
+fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[]const u32 {
     return switch (arch) {
-        .aarch64 => .{
+        .aarch64 => &.{
             425, // io_uring_setup
             427, // io_uring_register
             221, // execve
@@ -103,8 +103,9 @@ fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[25]u32 {
             41, // pivot_root
             51, // chroot
             294, // kexec_file_load
+            142, // reboot
         },
-        .x86_64 => .{
+        .x86_64 => &.{
             425, // io_uring_setup
             427, // io_uring_register
             59, // execve
@@ -130,6 +131,9 @@ fn blockedSyscallsForArch(comptime arch: std.Target.Cpu.Arch) ?[25]u32 {
             155, // pivot_root
             161, // chroot
             320, // kexec_file_load
+            169, // reboot
+            57, // fork
+            58, // vfork
         },
         else => null,
     };
@@ -162,7 +166,7 @@ pub fn buildSeccompProgram(
     out: *[MAX_BPF_INSNS]SockFilter,
 ) SandboxError!usize {
     const expected_arch = auditArchFor(arch) orelse return error.SandboxUnsupportedArch;
-    const blocked = blockedSyscallsForArch(arch) orelse return error.SandboxUnsupportedArch;
+    const blocked = comptime blockedSyscallsForArch(arch) orelse return error.SandboxUnsupportedArch;
     const clone_nr = cloneSyscallFor(arch) orelse return error.SandboxUnsupportedArch;
     const m = blocked.len;
     // Layout:
@@ -365,10 +369,10 @@ fn addLandlockPath(ruleset_fd: i32, path: []const u8, dir_access: u64, file_acce
     const path_z: [*:0]const u8 = @ptrCast(path_buf[0..path.len :0]);
 
     var is_dir = true;
-    var fd_rc = std.os.linux.open(path_z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    var fd_rc = std.os.linux.open(path_z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
     if (std.os.linux.errno(fd_rc) != .SUCCESS) {
         is_dir = false;
-        fd_rc = std.os.linux.open(path_z, .{ .PATH = true, .CLOEXEC = true }, 0);
+        fd_rc = std.os.linux.open(path_z, .{ .PATH = true, .CLOEXEC = true, .NOFOLLOW = true }, 0);
         if (std.os.linux.errno(fd_rc) != .SUCCESS) return;
     }
     const fd: i32 = @intCast(fd_rc);
@@ -583,6 +587,7 @@ test "seccomp BPF filter blocks io_uring_setup/register and execve but allows io
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 41)); // pivot_root
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 51)); // chroot
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 294)); // kexec_file_load
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, 142)); // reboot
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_ENOSYS, evalSeccompBpf(arm, AUDIT_ARCH_AARCH64, SYS_CLONE3)); // clone3 fallback
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpfWithArg0(arm, AUDIT_ARCH_AARCH64, 220, 0x003D_0F00)); // normal thread clone
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpfWithArg0(arm, AUDIT_ARCH_AARCH64, 220, 0x1000_0000)); // CLONE_NEWUSER
@@ -622,6 +627,9 @@ test "seccomp BPF filter blocks io_uring_setup/register and execve but allows io
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 155)); // pivot_root
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 161)); // chroot
     try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 320)); // kexec_file_load
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 169)); // reboot
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 57)); // fork
+    try std.testing.expectEqual(SECCOMP_RET_ERRNO_EPERM, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 58)); // vfork
     try std.testing.expectEqual(SECCOMP_RET_ALLOW, evalSeccompBpf(x64, AUDIT_ARCH_X86_64, 0)); // read
     try std.testing.expectEqual(SECCOMP_RET_KILL_PROCESS, evalSeccompBpf(x64, AUDIT_ARCH_AARCH64, 0)); // wrong arch
 }

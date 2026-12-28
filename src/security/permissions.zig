@@ -8,6 +8,7 @@
 //!   .scoped         -> stack buffers only; overflow = deny (fail closed)
 
 const std = @import("std");
+const safe_open = @import("safe_open.zig");
 
 const gpa = std.heap.page_allocator;
 pub const max_path = std.fs.max_path_bytes;
@@ -16,7 +17,7 @@ const Io = std.Io;
 pub const Kind = enum { read, write, net, env, run, ffi };
 pub const Decision = enum { allowed, denied };
 
-const PathScope = struct { path: []const u8 };
+pub const PathScope = struct { path: []const u8 };
 pub const NetScope = struct { host: []const u8, port: ?u16 = null, wildcard: bool = false };
 const NameScope = struct { name: []const u8 };
 
@@ -77,7 +78,7 @@ pub const Config = struct {
         }
     }
 
-    fn netScopeMatches(scope: NetScope, host: []const u8, port: u16) bool {
+    pub fn netScopeMatches(scope: NetScope, host: []const u8, port: u16) bool {
         if (scope.wildcard and scope.host.len == 0) return true;
         if (scope.port) |p| {
             if (p != port) return false;
@@ -372,8 +373,19 @@ pub const Config = struct {
         var ffi = false;
         var deny_private_net = false;
 
-        for (args) |arg| {
+        var is_sandbox_child = false;
+        var arg_idx: usize = 0;
+        while (arg_idx < args.len) : (arg_idx += 1) {
+            const arg = args[arg_idx];
             if (std.mem.eql(u8, arg, "--")) break;
+            if (isRuntimeFlagWithValue(arg)) {
+                if (arg_idx + 1 < args.len) arg_idx += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--sandbox-child")) {
+                is_sandbox_child = true;
+                continue;
+            }
             if (std.mem.eql(u8, arg, "--allow-all")) {
                 all = true;
                 continue;
@@ -465,12 +477,28 @@ pub const Config = struct {
                 switch (kind) {
                     .read, .write => {
                         var path_buf: [max_path]u8 = undefined;
-                        const canon = canonicalizeInput(item, &path_buf) catch return error.InvalidScope;
-                        const stored = try alloc.dupe(u8, canon);
-                        if (kind == .read) {
-                            try read_list.append(alloc, .{ .path = stored });
+                        if (is_sandbox_child) {
+                            if (item.len == 0 or item[0] != '/') return error.InvalidScope;
+                            if (safe_open.verifyPathNoSymlinks(item)) |_| {} else |err| switch (err) {
+                                error.FileNotFound => {},
+                                else => return error.InvalidScope,
+                            }
+                            const canon = canonicalizeInput(item, &path_buf) catch return error.InvalidScope;
+                            if (!std.mem.eql(u8, canon, item)) return error.InvalidScope;
+                            const stored = try alloc.dupe(u8, canon);
+                            if (kind == .read) {
+                                try read_list.append(alloc, .{ .path = stored });
+                            } else {
+                                try write_list.append(alloc, .{ .path = stored });
+                            }
                         } else {
-                            try write_list.append(alloc, .{ .path = stored });
+                            const canon = canonicalizeInput(item, &path_buf) catch return error.InvalidScope;
+                            const stored = try alloc.dupe(u8, canon);
+                            if (kind == .read) {
+                                try read_list.append(alloc, .{ .path = stored });
+                            } else {
+                                try write_list.append(alloc, .{ .path = stored });
+                            }
                         }
                     },
                     .net => try net_list.append(alloc, try parseNetScope(alloc, item)),
@@ -922,7 +950,7 @@ fn lowerInto(input: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
-fn parseNetScope(alloc: std.mem.Allocator, raw: []const u8) !NetScope {
+pub fn parseNetScope(alloc: std.mem.Allocator, raw: []const u8) !NetScope {
     if (raw.len == 0 or raw.len > 255) return error.InvalidScope;
     if (std.mem.indexOfScalar(u8, raw, 0) != null) return error.InvalidScope;
 
@@ -967,17 +995,30 @@ fn parseNetScope(alloc: std.mem.Allocator, raw: []const u8) !NetScope {
     return .{ .host = stored, .port = port, .wildcard = wildcard };
 }
 
+fn isIpv4Mapped(b: [16]u8) bool {
+    if (b[10] != 0xFF or b[11] != 0xFF) return false;
+    for (b[0..10]) |byte| {
+        if (byte != 0) return false;
+    }
+    return true;
+}
+
 fn formatIpOnly(addr: std.Io.net.IpAddress, out: *[64]u8) []const u8 {
     return switch (addr) {
         .ip4 => |ip4| std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{
             ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
         }) catch "",
-        .ip6 => |ip6| std.fmt.bufPrint(out, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{
-            ip6.bytes[0],  ip6.bytes[1],  ip6.bytes[2],  ip6.bytes[3],
-            ip6.bytes[4],  ip6.bytes[5],  ip6.bytes[6],  ip6.bytes[7],
-            ip6.bytes[8],  ip6.bytes[9],  ip6.bytes[10], ip6.bytes[11],
-            ip6.bytes[12], ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
-        }) catch "",
+        .ip6 => |ip6| if (isIpv4Mapped(ip6.bytes))
+            std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{
+                ip6.bytes[12], ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
+            }) catch ""
+        else
+            std.fmt.bufPrint(out, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{
+                ip6.bytes[0],  ip6.bytes[1],  ip6.bytes[2],  ip6.bytes[3],
+                ip6.bytes[4],  ip6.bytes[5],  ip6.bytes[6],  ip6.bytes[7],
+                ip6.bytes[8],  ip6.bytes[9],  ip6.bytes[10], ip6.bytes[11],
+                ip6.bytes[12], ip6.bytes[13], ip6.bytes[14], ip6.bytes[15],
+            }) catch "",
     };
 }
 
@@ -1038,6 +1079,9 @@ pub fn canonicalizeHost(host_in: []const u8, out: []u8) []const u8 {
     }
     if (std.Io.net.IpAddress.parseIp6(h, 0)) |ip6| {
         const b = ip6.ip6.bytes;
+        if (isIpv4Mapped(b)) {
+            return std.fmt.bufPrint(out, "{d}.{d}.{d}.{d}", .{ b[12], b[13], b[14], b[15] }) catch "";
+        }
         return std.fmt.bufPrint(out, "{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}:{x:0>2}{x:0>2}", .{
             b[0],  b[1],  b[2],  b[3],
             b[4],  b[5],  b[6],  b[7],
@@ -1205,6 +1249,7 @@ pub fn isPrivateIpv4(b: [4]u8) bool {
     if (b[0] == 172 and (b[1] & 0xF0) == 16) return true; // 172.16.0.0/12 (RFC1918)
     if (b[0] == 192 and b[1] == 0 and b[2] == 0) return true; // 192.0.0.0/24 (IETF protocol)
     if (b[0] == 192 and b[1] == 0 and b[2] == 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+    if (b[0] == 192 and b[1] == 88 and b[2] == 99) return true; // 192.88.99.0/24 (6to4 relay anycast)
     if (b[0] == 192 and b[1] == 168) return true; // 192.168.0.0/16 (RFC1918)
     if (b[0] == 198 and (b[1] & 0xFE) == 18) return true; // 198.18.0.0/15 (benchmark)
     if (b[0] == 198 and b[1] == 51 and b[2] == 100) return true; // 198.51.100.0/24 (TEST-NET-2)
@@ -1230,7 +1275,19 @@ pub fn isPrivateIpv6(b: [16]u8) bool {
     }
     if ((b[0] & 0xFE) == 0xFC) return true; // fc00::/7 (ULA)
     if (b[0] == 0xFE and (b[1] & 0xC0) == 0x80) return true; // fe80::/10 (link-local)
+    if (b[0] == 0xFE and (b[1] & 0xC0) == 0xC0) return true; // fec0::/10 (deprecated site-local)
     if (b[0] == 0xFF) return true; // ff00::/8 (multicast)
+    // ::ffff:0:0:0/96 (SIIT IPv4-translated IPv6)
+    if (b[8] == 0xFF and b[9] == 0xFF and b[10] == 0 and b[11] == 0) {
+        var prefix_8_zero = true;
+        for (b[0..8]) |byte| {
+            if (byte != 0) {
+                prefix_8_zero = false;
+                break;
+            }
+        }
+        if (prefix_8_zero) return isPrivateIpv4(b[12..16].*);
+    }
     // 100::/64 (discard-only)
     if (b[0] == 0x01 and b[1] == 0x00 and b[2] == 0 and b[3] == 0 and b[4] == 0 and b[5] == 0 and b[6] == 0 and b[7] == 0) return true;
     // 2001:db8::/32 (documentation)
@@ -1563,4 +1620,22 @@ test "Config.isAllowed and Config.revoke across all categories" {
     try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "run", "--allow-net", "app.js", "--allow-all" }));
     try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "--max-heap", "64MB", "app.js", "--allow-all" }));
     try std.testing.expectEqual(@as(usize, 2), runtimeArgsEnd(&.{ "ff", "--allow-read", "--", "--allow-all" }));
+
+    // IPv4-mapped IPv6 unwraps to IPv4 for --deny-net and checkResolvedIp
+    const v4_deny_cfg = try Config.parse(arena.allocator(), &.{ "--allow-net", "--deny-net=127.0.0.1" });
+    try std.testing.expectEqual(Decision.denied, v4_deny_cfg.checkNet("::ffff:127.0.0.1", 8080));
+    try std.testing.expectEqual(Decision.denied, v4_deny_cfg.checkNet("[::ffff:127.0.0.1]", 8080));
+    try std.testing.expectEqual(Decision.denied, v4_deny_cfg.checkResolvedIp(try std.Io.net.IpAddress.parse("::ffff:127.0.0.1", 8080)));
+    try std.testing.expectEqual(Decision.allowed, v4_deny_cfg.checkNet("::ffff:93.184.216.34", 443));
+
+    // Additional private/special-use IP ranges
+    try std.testing.expect(isPrivateIpv4(.{ 192, 88, 99, 1 }));
+    try std.testing.expect(isPrivateIpv6(.{ 0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 })); // fec0::1
+    try std.testing.expect(isPrivateIpv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 127, 0, 0, 1 })); // ::ffff:0:127.0.0.1
+    try std.testing.expect(!isPrivateIpv6(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 93, 184, 216, 34 }));
+
+    // -e / --eval payloads are never parsed as permission flags
+    const eval_cfg = try Config.parse(arena.allocator(), &.{ "-e", "--allow-all" });
+    try std.testing.expectEqual(Decision.denied, eval_cfg.checkNet("example.com", 80));
+    try std.testing.expect(!eval_cfg.isAllowed(.read));
 }
