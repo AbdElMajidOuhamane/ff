@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const xev = @import("xev");
 const c = @import("../c.zig").c;
 const microtasks = @import("./microtasks.zig");
@@ -63,7 +64,27 @@ pub const TimerManager = struct {
         for (&tm.timers) |*t| t.* = xev.Timer.init() catch unreachable;
         for (0..MAX_TIMERS) |i| tm.next_free[i] = @intCast(i + 1);
         tm.next_free[MAX_TIMERS - 1] = MAX_TIMERS;
+        tm.checkInvariants();
         return tm;
+    }
+
+    pub fn checkInvariants(self: *const TimerManager) void {
+        if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+        var seen: [MAX_TIMERS]bool = @splat(false);
+        var free_count: usize = 0;
+        var cur: u8 = self.free_head;
+        for (0..MAX_TIMERS + 1) |_| {
+            if (cur == MAX_TIMERS) break;
+            std.debug.assert(cur < MAX_TIMERS);
+            std.debug.assert(!seen[cur]);
+            std.debug.assert(!self.isActive(cur));
+            std.debug.assert(!self.isScheduled(cur));
+            seen[cur] = true;
+            free_count += 1;
+            cur = self.next_free[cur];
+        } else unreachable;
+        const active_count: usize = @as(usize, @intCast(@popCount(self.active_bits[0]) + @popCount(self.active_bits[1])));
+        std.debug.assert(free_count + active_count <= MAX_TIMERS);
     }
 
     inline fn isActive(self: *const TimerManager, idx: u8) bool {
@@ -76,7 +97,7 @@ pub const TimerManager = struct {
         bitOp(&self.active_bits, idx, false);
     }
     pub inline fn isReferenced(self: *const TimerManager, idx: u8) bool {
-        return bitGet(&self.ref_bits, idx);
+        return self.isActive(idx) and bitGet(&self.ref_bits, idx);
     }
     inline fn isScheduled(self: *const TimerManager, idx: u8) bool {
         return bitGet(&self.sched_bits, idx);
@@ -112,15 +133,21 @@ pub const TimerManager = struct {
         return @as(usize, @intCast(@popCount(unref0) + @popCount(unref1)));
     }
 
+    pub fn activeCount(self: *const TimerManager) usize {
+        return @as(usize, @intCast(@popCount(self.active_bits[0]) + @popCount(self.active_bits[1])));
+    }
+
     fn popFree(self: *TimerManager) ?u8 {
         const head = self.free_head;
         if (head == MAX_TIMERS) return null;
         self.free_head = self.next_free[head];
+        self.checkInvariants();
         return head;
     }
     fn pushFree(self: *TimerManager, i: u8) void {
         self.next_free[i] = self.free_head;
         self.free_head = i;
+        self.checkInvariants();
     }
     fn indexOfCompletion(self: *const TimerManager, cpl: *const xev.Completion) usize {
         return (@intFromPtr(cpl) - @intFromPtr(&self.completion[0])) / @sizeOf(xev.Completion);
@@ -141,6 +168,7 @@ pub const TimerManager = struct {
     fn allocSlot(self: *TimerManager, ctx: *c.Context, callback: c.Value, args: []const c.Value) !u8 {
         const idx = self.popFree() orelse return error.NoSlotsAvailable;
         self.gen[idx] +%= 1;
+        if (self.gen[idx] == 0) self.gen[idx] = 1;
         self.setActive(idx);
         bitOp(&self.ref_bits, idx, true); // referenced by default (Node parity)
         bitOp(&self.zombie_bits, idx, false); // reset: stale marks must not leak across lifecycles

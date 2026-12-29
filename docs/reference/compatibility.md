@@ -16,7 +16,7 @@ Every global in `Object.getOwnPropertyNames(globalThis)`:
 
 **Web standard:** `fetch` · `Request` · `Response` · `Headers` · `ReadableStream` · `WritableStream` · `TransformStream` · `CountQueuingStrategy` · `ByteLengthQueuingStrategy` · `AbortController` · `AbortSignal` · `structuredClone` · `URL` · `URLSearchParams` · `URLPattern` · `Blob` · `File` · `FormData` · `TextEncoder` · `TextDecoder` · `TextEncoderStream` · `TextDecoderStream` · `CompressionStream` · `DecompressionStream` · `WebSocket` · `Event` · `CustomEvent` · `ErrorEvent` · `MessageEvent` · `CloseEvent` · `PromiseRejectionEvent` · `EventTarget` · `DOMException` · `setTimeout` · `setInterval` · `clearTimeout` · `clearInterval` · `crypto` (`randomUUID`, `getRandomValues`, `subtle.digest`, `subtle.importKey`, `subtle.sign`, `subtle.verify`, `subtle.exportKey`, `bcrypt.hash`, `bcrypt.verify`) · `btoa` · `atob` · `performance` · `queueMicrotask` · `navigator` · `reportError`
 
-**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `fs` · `process` · `child_process` · `Database` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`) · `permissions` · `console`
+**Fairyfly:** `http` · `Router` · `tcp` · `udp` · `dns` · `fs` · `process` · `child_process` · `Database` · `KV` · `Queue` · `pubsub` · `BroadcastChannel` · `TOML` · `CSV` · `CircuitBreaker` · `retry` · `sql` · `SQL` · `redis` · `Redis` · `jwt` · `S3Client` · `Schema` · `validate` · `cookies` · `Cache` · `RateLimiter` · `log` · `Logger` · `escapeHtml` · `Worker` · `ffi` · `ff` (`ff.cron`, `ff.embed`) · `permissions` · `console`
 
 **Engine (QuickJS-ng):** `Promise` · `Map`/`Set`/`WeakMap`/`WeakSet` ·
 `Proxy` · `Reflect` · `Symbol` · `Iterator` · `Atomics` ·
@@ -38,7 +38,7 @@ Node and Bun run with the process's full authority. Fairyfly is
 | Child processes | always | `--allow-run=<program>` |
 | Native addons / FFI | always | `--allow-ffi` |
 
-The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading (`import`, `new Worker(path)`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/concepts/permissions).
+The escape hatch is `--allow-all`, and active permissions can be narrowed or dropped one-way at runtime via `permissions.revoke(...)`. Program loading inside the entry script's directory (`import`, `new Worker(path)` — still subject to `--deny-read`, and requiring `--allow-read` outside `entry_dir`), `process.argv`, `cwd`, `exit`, `pid`, `platform`, `arch`, `on`, `once`, `off`, `removeListener`, `stdout`, `stdin`, `memoryUsage`, `stats`, self-`kill`, and CLI commands (`ff imprint`, `ff fmt`, `ff upgrade`, `ff compile`) are not gated. Full model: [Permissions](/docs/explanation/permissions).
 
 ## Missing vs Node
 
@@ -56,7 +56,7 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `path` / `os` / `util` / `events` | absent | string ops, `URL`, arrays |
 | `stream` | absent | arrays, `Response.text()`, `ReadableStream` |
 | `child_process` | partial | `spawn` / `exec` / `execSync` — no streams, stdin, or fork |
-| `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/guides/tls)), `tcp.connect`, `udp.socket` |
+| `net` / `tls` / `http` modules | absent | globals `http.serve` (+ [TLS](/docs/how-to/tls)), `tcp.connect`, `udp.socket` |
 | `worker_threads` | absent | global `Worker` |
 | `zlib` | partial | `CompressionStream` / `DecompressionStream` (`gzip`, `deflate`, `deflate-raw`, plus `zstd` decompression); use `ffi` for raw zlib bindings |
 | `fs.promises` | absent | `fs.readFileAsync()` and friends |
@@ -72,8 +72,10 @@ The escape hatch is `--allow-all`, and active permissions can be narrowed or dro
 | `window`, `document`, DOM | absent | backend runtime |
 | `addEventListener` | partial | Present on `EventTarget` and `AbortSignal`; use `on…` properties on `WebSocket` / `Worker` (`ws.onmessage = …`) |
 | `localStorage` / `sessionStorage` | absent | `fs` or SQLite |
-| `ReadableStream` | **present** | WHATWG stream support (`getReader`, `locked`, `cancel`, `pull` callback on demand, `controller.enqueue`/`close`/`error`/`desiredSize`). HTTP/1.1 chunked response streaming slices payloads larger than `16352` bytes (~16 KB); HTTP/2 returns `501` for stream bodies |
+| `ReadableStream` | **present** | WHATWG stream support (`getReader`, BYOB byte streams, `ReadableStream.from()`, `locked`, `cancel`, `pull`, `controller.enqueue`/`close`/`error`/`desiredSize`). Streams over HTTP/1.1 and HTTP/2 (nghttp2 `DATA` frames) |
 | `WritableStream` | **present** | `WritableStream`, `TransformStream`, `CountQueuingStrategy`, `ByteLengthQueuingStrategy` |
+| `MessageChannel` / `MessagePort` | **present** | Same-thread entangled ports with structured clone and ArrayBuffer/MessagePort transfer |
+| WebCrypto `SubtleCrypto` | **present** | Digest, HMAC, AES-CBC/CTR/GCM/KW, RSA-OAEP/PKCS1/PSS, ECDSA/ECDH (P-256/384/521), Ed25519/X25519, HKDF, PBKDF2, key wrap/unwrap |
 | `TextEncoder#encodeInto` | **present** | `enc.encodeInto(source, destination)` |
 | `EventSource` (SSE) | absent | raw `http.serve` with `content-type: text/event-stream` |
 | `structuredClone` | **present** | |
@@ -94,9 +96,8 @@ These are the ones that bite during a port:
 | `process.env` | Filtered snapshot — only `--allow-env` names are present |
 | `process.chdir` | Needs `read` on the target; outside the scope it throws `PermissionDenied` |
 | `fetch` rejection | Ordinary failures reject with a **string** (`"Network error"`); initial permission denial is an `Error`; redirect-hop denial is a string |
-| `btoa` | Non-Latin-1 input does **not** throw — it UTF-8-encodes first (`btoa("😀")` → `"8J+YgA=="`) |
-| `atob` | Throws `TypeError: atob: invalid base64 input` |
-| `Headers.size` / `FormData.size` | **Methods** — `h.size()`, not `h.size` (`URLSearchParams.size` is a getter property) |
+| `btoa` / `atob` | Standard WHATWG behavior. `btoa` throws `DOMException` `InvalidCharacterError` for code points above `U+00FF` (encode UTF-8 with `TextEncoder` first); `atob` uses forgiving Base64 and rejects invalid input with `InvalidCharacterError` |
+| `Headers.size` / `FormData.size` | **Getter properties** — use `h.size` and `form.size`, matching `URLSearchParams.size`; calling them as functions throws |
 | `Headers.getAll(name)` | Non-standard; returns `string[]` |
 | `TextDecoder` | Supports UTF-8, UTF-16LE/BE, single-byte encodings, GBK/GB18030, ISO-2022-JP, `x-user-defined`, `fatal`, and `ignoreBOM` |
 | `performance.now()` | Origin is the **first call**, not navigation/start |
@@ -106,10 +107,10 @@ These are the ones that bite during a port:
 | `WebSocket` | Single `on…` handler per event; no `addEventListener` |
 | Worker files | Evaluated as **classic scripts** — `import`/`export` throws |
 | `child_process` | No streams/events — use `wait()` + captured `stdout`/`stderr`; children are not killed on exit |
-| Stream binary chunk borrow | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (> `16352` bytes) are sliced zero-copy across consecutive HTTP chunk writes by borrowing the backing memory rather than copying/transferring. In-place mutations made to the buffer mid-stream are reflected in subsequent slices. |
-| HTTP/2 stream body | Stream response bodies over HTTP/2 return `501 Not Implemented` (HTTP/1.1 chunked streaming is fully supported). |
+| Stream binary chunk ownership | Oversized `Uint8Array` / `ArrayBuffer` stream chunks (`> 16352` bytes, up to 10 MiB) copy their remaining suffix into owned runtime memory, so detaching or mutating the JS buffer mid-stream cannot corrupt pending HTTP slices. |
+| HTTP/2 stream body | Supported via nghttp2 deferred data providers (10 MB cap/stream). |
 | `EventTarget` | Fully functional standalone class, but dispatch invokes listeners on the target only — no capture/bubble tree propagation. Listener exceptions are swallowed. |
-| `URLPattern` | Pathname matcher built on the radix `Router` (`:param`, `*`); it is **not** the full WHATWG URLPattern (no hostname/search/hash patterns or regex groups). |
+| `URLPattern` | WinterTC pattern compiler + bounded matcher supporting all 8 URL components, `:param`, `:param(regex)`, `*`, `{...}?`, `baseURL`, and `URLPatternInit`. |
 | `JSON` | Native `parse`/`stringify` when no `reviver`/`replacer`/`space` is passed: 512-level nesting, 1,000,000-element containers, 64 MiB `stringify` output. Other calls delegate to QuickJS. |
 | `Uint8Array` helpers | Non-standard `fromBase64`, `fromHex`, `concat`, `toBase64`, `toHex`, `indexOfBytes` installed on `Uint8Array` only. |
 | `navigator` / `reportError` | Minimal: `navigator.userAgent` (`"fairyfly/<version>"`); `reportError(value)` prints `reportError: …` to stderr and returns without dispatching an event. |
@@ -127,7 +128,7 @@ These are the ones that bite during a port:
 + const chunk = await process.stdin.read(); // 64 KiB read(), or readSync() (console.* -> stderr)
 
 - try { fs.readFileSync(p); } catch { … }
-+ if (fs.exists(p)) fs.readFileSync(p);   // I/O errors are swallowed; permission denial throws
++ if (fs.exists(p)) fs.readFile(p);       // I/O errors are swallowed; permission denial throws
 
 - require("./util")
 + import { helper } from "./util.js";     // extensions are probed
@@ -148,8 +149,8 @@ Native access needs an explicit grant at launch:
 
 ## See also
 
-- [Permissions](/docs/concepts/permissions) — flags, scopes, error contract
-- [API overview](/docs/api/overview) — every global, linked
+- [Permissions](/docs/explanation/permissions) — flags, scopes, error contract
+- [API overview](/docs/reference/api/overview) — every global, linked
 - [Limitations](/docs/reference/limitations) — every hard cap
-- [Modules](/docs/guides/modules) — ESM resolution rules
-- [Errors and exit codes](/docs/concepts/errors)
+- [Modules](/docs/how-to/modules) — ESM resolution rules
+- [Errors and exit codes](/docs/explanation/errors)

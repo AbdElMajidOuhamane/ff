@@ -189,89 +189,111 @@ fn wsConstructor(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
     return obj;
 }
 
+fn clearPendingException(ctx: ?*c.Context) void {
+    if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+}
+
+/// Extract bytes from ArrayBuffer, TypedArray, or DataView/view-like object.
+/// For view-like objects, offset and length getters/coercions run BEFORE
+/// borrowing the ArrayBuffer pointer so transfer(0) cannot cause a UAF.
+fn extractBinaryViewBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
+    var size: usize = 0;
+    if (c.getArrayBuffer(ctx, &size, arg)) |p| {
+        clearPendingException(ctx);
+        return p[0..size];
+    }
+    clearPendingException(ctx);
+
+    var byte_off: usize = 0;
+    var byte_len: usize = 0;
+    var bpe: usize = 0;
+    const ta_buf = c.getTypedArrayBuffer(ctx, arg, &byte_off, &byte_len, &bpe);
+    if (c.isException(ta_buf) == 0) {
+        defer c.freeValue(ctx, ta_buf);
+        if (c.isNull(ta_buf) == 0 and c.isUndefined(ta_buf) == 0) {
+            const p = c.getArrayBuffer(ctx, &size, ta_buf) orelse {
+                clearPendingException(ctx);
+                return "";
+            };
+            if (byte_off > size or byte_len > size - byte_off) return "";
+            return if (byte_len == 0) "" else p[byte_off..][0..byte_len];
+        }
+    } else {
+        clearPendingException(ctx);
+    }
+
+    if (c.isObject(arg) == 0) return null;
+    const buf_val = c.getPropertyStr(ctx, arg, "buffer");
+    if (c.isException(buf_val) != 0) return null;
+    defer c.freeValue(ctx, buf_val);
+    if (c.isObject(buf_val) == 0) return null;
+
+    const offset_val = c.getPropertyStr(ctx, arg, "byteOffset");
+    if (c.isException(offset_val) != 0) return null;
+    defer c.freeValue(ctx, offset_val);
+
+    const len_val = c.getPropertyStr(ctx, arg, "byteLength");
+    if (c.isException(len_val) != 0) return null;
+    defer c.freeValue(ctx, len_val);
+
+    var offset: i64 = 0;
+    if (c.toInt64(ctx, &offset, offset_val) != 0) return null;
+    var view_len: i64 = 0;
+    if (c.toInt64(ctx, &view_len, len_val) != 0) return null;
+
+    const p2 = c.getArrayBuffer(ctx, &size, buf_val) orelse {
+        clearPendingException(ctx);
+        return "";
+    };
+    if (offset < 0 or view_len <= 0) return "";
+    const start: usize = @intCast(offset);
+    if (start >= size) return "";
+    const avail = size - start;
+    const take = @min(@as(usize, @intCast(view_len)), avail);
+    return p2[start..][0..take];
+}
+
 fn wsSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    _ = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
     if (argc < 1) return c.JS_UNDEFINED;
     const arg = argv[0];
 
     if (c.isString(arg) != 0) {
-        const cstr = c.toCString(ctx, arg) orelse return c.JS_UNDEFINED;
+        var len: usize = 0;
+        const cstr = c.toCStringLen(ctx, &len, arg) orelse return c.JS_EXCEPTION;
         defer c.freeCString(ctx, cstr);
-        const len = std.mem.len(cstr);
         if (len == 0) return c.JS_UNDEFINED;
+        const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
         const cap = @min(len, ws.WS_MSG_SIZE);
         if (!ws_client.sendBytes(h, cstr[0..cap], false))
             return c.throwTypeError(ctx, "WebSocket: send buffer full");
         return c.JS_UNDEFINED;
     }
-    // ArrayBuffer
-    var size: usize = 0;
-    const p = c.getArrayBuffer(ctx, &size, arg);
-    if (p != null and size > 0) {
-        if (!ws_client.sendBytes(h, p[0..@min(size, ws.WS_MSG_SIZE)], true))
-            return c.throwTypeError(ctx, "WebSocket: send buffer full");
+
+    const payload = extractBinaryViewBytes(ctx, arg) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return c.JS_UNDEFINED;
-    }
-    // ArrayBufferView — try buffer property
-    const buf_val = c.getPropertyStr(ctx, arg, "buffer");
-    // FIX: JS_GetPropertyStr returns a new ref — freed on every path below.
-    defer c.freeValue(ctx, buf_val);
-    if (c.isObject(buf_val) != 0) {
-        const p2 = c.getArrayBuffer(ctx, &size, buf_val);
-        if (p2 != null and size > 0) {
-            const offset_val = c.getPropertyStr(ctx, arg, "byteOffset");
-            defer c.freeValue(ctx, offset_val);
-            var offset: i32 = 0;
-            _ = c.toInt32(ctx, &offset, offset_val);
-            const len_val = c.getPropertyStr(ctx, arg, "byteLength");
-            defer c.freeValue(ctx, len_val);
-            var view_len: i32 = 0;
-            _ = c.toInt32(ctx, &view_len, len_val);
-            const start = @as(usize, @intCast(@max(offset, 0)));
-            const end = @min(start + @as(usize, @intCast(@max(view_len, 0))), size);
-            if (end > start) {
-                if (!ws_client.sendBytes(h, p2[start..@min(end, start + ws.WS_MSG_SIZE)], true))
-                    return c.throwTypeError(ctx, "WebSocket: send buffer full");
-            }
-        }
-    }
+    };
+    if (payload.len == 0) return c.JS_UNDEFINED;
+    const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    const cap = @min(payload.len, ws.WS_MSG_SIZE);
+    if (!ws_client.sendBytes(h, payload[0..cap], true))
+        return c.throwTypeError(ctx, "WebSocket: send buffer full");
     return c.JS_UNDEFINED;
 }
 
 fn wsSendBinary(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    _ = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
     if (argc < 1) return c.JS_UNDEFINED;
-    const arg = argv[0];
-    // Raw ArrayBuffer
-    var size: usize = 0;
-    const p = c.getArrayBuffer(ctx, &size, arg);
-    if (p != null and size > 0) {
-        if (!ws_client.sendBytes(h, p[0..@min(size, ws.WS_MSG_SIZE)], true))
-            return c.throwTypeError(ctx, "WebSocket: send buffer full");
+    const payload = extractBinaryViewBytes(ctx, argv[0]) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return c.JS_UNDEFINED;
-    }
-    // TypedArray / DataView (buffer property)
-    const buf_val = c.getPropertyStr(ctx, arg, "buffer");
-    defer c.freeValue(ctx, buf_val);
-    if (c.isObject(buf_val) != 0) {
-        const p2 = c.getArrayBuffer(ctx, &size, buf_val);
-        if (p2 != null and size > 0) {
-            const offset_val = c.getPropertyStr(ctx, arg, "byteOffset");
-            defer c.freeValue(ctx, offset_val);
-            var offset: i32 = 0;
-            _ = c.toInt32(ctx, &offset, offset_val);
-            const len_val = c.getPropertyStr(ctx, arg, "byteLength");
-            defer c.freeValue(ctx, len_val);
-            var view_len: i32 = 0;
-            _ = c.toInt32(ctx, &view_len, len_val);
-            const start = @as(usize, @intCast(@max(offset, 0)));
-            const end = @min(start + @as(usize, @intCast(@max(view_len, 0))), size);
-            if (end > start) {
-                if (!ws_client.sendBytes(h, p2[start..@min(end, start + ws.WS_MSG_SIZE)], true))
-                    return c.throwTypeError(ctx, "WebSocket: send buffer full");
-            }
-        }
-    }
+    };
+    if (payload.len == 0) return c.JS_UNDEFINED;
+    const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    const cap = @min(payload.len, ws.WS_MSG_SIZE);
+    if (!ws_client.sendBytes(h, payload[0..cap], true))
+        return c.throwTypeError(ctx, "WebSocket: send buffer full");
     return c.JS_UNDEFINED;
 }
 

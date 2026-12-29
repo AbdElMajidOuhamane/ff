@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const fuzz = @import("../testing/fuzz.zig");
 const url_mod = @import("url.zig");
+const whatwg_url = @import("whatwg_url.zig");
 
 // URL parser, relative resolver, dot-segment normalizer, and URLSearchParams fuzzer.
 
@@ -50,7 +51,6 @@ const path_dict = [_][]const u8{
 };
 
 pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
-    _ = gpa;
     var prng = std.Random.DefaultPrng.init(args.seed);
     const rand = prng.random();
     const enabled = fuzz.swarmTake(rand, 4);
@@ -62,7 +62,7 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
         const op = fuzz.randomEnum(rand, Op);
         if (!enabled[@backingInt(op)]) continue;
         switch (op) {
-            .parse_absolute => fuzzAbsolute(rand, &buf),
+            .parse_absolute => fuzzAbsolute(gpa, rand, &buf),
             .parse_relative => fuzzRelative(rand, &buf),
             .search_params => fuzzSearchParams(rand, &buf),
             .dot_segments => try fuzzDotSegments(rand, &buf),
@@ -70,11 +70,16 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
     }
 }
 
-fn fuzzAbsolute(rand: std.Random, buf: *[512]u8) void {
+fn fuzzAbsolute(gpa: std.mem.Allocator, rand: std.Random, buf: *[512]u8) void {
     const s = if (rand.float(f64) < 0.5)
         fuzz.pick(rand, []const u8, &url_dict)
     else
         fuzz.randomSlice(rand, buf);
+    if (whatwg_url.parse(gpa, s, null)) |p_ok| {
+        var parsed = p_ok;
+        defer parsed.deinit(gpa);
+        if (parsed.formatHref(gpa)) |href| gpa.free(href) else |_| {}
+    } else |_| {}
     const block = url_mod.parseUrlAbsolute(s) catch return;
     defer block.release();
     assert(block.url.scheme.len > 0);

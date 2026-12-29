@@ -30,8 +30,28 @@ pub fn setIo(io: Io) void {
     g_io = io;
 }
 
-fn getIo() Io {
+pub fn getIo() Io {
     return g_io orelse std.Io.Threaded.global_single_threaded.io();
+}
+
+pub fn getLoop() ?*xev.Loop {
+    return g_loop;
+}
+
+var extra_reap_fn: ?*const fn () void = null;
+var extra_unreaped_fn: ?*const fn () bool = null;
+
+pub fn setExtraSigchldHooks(
+    reap_fn: ?*const fn () void,
+    has_unreaped_fn: ?*const fn () bool,
+) void {
+    extra_reap_fn = reap_fn;
+    extra_unreaped_fn = has_unreaped_fn;
+}
+
+pub fn ensureSigchldArmed() void {
+    installSigchld();
+    armSigchld();
 }
 
 pub const MAX_CHILDREN: usize = 8;
@@ -80,7 +100,7 @@ var slots: [MAX_CHILDREN]Slot = undefined; // zero-init in setup() → __bss
 
 // Hot column: the only thing drainCompleted scans.
 var states: [MAX_CHILDREN]u8 = @splat(ST_FREE);
-var gens: [MAX_CHILDREN]u32 = @splat(0);
+var gens: [MAX_CHILDREN]u32 = @splat(1);
 var live: usize = 0;
 
 comptime {
@@ -117,12 +137,18 @@ fn setNonblocking(fd: std.posix.fd_t) void {
     _ = std.c.fcntl(fd, std.posix.F.SETFL, @as(c_int, @bitCast(@as(u32, @bitCast(flags)))));
 }
 
+fn setCloexec(fd: std.posix.fd_t) void {
+    _ = std.c.fcntl(fd, std.posix.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC));
+}
+
 fn installSigchld() void {
     if (sig_installed) return;
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return;
     setNonblocking(fds[0]);
     setNonblocking(fds[1]);
+    setCloexec(fds[0]);
+    setCloexec(fds[1]);
     sig_pipe = fds;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onSigchld },
@@ -144,7 +170,7 @@ fn armSigchld() void {
 
 fn drainSignalPipe() void {
     var buf: [64]u8 = undefined;
-    while (true) {
+    for (0..1024) |_| {
         const n = std.c.read(sig_pipe[0], &buf, buf.len);
         if (n <= 0) return;
     }
@@ -167,6 +193,7 @@ fn sigchldCb(
     sig_armed = false;
     drainSignalPipe();
     reapExited();
+    if (extra_reap_fn) |f| f();
     if (anyUnreaped()) armSigchld();
     return .disarm;
 }
@@ -174,6 +201,9 @@ fn sigchldCb(
 fn anyUnreaped() bool {
     for (0..MAX_CHILDREN) |i| {
         if (states[i] == ST_RUNNING and !slots[i].flags.reaped) return true;
+    }
+    if (extra_unreaped_fn) |f| {
+        if (f()) return true;
     }
     return false;
 }
@@ -219,6 +249,7 @@ fn acquireSlot() ?usize {
         if (states[i] != ST_FREE) continue;
         states[i] = ST_CLAIMED;
         gens[i] +%= 1; // invalidates stale JS handles
+        if (gens[i] == 0) gens[i] = 1;
         const s = &slots[i];
         s.pid = 0;
         s.code = null;
@@ -266,6 +297,7 @@ fn releaseSlot(ctx: ?*c.Context, i: usize) void {
         s.err_acc = .empty;
     } else s.err_acc.clearRetainingCapacity();
     gens[i] +%= 1;
+    if (gens[i] == 0) gens[i] = 1;
     states[i] = ST_FREE;
     if (live > 0) live -= 1;
 }
@@ -637,14 +669,160 @@ fn parseOptionsInto(ctx: ?*c.Context, a: std.mem.Allocator, plan: *Plan, opts: c
 
 // ── launch ──────────────────────────────────────────────────────────
 
-fn launch(ctx: ?*c.Context, plan: *const Plan, xc: ?ExecCtx) c.Value {
-    if (perm.global().checkRun(plan.argv[0]) == .denied) {
-        if (xc) |x| {
-            c.freeValue(ctx, x.reject);
-            c.freeValue(ctx, x.resolve);
-            c.freeValue(ctx, x.promise);
+fn isDangerousRunEnvKey(key: []const u8) bool {
+    const exact = [_][]const u8{
+        "PATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "GCONV_PATH",
+        "GETCONF_DIR",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "RES_OPTIONS",
+        "TMPDIR",
+        "HOME",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+        "PYTHONSTARTUP",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL5OPT",
+        "RUBYLIB",
+        "RUBYOPT",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "OPENSSL_CONF",
+        "OPENSSL_ENGINES",
+        "PROMPT_COMMAND",
+        "CDPATH",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "SSH_ASKPASS",
+        "ASKPASS",
+        "SSLKEYLOGFILE",
+        "CURL_HOME",
+        "WGETRC",
+        "XDG_CONFIG_HOME",
+        "NPM_CONFIG_USERCONFIG",
+        "CARGO_HOME",
+        "GOPATH",
+        "GOFLAGS",
+        "RUSTFLAGS",
+    };
+    for (exact) |name| {
+        if (std.ascii.eqlIgnoreCase(key, name)) return true;
+    }
+    const prefixes = [_][]const u8{
+        "LD_",
+        "DYLD_",
+        "BASH_FUNC_",
+        "GIT_",
+        "PYTHON",
+        "PERL5",
+        "RUBY",
+        "NODE_",
+        "NPM_CONFIG_",
+    };
+    for (prefixes) |prefix| {
+        if (key.len >= prefix.len and std.ascii.eqlIgnoreCase(key[0..prefix.len], prefix)) return true;
+    }
+    return false;
+}
+
+fn freeExecCtx(ctx: ?*c.Context, xc: ?ExecCtx) void {
+    if (xc) |x| {
+        c.freeValue(ctx, x.reject);
+        c.freeValue(ctx, x.resolve);
+        c.freeValue(ctx, x.promise);
+    }
+}
+
+fn buildScopedParentEnv(alloc: std.mem.Allocator) !std.process.Environ.Map {
+    var map = std.process.Environ.Map.init(alloc);
+    errdefer map.deinit();
+    const policy = perm.global();
+    const c_environ = std.c.environ;
+    var i: usize = 0;
+    while (c_environ[i]) |entry| : (i += 1) {
+        const s = std.mem.span(entry);
+        const eq = std.mem.indexOfScalar(u8, s, '=') orelse continue;
+        const k = s[0..eq];
+        const v = s[eq + 1 ..];
+        if (std.mem.eql(u8, k, "PATH")) {
+            try map.put(k, v);
+        } else if (policy.checkEnv(k) and !isDangerousRunEnvKey(k)) {
+            try map.put(k, v);
         }
-        return deny.throw(ctx, "child_process", .run, plan.argv[0]);
+    }
+    return map;
+}
+
+fn validatePlanPermissions(
+    ctx: ?*c.Context,
+    op_name: []const u8,
+    plan: *const Plan,
+    filtered_env_out: *std.process.Environ.Map,
+    filtered_owned_out: *bool,
+    effective_env_out: *?*std.process.Environ.Map,
+) bool {
+    const policy = perm.global();
+    if (policy.checkRun(plan.argv[0]) == .denied) {
+        _ = deny.throw(ctx, op_name, .run, plan.argv[0]);
+        return false;
+    }
+    switch (plan.cwd) {
+        .path => |cwd_path| {
+            if (policy.checkPath(.read, cwd_path) == .denied) {
+                _ = deny.throw(ctx, op_name, .read, cwd_path);
+                return false;
+            }
+        },
+        else => {},
+    }
+
+    effective_env_out.* = plan.env;
+    if (policy.isRunScoped()) {
+        if (plan.env) |emap| {
+            var it = emap.iterator();
+            while (it.next()) |kv| {
+                const k = kv.key_ptr.*;
+                if (isDangerousRunEnvKey(k) or !policy.checkEnv(k)) {
+                    _ = deny.throw(ctx, op_name, .env, k);
+                    return false;
+                }
+            }
+        } else {
+            // Always filter dangerous loader/toolchain keys from inherited parent
+            // env under scoped --allow-run, even when --allow-env is bare.
+            filtered_env_out.* = buildScopedParentEnv(gpa) catch {
+                _ = c.throwOutOfMemory(ctx);
+                return false;
+            };
+            filtered_owned_out.* = true;
+            effective_env_out.* = filtered_env_out;
+        }
+    }
+    return true;
+}
+
+fn launch(ctx: ?*c.Context, plan: *const Plan, xc: ?ExecCtx) c.Value {
+    var filtered_env: std.process.Environ.Map = undefined;
+    var filtered_env_owned = false;
+    defer if (filtered_env_owned) filtered_env.deinit();
+    var effective_env: ?*std.process.Environ.Map = plan.env;
+
+    if (!validatePlanPermissions(ctx, "child_process", plan, &filtered_env, &filtered_env_owned, &effective_env)) {
+        freeExecCtx(ctx, xc);
+        return c.JS_EXCEPTION;
     }
 
     const i = acquireSlot() orelse {
@@ -664,7 +842,7 @@ fn launch(ctx: ?*c.Context, plan: *const Plan, xc: ?ExecCtx) c.Value {
     const child = std.process.spawn(getIo(), .{
         .argv = plan.argv,
         .cwd = plan.cwd,
-        .environ_map = plan.env,
+        .environ_map = effective_env,
         .stdin = .ignore,
         .stdout = if (plan.pipe) .pipe else .inherit,
         .stderr = if (plan.pipe) .pipe else .inherit,
@@ -721,8 +899,8 @@ fn launch(ctx: ?*c.Context, plan: *const Plan, xc: ?ExecCtx) c.Value {
 fn makeChildObj(ctx: ?*c.Context, i: usize) c.Value {
     const obj = c.newObjectClass(ctx, @intCast(child_class_id));
     if (c.isException(obj) != 0) return obj;
-    c.setOpaque(obj, @ptrFromInt(i + 1));
-    _ = c.definePropertyValueStr(ctx, obj, "$gen", c.newInt64(ctx, gens[i]), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
+    const packed_val: usize = (@as(usize, gens[i]) << 8) | i;
+    c.setOpaque(obj, @ptrFromInt(packed_val + 1));
     _ = c.definePropertyValueStr(ctx, obj, "pid", c.newInt64(ctx, @intCast(slots[i].pid)), c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, obj, "exitCode", c.JS_NULL, c.PROP_C_W_E);
     _ = c.definePropertyValueStr(ctx, obj, "signalCode", c.JS_NULL, c.PROP_C_W_E);
@@ -810,14 +988,20 @@ fn jsExecSync(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
     const opts_val = if (argc >= 2) argv[1] else c.JS_UNDEFINED;
     if (!parseOptionsInto(ctx, a, &plan, opts_val)) return c.JS_EXCEPTION;
 
-    if (perm.global().checkRun(plan.argv[0]) == .denied)
-        return deny.throw(ctx, "child_process.execSync", .run, plan.argv[0]);
+    var filtered_env: std.process.Environ.Map = undefined;
+    var filtered_env_owned = false;
+    defer if (filtered_env_owned) filtered_env.deinit();
+    var effective_env: ?*std.process.Environ.Map = plan.env;
+
+    if (!validatePlanPermissions(ctx, "child_process.execSync", &plan, &filtered_env, &filtered_env_owned, &effective_env)) {
+        return c.JS_EXCEPTION;
+    }
 
     const limit: Io.Limit = if (plan.max_buffer == std.math.maxInt(usize)) .unlimited else .limited(plan.max_buffer);
     const res = std.process.run(gpa, getIo(), .{
         .argv = plan.argv,
         .cwd = plan.cwd,
-        .environ_map = plan.env,
+        .environ_map = effective_env,
         .stdout_limit = limit,
         .stderr_limit = limit,
         .reserve_amount = 64 * 1024,
@@ -844,14 +1028,14 @@ fn jsExecSync(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
 const ThisKind = union(enum) { stale, slot: usize };
 
 fn validateThis(ctx: ?*c.Context, this_val: c.Value) ?ThisKind {
+    _ = ctx;
     const p = c.getOpaque(this_val, child_class_id) orelse return null;
-    const i = @intFromPtr(p) - 1;
-    if (i >= MAX_CHILDREN) return null;
-    const gen_prop = c.getPropertyStr(ctx, this_val, "$gen");
-    defer c.freeValue(ctx, gen_prop);
-    if (c.isException(gen_prop) != 0) return null;
-    var g: i64 = 0;
-    if (c.toInt64(ctx, &g, gen_prop) != 0) return null;
+    const raw = @intFromPtr(p);
+    if (raw == 0) return null;
+    const v = raw - 1;
+    const i = v & 0xFF;
+    const g: u32 = @truncate(v >> 8);
+    if (i >= MAX_CHILDREN or g == 0) return null;
     if (states[i] == ST_FREE or g != gens[i]) return .stale;
     return .{ .slot = i };
 }

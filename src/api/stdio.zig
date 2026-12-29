@@ -55,7 +55,7 @@ fn stdinReadSyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv:
     _ = argc;
     _ = argv;
     var buf: [64 * 1024]u8 = undefined;
-    while (true) {
+    for (0..64) |_| {
         const n = std.c.read(std.posix.STDIN_FILENO, &buf, buf.len);
         if (n < 0) {
             const err = std.posix.errno(n);
@@ -66,6 +66,7 @@ fn stdinReadSyncCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv:
         const un: usize = @intCast(n);
         return c.newUint8ArrayCopy(ctx, buf[0..un].ptr, un);
     }
+    return c.JS_NULL;
 }
 
 fn onStdinRead(

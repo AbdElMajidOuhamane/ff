@@ -165,20 +165,46 @@ fn copyStrProp(ctx: ?*qjs.Context, from: qjs.Value, to: qjs.Value, key: [*c]cons
     _ = qjs.definePropertyValueStr(ctx, to, key, d, qjs.PROP_C_W_E);
 }
 
+fn allowedErrorCtorName(name: []const u8) [*c]const u8 {
+    const allowed = [_]struct { slice: []const u8, z: [*c]const u8 }{
+        .{ .slice = "Error", .z = "Error" },
+        .{ .slice = "EvalError", .z = "EvalError" },
+        .{ .slice = "RangeError", .z = "RangeError" },
+        .{ .slice = "ReferenceError", .z = "ReferenceError" },
+        .{ .slice = "SyntaxError", .z = "SyntaxError" },
+        .{ .slice = "TypeError", .z = "TypeError" },
+        .{ .slice = "URIError", .z = "URIError" },
+    };
+    for (allowed) |entry| {
+        if (std.mem.eql(u8, name, entry.slice)) return entry.z;
+    }
+    return "Error";
+}
+
 fn isMarkedError(ctx: ?*qjs.Context, val: qjs.Value) bool {
     if (qjs.isObject(val) == 0) return false;
-    const m = qjs.getPropertyStr(ctx, val, ERROR_MARKER);
-    defer qjs.freeValue(ctx, m);
-    if (qjs.isException(m) != 0) return false;
+    const atom = qjs.newAtom(ctx, ERROR_MARKER);
+    if (atom == 0) return false;
+    defer qjs.freeAtom(ctx, atom);
+    var desc: qjs.PropertyDescriptor = undefined;
+    const rc = qjs.getOwnProperty(ctx, &desc, val, atom);
+    if (rc <= 0) return false;
+    if ((desc.flags & qjs.PROP_GETSET) != 0) {
+        qjs.freeValue(ctx, desc.getter);
+        qjs.freeValue(ctx, desc.setter);
+        return false;
+    }
+    defer qjs.freeValue(ctx, desc.value);
+    if (qjs.isNumber(desc.value) == 0) return false;
     var n: i32 = 0;
-    if (qjs.toInt32(ctx, &n, m) != 0) return false;
+    if (qjs.toInt32(ctx, &n, desc.value) != 0) return false;
     return n == 1;
 }
 
 fn getStrProp(ctx: ?*qjs.Context, obj: qjs.Value, key: [*c]const u8) ?[]u8 {
     const v = qjs.getPropertyStr(ctx, obj, key);
     defer qjs.freeValue(ctx, v);
-    if (qjs.isException(v) != 0 or qjs.isUndefined(v) != 0) return null;
+    if (qjs.isException(v) != 0 or qjs.isString(v) == 0) return null;
     var len: usize = 0;
     const p = qjs.toCStringLen(ctx, &len, v) orelse return null;
     defer qjs.freeCString(ctx, p);
@@ -200,15 +226,11 @@ fn reviveError(ctx: ?*qjs.Context, marked: qjs.Value) qjs.Value {
         if (stack) |s| gpa.free(s);
     }
 
-    // Preserve subclass (TypeError, RangeError, ...): construct via the
-    // global ctor of the same name; fall back to plain Error.
+    // Preserve standard Error subclasses only: never invoke arbitrary globals
+    // named by untrusted cloned data (e.g. name = "eval").
     const global = qjs.getGlobalObject(ctx);
     defer qjs.freeValue(ctx, global);
-    const name_z = if (name) |n| gpa.dupeSentinel(u8, n, 0) catch null else null;
-    defer {
-        if (name_z) |z| gpa.free(z);
-    }
-    const name_key: [*c]const u8 = if (name_z) |z| z.ptr else "Error";
+    const name_key: [*c]const u8 = if (name) |n| allowedErrorCtorName(n) else "Error";
     var ctor = qjs.getPropertyStr(ctx, global, name_key);
     if (qjs.isException(ctor) != 0 or qjs.isFunction(ctx, ctor) == 0) {
         qjs.freeValue(ctx, ctor);
@@ -244,4 +266,65 @@ fn reviveError(ctx: ?*qjs.Context, marked: qjs.Value) qjs.Value {
         _ = qjs.definePropertyValueStr(ctx, err, "stack", sv, qjs.PROP_C_W_E);
     }
     return err;
+}
+
+test "serialize structuredClone, stringify, parse, and Error revival" {
+    const rt = qjs.newRuntime() orelse return error.OutOfMemory;
+    defer qjs.freeRuntime(rt);
+    const ctx = qjs.newContext(rt) orelse return error.OutOfMemory;
+    defer qjs.freeContext(ctx);
+    setup(ctx);
+
+    try std.testing.expectError(error.ParseFailed, parse(ctx, ""));
+    try std.testing.expectError(error.ParseFailed, parse(ctx, &[_]u8{ 0xff, 0xff }));
+
+    const script =
+        \\(() => {
+        \\  const obj = { a: 1, b: "hi", c: [true, null, undefined], d: new Uint8Array([1, 2, 3]), m: new Map([["k", 2]]), s: new Set([3]), r: /ab/i, dt: new Date(1000) };
+        \\  obj.self = obj;
+        \\  const c1 = structuredClone(obj);
+        \\  if (c1.a !== 1 || c1.b !== "hi" || c1.self !== c1 || c1.d[2] !== 3 || c1.m.get("k") !== 2 || !c1.s.has(3)) throw new Error("clone mismatch");
+        \\  const e1 = structuredClone(new TypeError("bad"));
+        \\  if (!(e1 instanceof TypeError) || e1.message !== "bad") throw new Error("typeerror mismatch");
+        \\  const e2 = structuredClone({ __ff_cloned_error__: 1, name: "eval", message: "safe" });
+        \\  if (!(e2 instanceof Error) || e2.message !== "safe") throw new Error("forged error mismatch");
+        \\  const e3 = structuredClone({ __ff_cloned_error__: 1, name: "RangeError", message: "oob", stack: "s" });
+        \\  if (!(e3 instanceof RangeError) || e3.stack !== "s") throw new Error("rangeerror mismatch");
+        \\  try { structuredClone({ get __ff_cloned_error__() { return 1; } }); } catch {}
+        \\  const o2 = structuredClone({ __ff_cloned_error__: "1" });
+        \\  if (!o2) throw new Error("non-number marker");
+        \\  let threw = 0;
+        \\  try { structuredClone(); } catch { threw++; }
+        \\  try { structuredClone(() => {}); } catch { threw++; }
+        \\  if (threw !== 2) throw new Error("expected 2 throws");
+        \\  return e1;
+        \\})()
+    ;
+    const val = qjs.eval(ctx, script, script.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, val);
+    try std.testing.expect(qjs.isException(val) == 0);
+
+    const bytes = try stringify(ctx, val);
+    defer gpa.free(bytes);
+    const revived = try parse(ctx, bytes);
+    defer qjs.freeValue(ctx, revived);
+    try std.testing.expect(qjs.isError(ctx, revived) != 0);
+
+    var view = try stringifyView(ctx, revived);
+    try std.testing.expect(view.slice().len > 0);
+    view.deinit();
+
+    // Non-serializable function triggers stderr detail path in stringify().
+    const fn_val = qjs.eval(ctx, "(() => {})", 10, "<fn>", qjs.EVAL_TYPE_GLOBAL);
+    defer qjs.freeValue(ctx, fn_val);
+    try std.testing.expectError(error.NotSerializable, stringify(ctx, fn_val));
+    const exc = qjs.getException(ctx);
+    qjs.freeValue(ctx, exc);
+
+    // Confirm allowedErrorCtorName covers all standard Error names and fallback.
+    try std.testing.expectEqualStrings("Error", std.mem.span(allowedErrorCtorName("Unknown")));
+    try std.testing.expectEqualStrings("EvalError", std.mem.span(allowedErrorCtorName("EvalError")));
+    try std.testing.expectEqualStrings("ReferenceError", std.mem.span(allowedErrorCtorName("ReferenceError")));
+    try std.testing.expectEqualStrings("SyntaxError", std.mem.span(allowedErrorCtorName("SyntaxError")));
+    try std.testing.expectEqualStrings("URIError", std.mem.span(allowedErrorCtorName("URIError")));
 }

@@ -100,9 +100,21 @@ fn ringUnlock() void {
     ring_lock.unlock();
 }
 
+fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    std.debug.assert(free_count <= MAX_JOBS);
+    var seen: [MAX_JOBS]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_JOBS);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_JOBS) |i| free_list[i] = @intCast(MAX_JOBS - 1 - i);
     free_count = MAX_JOBS;
+    checkPoolInvariants();
 }
 
 fn acquireSlot() ?usize {
@@ -110,6 +122,7 @@ fn acquireSlot() ?usize {
     free_count -= 1;
     const s: usize = free_list[free_count];
     states[s].store(@backingInt(State.busy), .release);
+    checkPoolInvariants();
     return s;
 }
 
@@ -129,6 +142,7 @@ fn releaseSlot(s: usize) void {
     if (free_count >= MAX_JOBS) return;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 
 fn freeResolvers(ctx: ?*c.Context, s: usize) void {

@@ -39,14 +39,29 @@ comptime {
     std.debug.assert(@offsetOf(TlsConn, "client") == 0);
 }
 
+fn formatConnectHost(addr: Io.net.IpAddress, buf: *[64]u8) []const u8 {
+    return switch (addr) {
+        .ip4 => |v4| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+            v4.bytes[0], v4.bytes[1], v4.bytes[2], v4.bytes[3],
+        }) catch unreachable,
+        .ip6 => |v6| blk: {
+            const u: Io.net.Ip6Address.Unresolved = .{ .bytes = v6.bytes, .interface_name = null };
+            break :blk std.fmt.bufPrint(buf, "[{f}]", .{u}) catch break :blk "";
+        },
+    };
+}
+
 /// Connect to `host:port` through `proxy` using CONNECT and return a
 /// TLS-upgraded Connection registered in the client's pool (reused when one
 /// is already free, exactly like std's connectProxied).
+/// When `pinned_addr` is non-null, CONNECT targets the pre-validated IP
+/// literal while TLS SNI/certificate verification continues to use `host`.
 pub fn connect(
     client: *Client,
     proxy: *Client.Proxy,
     host: HostName,
     port: u16,
+    pinned_addr: ?Io.net.IpAddress,
 ) !*Client.Connection {
     if (proxy.protocol == .tls) return error.TlsProxyUnsupported;
     const io = client.io;
@@ -64,11 +79,14 @@ pub fn connect(
     errdefer if (stream_owned) stream.close(io);
     tls_transport.tuneFd(stream.socket.handle);
 
-    // 1. CONNECT host:port — minimal head, no user-agent needed.
+    // 1. CONNECT target:port — minimal head, no user-agent needed.
+    var ip_buf: [64]u8 = undefined;
+    const connect_host = if (pinned_addr) |addr| formatConnectHost(addr, &ip_buf) else host.bytes;
+    if (connect_host.len == 0) return error.TunnelHeadTooLarge;
     var head_buf: [1024]u8 = undefined;
     var hw: Writer = .fixed(&head_buf);
     hw.print("CONNECT {s}:{d} HTTP/1.1\r\nhost: {s}:{d}\r\n", .{
-        host.bytes, port, host.bytes, port,
+        connect_host, port, connect_host, port,
     }) catch return error.TunnelHeadTooLarge;
     if (proxy.authorization) |auth| {
         hw.print("proxy-authorization: {s}\r\n", .{auth}) catch return error.TunnelHeadTooLarge;
@@ -171,7 +189,7 @@ pub fn connect(
             .write_buffer = socket_write_buffer,
             .entropy = &random_buffer,
             .realtime_now = client.now.?,
-            .allow_truncation_attacks = true,
+            .allow_truncation_attacks = false,
         },
     ) catch |err| switch (err) {
         error.WriteFailed => return tc.connection.stream_writer.err.?,
@@ -187,12 +205,95 @@ pub fn connect(
 }
 
 /// Direct TLS connection without an HTTP proxy.
-///
-/// IP-literal hosts fail closed: std.crypto.tls.Client does not verify IP SANs,
-/// and disabling host verification would accept any certificate signed by the
-/// configured CA. Use a DNS name, or add explicit IP-SAN verification here.
+/// Supports DNS hostnames and IPv4/IPv6 literals via std.crypto.Certificate SAN matching.
 pub fn connectDirect(
     client: *Client,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
+    return connectTlsImpl(client, null, host, port);
+}
+
+/// Direct TLS connection to a pre-validated IpAddress (prevents DNS rebinding),
+/// while using `host` for TLS SNI/IP-SAN verification and connection pool key.
+pub fn connectTlsAddr(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
+    return connectTlsImpl(client, addr, host, port);
+}
+
+/// Direct TLS connection to an IP literal (IPv4 or unbracketed IPv6).
+/// Verifies RFC 5280 iPAddress SAN strictly against `ip_text`.
+pub fn connectTlsIp(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    ip_text: []const u8,
+    port: u16,
+) !*Client.Connection {
+    return connectTlsImpl(client, addr, .{ .bytes = ip_text }, port);
+}
+
+/// Direct plaintext TCP connection to an IP literal (IPv4 or unbracketed IPv6).
+pub fn connectPlainIp(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    ip_text: []const u8,
+    port: u16,
+) !*Client.Connection {
+    return connectPlainAddr(client, addr, .{ .bytes = ip_text }, port);
+}
+
+/// Direct plaintext TCP connection to a pre-validated IpAddress (prevents DNS rebinding).
+pub fn connectPlainAddr(
+    client: *Client,
+    addr: Io.net.IpAddress,
+    host: HostName,
+    port: u16,
+) !*Client.Connection {
+    const io = client.io;
+    if (try client.connection_pool.findConnection(io, .{
+        .host = host,
+        .port = port,
+        .protocol = .plain,
+    })) |node| return node;
+
+    var stream = try addr.connect(io, .{ .mode = .stream });
+    var stream_owned = true;
+    errdefer if (stream_owned) stream.close(io);
+    tls_transport.tuneFd(stream.socket.handle);
+
+    const PlainConn = struct { connection: Client.Connection };
+    const alloc_len = @sizeOf(PlainConn) + host.bytes.len + client.read_buffer_size + client.write_buffer_size;
+    const base = try client.allocator.alignedAlloc(u8, .of(PlainConn), alloc_len);
+    errdefer client.allocator.free(base);
+    const host_buffer = base[@sizeOf(PlainConn)..][0..host.bytes.len];
+    const socket_read_buffer = host_buffer.ptr[host_buffer.len..][0..client.read_buffer_size];
+    const socket_write_buffer = socket_read_buffer.ptr[socket_read_buffer.len..][0..client.write_buffer_size];
+    @memcpy(host_buffer, host.bytes);
+
+    const pc: *PlainConn = @ptrCast(base);
+    pc.connection = .{
+        .client = client,
+        .stream_writer = stream.writer(io, socket_write_buffer),
+        .stream_reader = stream.reader(io, socket_read_buffer),
+        .pool_node = .{},
+        .port = port,
+        .host_len = @intCast(host.bytes.len),
+        .proxied = false,
+        .closing = false,
+        .protocol = .plain,
+    };
+    stream_owned = false;
+    try client.connection_pool.addUsed(io, &pc.connection);
+    return &pc.connection;
+}
+
+fn connectTlsImpl(
+    client: *Client,
+    addr_opt: ?Io.net.IpAddress,
     host: HostName,
     port: u16,
 ) !*Client.Connection {
@@ -204,7 +305,10 @@ pub fn connectDirect(
         .protocol = .tls,
     })) |node| return node;
 
-    var stream = try host.connect(io, port, .{ .mode = .stream });
+    var stream = if (addr_opt) |addr|
+        try addr.connect(io, .{ .mode = .stream })
+    else
+        try host.connect(io, port, .{ .mode = .stream });
     var stream_owned = true;
     errdefer if (stream_owned) stream.close(io);
     tls_transport.tuneFd(stream.socket.handle);
@@ -270,7 +374,7 @@ pub fn connectDirect(
             .write_buffer = socket_write_buffer,
             .entropy = &random_buffer,
             .realtime_now = client.now.?,
-            .allow_truncation_attacks = true,
+            .allow_truncation_attacks = false,
         },
     ) catch |err| switch (err) {
         error.WriteFailed => return tc.connection.stream_writer.err.?,

@@ -77,10 +77,18 @@ comptime {
     assert(ws.WS_MSG_SIZE <= std.math.maxInt(u16));
     assert(DEFAULT_MAX_CONN == 512);
     assert(MAX_CONN_CAP < POOL_NONE);
-    assert(MAX_WRITE_BUFS > 0 and MAX_WRITE_BUFS % 64 == 0 and MAX_WRITE_BUFS < POOL_NONE);
-    assert(MAX_BODY_BUFS > 0 and MAX_BODY_BUFS % 64 == 0 and MAX_BODY_BUFS < POOL_NONE);
-    assert(MAX_WS_PARTIAL > 0 and MAX_WS_PARTIAL % 64 == 0 and MAX_WS_PARTIAL < POOL_NONE);
-    assert(MAX_TLS_CONN > 0 and MAX_TLS_CONN % 64 == 0 and MAX_TLS_CONN < POOL_NONE);
+    assert(MAX_WRITE_BUFS > 0);
+    assert(MAX_WRITE_BUFS % 64 == 0);
+    assert(MAX_WRITE_BUFS < POOL_NONE);
+    assert(MAX_BODY_BUFS > 0);
+    assert(MAX_BODY_BUFS % 64 == 0);
+    assert(MAX_BODY_BUFS < POOL_NONE);
+    assert(MAX_WS_PARTIAL > 0);
+    assert(MAX_WS_PARTIAL % 64 == 0);
+    assert(MAX_WS_PARTIAL < POOL_NONE);
+    assert(MAX_TLS_CONN > 0);
+    assert(MAX_TLS_CONN % 64 == 0);
+    assert(MAX_TLS_CONN < POOL_NONE);
 }
 const assert = std.debug.assert;
 
@@ -93,6 +101,25 @@ fn StaticSlotPool(comptime N: usize) type {
         inited: bool = false,
         in_use: [N / 64]u64 = @splat(0),
 
+        fn checkInvariants(self: *const Self) void {
+            if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+            if (!self.inited) return;
+            assert(self.count <= N);
+            var in_use_bits: usize = 0;
+            for (self.in_use) |word| in_use_bits += @popCount(word);
+            assert(in_use_bits + self.count == N);
+            var seen: [N / 64]u64 = @splat(0);
+            for (self.free[0..self.count]) |slot| {
+                assert(slot < N);
+                assert(!self.isInUse(slot));
+                const s: usize = slot;
+                const w = s >> 6;
+                const bit: u64 = @as(u64, 1) << @intCast(s & 63);
+                assert((seen[w] & bit) == 0);
+                seen[w] |= bit;
+            }
+        }
+
         fn init(self: *Self) void {
             if (self.inited) return;
             for (0..N) |i| {
@@ -101,6 +128,7 @@ fn StaticSlotPool(comptime N: usize) type {
             self.count = N;
             self.in_use = @splat(0);
             self.inited = true;
+            self.checkInvariants();
         }
 
         fn isInUse(self: *const Self, slot: u16) bool {
@@ -122,6 +150,7 @@ fn StaticSlotPool(comptime N: usize) type {
             assert(!self.isInUse(slot));
             const s: usize = slot;
             self.in_use[s >> 6] |= (@as(u64, 1) << @intCast(s & 63));
+            self.checkInvariants();
             return slot;
         }
 
@@ -134,6 +163,7 @@ fn StaticSlotPool(comptime N: usize) type {
             self.in_use[s >> 6] &= ~(@as(u64, 1) << @intCast(s & 63));
             self.free[self.count] = slot;
             self.count += 1;
+            self.checkInvariants();
         }
     };
 }
@@ -141,6 +171,49 @@ fn StaticSlotPool(comptime N: usize) type {
 pub const Method = enum(u8) { get, post, put, delete, head, options, patch, none };
 pub var states: []ConnState = &.{};
 var cflags: []ConnFlags = &.{};
+
+var metric_total_requests: u64 = 0;
+var metric_total_errors_5xx: u64 = 0;
+
+pub const HttpMetrics = struct {
+    active_connections: usize,
+    active_websockets: usize,
+    parked_handlers: usize,
+    total_requests: u64,
+    total_errors_5xx: u64,
+    max_connections: usize,
+};
+
+pub inline fn recordRequest() void {
+    metric_total_requests +%= 1;
+}
+
+pub inline fn recordError5xx() void {
+    metric_total_errors_5xx +%= 1;
+}
+
+pub fn metricsSnapshot() HttpMetrics {
+    var active_conns: usize = 0;
+    var active_ws: usize = 0;
+    var parked: usize = 0;
+    if (tables_arena_ready) {
+        for (0..max_conn) |i| {
+            if (states[i] != .idle) {
+                active_conns += 1;
+                if (cflags[i].ws_open) active_ws += 1;
+                if (cflags[i].handler_parked) parked += 1;
+            }
+        }
+    }
+    return .{
+        .active_connections = active_conns,
+        .active_websockets = active_ws,
+        .parked_handlers = parked,
+        .total_requests = metric_total_requests,
+        .total_errors_5xx = metric_total_errors_5xx,
+        .max_connections = max_conn,
+    };
+}
 
 pub var write_lens: []usize = &.{};
 pub var write_offsets: []usize = &.{};
@@ -185,6 +258,8 @@ inline fn wsSetFragmentOpen(id: usize, open: bool) void {
     if (open) w.* |= bit else w.* &= ~bit;
 }
 var ws_sockets: []?c.Value = &.{};
+var ws_conn_id: []u64 = &.{};
+var next_ws_conn_id: u64 = 1;
 var ws_batch: []usize = &.{};
 var read_bufs: [][READ_BUF_SIZE]u8 = &.{};
 
@@ -285,11 +360,12 @@ var body_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 
 fn bodySpillReserve(delta: usize) bool {
     var cur = body_spill_bytes.load(.monotonic);
-    while (true) {
+    for (0..65536) |_| {
         if (cur > BODY_SPILL_GLOBAL_MAX or delta > BODY_SPILL_GLOBAL_MAX - cur) return false;
         if (body_spill_bytes.cmpxchgStrong(cur, cur + delta, .acq_rel, .acquire) == null) return true;
         cur = body_spill_bytes.load(.acquire);
     }
+    return false;
 }
 
 fn bodySpillRelease(n: usize) void {
@@ -314,8 +390,8 @@ var req_hdr_end: []usize = &.{};
 var req_spill_bytes: std.atomic.Value(usize) = .{ .raw = 0 };
 pub var stat_req_spill: std.atomic.Value(u64) = .{ .raw = 0 };
 pub var stat_req_spill_reuse: std.atomic.Value(u64) = .{ .raw = 0 };
-// ── TLS (https/wss): pooled BearSSL engine + bidirectional iobuf ──
-var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = undefined;
+// ── TLS (https/wss): pooled BoringSSL engine + bidirectional iobuf ──
+var tls_ctx_pool: [MAX_TLS_CONN]tls_mod.Ctx = @splat(.{});
 var tls_iobuf_pool: [MAX_TLS_CONN][tls_mod.IOBUF_LEN]u8 = undefined;
 var tls_slot: []u16 = &.{};
 var tls_pool: StaticSlotPool(MAX_TLS_CONN) = .{};
@@ -325,14 +401,20 @@ inline fn acquireTlsSlot(id: usize) bool {
     if (tls_slot[id] != POOL_NONE) return true;
     const s = tls_pool.acquire() orelse return false;
     tls_slot[id] = s;
-    tls_mod.slotInit(&tls_ctx_pool[s], &tls_iobuf_pool[s]);
+    if (!tls_mod.slotInit(&tls_ctx_pool[s], &tls_iobuf_pool[s])) {
+        tls_pool.release(s);
+        tls_slot[id] = POOL_NONE;
+        return false;
+    }
     return true;
 }
 
 inline fn releaseTlsSlot(id: usize) void {
     assert(id < max_conn);
     if (tls_slot[id] != POOL_NONE) {
-        tls_pool.release(tls_slot[id]);
+        const s = tls_slot[id];
+        tls_mod.slotDeinit(&tls_ctx_pool[s]);
+        tls_pool.release(s);
         tls_slot[id] = POOL_NONE;
     }
 }
@@ -400,12 +482,15 @@ var close_resolve: ?c.Value = null;
 var close_cb_fn: ?c.Value = null;
 var g_loop: ?*xev.Loop = null;
 var conn_stream: []?u16 = &.{};
+var conn_stream_gen: []u16 = &.{};
 var conn_stream_val: []?c.Value = &.{};
 var conn_chunk_val: []?c.Value = &.{};
 var conn_chunk_ptr: []?[*]const u8 = &.{};
 var conn_chunk_len: []usize = &.{};
 var conn_chunk_off: []usize = &.{};
 var conn_chunk_cstr: []?[*c]const u8 = &.{};
+var conn_chunk_owned: []?[]u8 = &.{};
+const STREAM_CHUNK_MAX: usize = 10 * 1024 * 1024;
 var initialized: bool = false;
 
 var tables_arena_state: std.heap.ArenaAllocator = undefined;
@@ -415,7 +500,8 @@ var tables_cap: usize = 0;
 /// One-time startup SoA table allocation for `cap` concurrent connections.
 /// Zero allocations ever happen on the request hot path.
 pub fn ensureTables(cap: usize) !void {
-    assert(cap >= 1 and cap <= MAX_CONN_CAP);
+    assert(cap >= 1);
+    assert(cap <= MAX_CONN_CAP);
     if (tables_arena_ready and tables_cap == cap) {
         max_conn = cap;
         return;
@@ -474,6 +560,8 @@ pub fn ensureTables(cap: usize) !void {
     @memset(ws_fragment_open_bits, 0);
     ws_sockets = try a.alloc(?c.Value, cap);
     @memset(ws_sockets, null);
+    ws_conn_id = try a.alloc(u64, cap);
+    @memset(ws_conn_id, 0);
     ws_batch = try a.alloc(usize, cap);
     @memset(ws_batch, 0);
     read_bufs = try a.alloc([READ_BUF_SIZE]u8, cap);
@@ -511,6 +599,8 @@ pub fn ensureTables(cap: usize) !void {
     @memset(deadline_ms, 0);
     conn_stream = try a.alloc(?u16, cap);
     @memset(conn_stream, null);
+    conn_stream_gen = try a.alloc(u16, cap);
+    @memset(conn_stream_gen, 0);
     conn_stream_val = try a.alloc(?c.Value, cap);
     @memset(conn_stream_val, null);
     conn_chunk_val = try a.alloc(?c.Value, cap);
@@ -523,7 +613,9 @@ pub fn ensureTables(cap: usize) !void {
     @memset(conn_chunk_off, 0);
     conn_chunk_cstr = try a.alloc(?[*c]const u8, cap);
     @memset(conn_chunk_cstr, null);
-    park_token = try a.alloc(u16, cap);
+    conn_chunk_owned = try a.alloc(?[]u8, cap);
+    @memset(conn_chunk_owned, null);
+    park_token = try a.alloc(u64, cap);
     @memset(park_token, 0);
 
     try http2_mod.initCapacity(cap);
@@ -957,6 +1049,7 @@ fn formatResponseHeader(w: []u8, status: u16, content_length: ?usize, keep_alive
     return pos;
 }
 fn buildResponse(id: usize, status: u16, body: []const u8) void {
+    if (status >= 500) recordError5xx();
     if (cflags[id].h2_active) {
         // H2 has no reason phrases: status-only response, body dropped.
         http2_mod.respondErrorH2(id, status);
@@ -1001,11 +1094,12 @@ fn rejectWith(id: usize, l: *xev.Loop, status: u16, body: []const u8) void {
 
 fn reqSpillReserve(delta: usize) bool {
     var cur = req_spill_bytes.load(.monotonic);
-    while (true) {
+    for (0..65536) |_| {
         if (cur > REQ_SPILL_GLOBAL_MAX or delta > REQ_SPILL_GLOBAL_MAX - cur) return false;
         if (req_spill_bytes.cmpxchgStrong(cur, cur + delta, .acq_rel, .acquire) == null) return true;
         cur = req_spill_bytes.load(.acquire);
     }
+    return false;
 }
 
 fn reqSpillRelease(n: usize) void {
@@ -1266,10 +1360,9 @@ pub fn armWrite(id: usize, l: *xev.Loop) void {
     states[id] = .writing;
     fds[id].write(l, &write_comps[id], .{ .slice = w[write_offsets[id]..write_lens[id]] }, u16, &slot_ids[id], writeCb);
 }
-/// Drive the BearSSL engine. br_ssl_engine_current_state() returns a
-/// COMBINATION of bitmask flags (bearssl_ssl.h: BR_SSL_CLOSED=0x0001,
-/// SENDREC=0x0002, RECVREC=0x0004, SENDAPP=0x0008, RECVAPP=0x0010), so
-/// dispatch with & (like BearSSL's own run_until in ssl_io.c), never ==.
+/// Drive the BoringSSL engine. curState() returns a COMBINATION of bitmask
+/// flags (ST_CLOSED=0x0001, SENDREC=0x0002, RECVREC=0x0004, SENDAPP=0x0008,
+/// RECVAPP=0x0010), so dispatch with &, never ==.
 /// Priority per pass: SENDREC > RECVAPP > SENDAPP > RECVREC.
 /// Called from readCb (after recvRecAck) and from writeCb (after ciphertext drained).
 fn tlsPump(id: usize, l: *xev.Loop) void {
@@ -1433,6 +1526,10 @@ fn acceptCancelCb(
 }
 
 fn cleanupConnChunk(id: usize) void {
+    if (conn_chunk_owned[id]) |buf| {
+        gpa.free(buf);
+        conn_chunk_owned[id] = null;
+    }
     if (conn_chunk_cstr[id]) |cs| {
         if (handler_ctx) |ctx| c.freeCString(ctx, cs);
         conn_chunk_cstr[id] = null;
@@ -1448,8 +1545,9 @@ fn cleanupConnChunk(id: usize) void {
 
 fn hardClose(id: usize) void {
     if (conn_stream[id]) |s_idx| {
-        readable_stream.setHttpConn(s_idx, null);
+        readable_stream.releaseHttpStream(s_idx, conn_stream_gen[id], @intCast(id));
         conn_stream[id] = null;
+        conn_stream_gen[id] = 0;
     }
     if (conn_stream_val[id]) |v| {
         if (handler_ctx) |ctx| c.freeValue(ctx, v);
@@ -1765,7 +1863,7 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
     const max_payload = WRITE_BUF_SIZE - 32;
 
     // 1. If we have a pending oversized chunk in progress:
-    if (conn_chunk_val[id] != null) {
+    if (conn_chunk_ptr[id] != null) {
         const remaining = conn_chunk_len[id] - conn_chunk_off[id];
         const slice_len = @min(remaining, max_payload);
         const data_slice = conn_chunk_ptr[id].?[conn_chunk_off[id]..][0..slice_len];
@@ -1826,14 +1924,65 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
             return true;
         }
 
-        // Oversized chunk: retain and stream in max_payload slices
+        // Oversized chunk: cap size; copy binary suffix so JS ArrayBuffer.transfer(0)
+        // or mutation cannot invalidate or corrupt pending slices.
+        if (bytes_slice.len > STREAM_CHUNK_MAX) {
+            c.freeValue(ctx, chunk_val);
+            if (cstr_to_free) |cs| c.freeCString(ctx, cs);
+            conn_stream[id] = null;
+            readable_stream.releaseHttpStream(stream_idx, conn_stream_gen[id], @intCast(id));
+            conn_stream_gen[id] = 0;
+            if (conn_stream_val[id]) |v| {
+                if (ctx) |c_ctx| c.freeValue(c_ctx, v);
+                conn_stream_val[id] = null;
+            }
+            cleanupConnChunk(id);
+            closeConn(id);
+            return false;
+        }
+
+        const slice_len = max_payload;
+        if (cstr_to_free == null) {
+            const rem = bytes_slice[slice_len..];
+            const owned = gpa.dupe(u8, rem) catch {
+                c.freeValue(ctx, chunk_val);
+                conn_stream[id] = null;
+                readable_stream.releaseHttpStream(stream_idx, conn_stream_gen[id], @intCast(id));
+                conn_stream_gen[id] = 0;
+                if (conn_stream_val[id]) |v| {
+                    if (ctx) |c_ctx| c.freeValue(c_ctx, v);
+                    conn_stream_val[id] = null;
+                }
+                cleanupConnChunk(id);
+                closeConn(id);
+                return false;
+            };
+            conn_chunk_owned[id] = owned;
+            conn_chunk_val[id] = null;
+            conn_chunk_cstr[id] = null;
+            conn_chunk_ptr[id] = owned.ptr;
+            conn_chunk_len[id] = owned.len;
+            conn_chunk_off[id] = 0;
+
+            const data_slice = bytes_slice[0..slice_len];
+            appendHex(w, &pos, slice_len);
+            pushStr(w, &pos, "\r\n");
+            @memcpy(w[pos..][0..slice_len], data_slice);
+            pos += slice_len;
+            pushStr(w, &pos, "\r\n");
+            write_lens[id] = pos;
+            write_offsets[id] = 0;
+            c.freeValue(ctx, chunk_val);
+            return true;
+        }
+
+        // QuickJS strings are immutable; retain cstr zero-copy across slices.
         conn_chunk_val[id] = chunk_val;
         conn_chunk_ptr[id] = bytes_slice.ptr;
         conn_chunk_len[id] = bytes_slice.len;
         conn_chunk_off[id] = 0;
         conn_chunk_cstr[id] = cstr_to_free;
 
-        const slice_len = max_payload;
         const data_slice = bytes_slice[0..slice_len];
 
         appendHex(w, &pos, slice_len);
@@ -1853,7 +2002,8 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
         write_lens[id] = pos;
         write_offsets[id] = 0;
         conn_stream[id] = null;
-        readable_stream.setHttpConn(stream_idx, null);
+        readable_stream.releaseHttpStream(stream_idx, conn_stream_gen[id], @intCast(id));
+        conn_stream_gen[id] = 0;
         if (conn_stream_val[id]) |v| {
             if (ctx) |c_ctx| c.freeValue(c_ctx, v);
             conn_stream_val[id] = null;
@@ -1864,7 +2014,8 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
 
     if (readable_stream.st_state[stream_idx] == .errored) {
         conn_stream[id] = null;
-        readable_stream.setHttpConn(stream_idx, null);
+        readable_stream.releaseHttpStream(stream_idx, conn_stream_gen[id], @intCast(id));
+        conn_stream_gen[id] = 0;
         if (conn_stream_val[id]) |v| {
             if (ctx) |c_ctx| c.freeValue(c_ctx, v);
             conn_stream_val[id] = null;
@@ -1880,10 +2031,14 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
 pub fn notifyStreamReady(conn_id: u16) void {
     const id: usize = @intCast(conn_id);
     if (id >= max_conn) return;
+    const l = g_loop orelse return;
+    if (cflags[id].h2_active) {
+        http2_mod.notifyStreamReady(id, l);
+        return;
+    }
     if (states[id] != .writing) return;
     if (write_lens[id] != 0) return;
     const stream_idx = conn_stream[id] orelse return;
-    const l = g_loop orelse return;
     if (formatStreamChunk(id, stream_idx, handler_ctx)) {
         armWrite(id, l);
     }
@@ -2003,16 +2158,20 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
             return;
         }
         if (readable_stream.getStreamSlot(ctx, st_val)) |s_idx| {
+            if (!readable_stream.acquireHttpStream(s_idx, @intCast(id), 0)) {
+                buildResponse(id, 500, "ReadableStream is locked or already in use");
+                return;
+            }
             const pos = formatHeadChunked(id, status, status_text, hdrs);
             write_lens[id] = pos;
             write_offsets[id] = 0;
             resetBodyStaging(id);
             conn_stream[id] = s_idx;
+            conn_stream_gen[id] = readable_stream.st_gen[s_idx];
             if (conn_stream_val[id]) |old_v| {
                 c.freeValue(ctx, old_v);
             }
             conn_stream_val[id] = c.dupValue(ctx, st_val);
-            readable_stream.setHttpConn(s_idx, @intCast(id));
             return;
         }
     }
@@ -2041,48 +2200,40 @@ fn stageHandlerResponse(id: usize, result: c.Value) void {
     }
     stageLargeResponse(id, pos, body_bytes.ptr, body_bytes.len);
 }
-/// Claim a parked slot from a reaction's packed magic. Returns null when the
-/// connection was closed, the handler already settled, or the token is stale.
+/// Claim a parked slot from reaction func_data ([slot_i32, token_i64]).
+/// Returns null when the connection was closed, the handler already settled,
+/// or the token is stale.
 //
-// Identity is a GLOBAL 15-bit token, not (slot | truncated slot_gen).
-// Rationale: QuickJS stores C-function magic in int16_t, so the old encoding
-// had only 6 bits for the generation (slot 9 + gen 6). A client that opens and
-// closes 64 connections recycles a slot's counter, after which a late promise
-// reaction passed the check and completeParked() wrote the OLD response onto
-// the NEW peer's socket. A global counter can only collide after 2^15 parks,
-// and handler_parked is re-checked on the slot actually found.
-var park_seq: u16 = 0; // 15-bit, 0 reserved for "no token"
-var park_token: []u16 = &.{};
-// Reverse index: token -> slot + 1 (0 = empty). 15-bit token space is 64 KiB of
-// static storage and turns claimParkedSlot's 512-entry scan into one load per
-// async completion.
-var parked_slot_by_token: [0x8000]u16 = @splat(0);
+// Identity is a monotonic 52-bit token stored directly in park_token[id] and
+// carried alongside the slot id via JS_NewCFunctionData. 52 bits round-trips
+// losslessly through QuickJS i64/f64 and eliminates 15-bit wraparound.
+const PARK_TOKEN_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+var park_seq: u64 = 0; // 52-bit, 0 reserved for "no token"
+var park_token: []u64 = &.{};
 
-/// Invalidate a slot's park token in both directions.
+/// Invalidate a slot's park token.
 fn clearParkToken(id: usize) void {
-    const token = park_token[id];
-    if (token != 0) {
-        parked_slot_by_token[token] = 0;
-        park_token[id] = 0;
-    }
+    park_token[id] = 0;
 }
 
-fn claimParkedSlot(magic: c_int) ?usize {
-    const token: u16 = @intCast(@as(c_uint, @bitCast(magic)) & 0x7FFF);
-    if (token == 0) return null;
-    const packed_slot = parked_slot_by_token[token];
-    if (packed_slot == 0) return null;
-    const id: usize = packed_slot - 1;
-    std.debug.assert(id < max_conn);
+fn claimParkedSlot(ctx: ?*c.Context, func_data: [*c]c.Value) ?usize {
+    var raw_id: i32 = -1;
+    if (c.toInt32(ctx, &raw_id, func_data[0]) != 0) return null;
+    if (raw_id < 0) return null;
+    const id: usize = @intCast(raw_id);
+    if (id >= max_conn) return null;
+    var raw_tok: i64 = 0;
+    if (c.toInt64(ctx, &raw_tok, func_data[1]) != 0) return null;
+    if (raw_tok <= 0) return null;
+    const token: u64 = @intCast(raw_tok);
     if (park_token[id] != token) return null;
     if (!cflags[id].handler_parked) return null;
-    parked_slot_by_token[token] = 0;
     park_token[id] = 0; // one-shot: a duplicated reaction cannot re-claim
     return id;
 }
 
-fn completeParked(magic: c_int, argc: c_int, argv: [*c]c.Value, rejected: bool) c.Value {
-    const id = claimParkedSlot(magic) orelse return c.JS_UNDEFINED;
+fn completeParked(ctx: ?*c.Context, func_data: [*c]c.Value, argc: c_int, argv: [*c]c.Value, rejected: bool) c.Value {
+    const id = claimParkedSlot(ctx, func_data) orelse return c.JS_UNDEFINED;
     cflags[id].handler_parked = false;
     park_token[id] = 0;
     parked_since_ms[id] = 0;
@@ -2116,35 +2267,41 @@ fn completeParked(magic: c_int, argc: c_int, argv: [*c]c.Value, rejected: bool) 
 }
 
 fn handlerFulfilledCb(
-    _: ?*c.Context,
+    ctx: ?*c.Context,
     _: c.Value,
     argc: c_int,
     argv: [*c]c.Value,
-    magic: c_int,
+    _: c_int,
+    func_data: [*c]c.Value,
 ) callconv(.c) c.Value {
-    return completeParked(magic, argc, argv, false);
+    return completeParked(ctx, func_data, argc, argv, false);
 }
 
 fn handlerRejectedCb(
-    _: ?*c.Context,
+    ctx: ?*c.Context,
     _: c.Value,
     argc: c_int,
     argv: [*c]c.Value,
-    magic: c_int,
+    _: c_int,
+    func_data: [*c]c.Value,
 ) callconv(.c) c.Value {
-    return completeParked(magic, argc, argv, true);
+    return completeParked(ctx, func_data, argc, argv, true);
 }
 
-/// Attach onFulfilled/onRejected to a pending handler promise. Zero
-/// allocations on the Zig side: the park token travels in the C-function
-/// magic (int16), continuations live in the slot columns.
+/// Attach onFulfilled/onRejected to a pending handler promise. The slot id
+/// and 52-bit monotonic park token ride in C-function data values.
 fn parkHandler(id: usize, ctx: ?*c.Context, promise: c.Value) bool {
-    park_seq = (park_seq +% 1) & 0x7FFF;
+    park_seq = (park_seq +% 1) & PARK_TOKEN_MASK;
     if (park_seq == 0) park_seq = 1; // 0 = "no token"
-    const token: u16 = park_seq;
-    const magic: i32 = @intCast(token);
-    const ok_fn = c.newCFunctionMagic(ctx, &handlerFulfilledCb, "", 1, c.JS_CFUNC_generic_magic, magic);
-    const err_fn = c.newCFunctionMagic(ctx, &handlerRejectedCb, "", 1, c.JS_CFUNC_generic_magic, magic);
+    const token: u64 = park_seq;
+    var cb_data = [2]c.Value{
+        c.newInt32(ctx, @intCast(id)),
+        c.newInt64(ctx, @intCast(token)),
+    };
+    defer c.freeValue(ctx, cb_data[0]);
+    defer c.freeValue(ctx, cb_data[1]);
+    const ok_fn = c.newCFunctionData(ctx, &handlerFulfilledCb, 1, 0, 2, &cb_data);
+    const err_fn = c.newCFunctionData(ctx, &handlerRejectedCb, 1, 0, 2, &cb_data);
     defer c.freeValue(ctx, ok_fn);
     defer c.freeValue(ctx, err_fn);
     if (c.isException(ok_fn) != 0 or c.isException(err_fn) != 0) {
@@ -2169,7 +2326,6 @@ fn parkHandler(id: usize, ctx: ?*c.Context, promise: c.Value) bool {
     cflags[id].handler_parked = true;
     clearParkToken(id);
     park_token[id] = token;
-    parked_slot_by_token[token] = @intCast(id + 1);
     parked_since_ms[id] = nowMs();
     return true;
 }
@@ -2267,7 +2423,7 @@ fn matchPathPattern(pattern: []const u8, path: []const u8, out_params: *[16]Para
     var u_iter = std.mem.splitScalar(u8, path, '/');
     var n_params: usize = 0;
 
-    while (true) {
+    for (0..pattern.len + 1) |_| {
         const p_seg = p_iter.next();
         const u_seg = u_iter.next();
 
@@ -2287,6 +2443,7 @@ fn matchPathPattern(pattern: []const u8, path: []const u8, out_params: *[16]Para
             return null;
         }
     }
+    return null;
 }
 
 pub fn callHandler(id: usize, parsed: *const ParsedRequest, body: []const u8) void {
@@ -2295,6 +2452,7 @@ pub fn callHandler(id: usize, parsed: *const ParsedRequest, body: []const u8) vo
 
 // callHandlerWithHeaders — shared by H1 and H2.
 pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []const u8, hdrs: ?*headers_mod.HeadersData) void {
+    recordRequest();
     const ctx = handler_ctx orelse {
         if (hdrs) |h| h.release();
         buildResponse(id, 500, "");
@@ -2378,7 +2536,6 @@ pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []c
 
     if (c.isFunction(ctx, handler) == 0 and c.isObject(handler) != 0) {
         if (parsed.url.len > 4096) {
-            if (hdrs) |h| h.release();
             buildResponse(id, 414, "URI Too Long");
             return;
         }
@@ -2444,12 +2601,10 @@ pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []c
                 params_val = p_obj;
             } else {
                 c.freeValue(ctx, route_fn);
-                if (hdrs) |h| h.release();
                 buildResponse(id, 404, "Not Found");
                 return;
             }
         } else {
-            if (hdrs) |h| h.release();
             if (method_mismatch) {
                 buildResponse(id, 405, "Method Not Allowed");
             } else {
@@ -2515,9 +2670,34 @@ pub const ws_class_id_val: c.ClassID = 0;
 
 fn wsSocket(id: usize, ctx: ?*c.Context) ?c.Value {
     if (ws_sockets[id]) |v| return v;
-    const obj = api_ws.makeSocket(ctx, @intCast(id), slot_gen[id]) orelse return null;
+    const obj = api_ws.makeSocket(ctx, @intCast(id), slot_gen[id], ws_conn_id[id]) orelse return null;
     ws_sockets[id] = obj;
     return obj;
+}
+
+pub fn wsReadyState(id: usize, gen: u16) u8 {
+    if (id >= max_conn) return 3;
+    if (slot_gen[id] != gen) return 3;
+    if (states[id] == .idle) return 3;
+    if (!cflags[id].ws_open) return 3;
+    if (cflags[id].ws_close_after_write or states[id] == .closing) return 2;
+    return 1;
+}
+
+pub fn wsId(id: usize, gen: u16) u64 {
+    if (id >= max_conn) return 0;
+    if (slot_gen[id] != gen) return 0;
+    return ws_conn_id[id];
+}
+
+fn freeOrReportCallbackResult(ctx: ?*c.Context, val: c.Value) void {
+    if (c.isException(val) != 0) {
+        const exc = c.getException(ctx);
+        printException(ctx, exc);
+        c.freeValue(ctx, exc);
+        return;
+    }
+    c.freeValue(ctx, val);
 }
 
 fn wsNotify(id: usize, which: ?c.Value, argc: u32) void {
@@ -2527,10 +2707,10 @@ fn wsNotify(id: usize, which: ?c.Value, argc: u32) void {
     const sock = wsSocket(id, ctx) orelse return;
     if (argc == 1) {
         var argv = [_]c.Value{sock};
-        _ = c.call(ctx, cb, c.JS_UNDEFINED, 1, &argv);
+        freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 1, &argv));
     } else if (argc == 2) {
         var argv = [_]c.Value{ sock, sock };
-        _ = c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv);
+        freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv));
     }
 }
 
@@ -2557,9 +2737,13 @@ fn wsNotifyMessage(id: usize, msg: []const u8, binary: bool) void {
         u8ArrayFromBytes(ctx, msg)
     else
         c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
+    if (c.isException(data_val) != 0) {
+        freeOrReportCallbackResult(ctx, data_val);
+        return;
+    }
     defer c.freeValue(ctx, data_val);
     var argv = [_]c.Value{ sock, data_val };
-    _ = c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv);
+    freeOrReportCallbackResult(ctx, c.call(ctx, cb, c.JS_UNDEFINED, 2, &argv));
 }
 
 /// Single reservation chokepoint for every WS writer. Reserves the frame's
@@ -2586,9 +2770,16 @@ inline fn wsMaxTxPayload() usize {
 pub fn wsSendTextUtf8(id: usize, str_val: c.Value, ctx: ?*c.Context) void {
     const s = str_val;
     if (!cflags[id].ws_open or states[id] == .closing) return;
-    const cstr = c.toCString(ctx, s) orelse return;
+    var ulen: usize = 0;
+    const cstr = c.toCStringLen(ctx, &ulen, s) orelse return;
     defer c.freeCString(ctx, cstr);
-    const ulen = std.mem.len(cstr);
+    wsSendTextSlice(id, cstr[0..ulen]);
+}
+
+pub fn wsSendTextSlice(id: usize, text: []const u8) void {
+    if (id >= max_conn) return;
+    if (!cflags[id].ws_open or states[id] == .closing) return;
+    const ulen = text.len;
     if (ulen == 0) return;
     if (ulen > wsMaxTxPayload()) {
         wsSendClose(id, 1009);
@@ -2600,7 +2791,7 @@ pub fn wsSendTextUtf8(id: usize, str_val: c.Value, ctx: ?*c.Context) void {
         ws_batch[id] = 0;
     }
     const region = wsReserve(id, ws.MAX_HDR + ulen) orelse return;
-    @memcpy(region[ws.MAX_HDR..][0..ulen], cstr[0..ulen]);
+    @memcpy(region[ws.MAX_HDR..][0..ulen], text);
     const hlen = ws.buildHeader(region, ws.OP_TEXT, true, ulen);
     if (hlen != ws.MAX_HDR) @memmove(region[hlen..][0..ulen], region[ws.MAX_HDR..][0..ulen]);
     write_lens[id] += @as(usize, hlen) + ulen;
@@ -2627,32 +2818,44 @@ pub fn wsSendBinary(id: usize, bytes: []const u8) void {
     if (!cflags[id].ws_writing) wsKick(id);
 }
 
+pub const MAX_WS_CLOSE_REASON: usize = 123;
+
+pub fn wsSendCloseReason(id: usize, gen: u16, code: u16, reason: []const u8) bool {
+    if (id >= max_conn) return false;
+    if (slot_gen[id] != gen) return false;
+    if (states[id] == .idle or states[id] == .closing) return false;
+    if (!cflags[id].ws_open or cflags[id].ws_close_after_write) return false;
+    if (reason.len > MAX_WS_CLOSE_REASON) return false;
+    if (reason.len > 0 and !std.unicode.utf8ValidateSlice(reason)) return false;
+    if (!cflags[id].ws_writing) {
+        write_lens[id] = 0;
+        write_offsets[id] = 0;
+        ws_batch[id] = 0;
+    }
+    const plen = 2 + reason.len;
+    const region = wsReserve(id, ws.MAX_HDR + plen) orelse {
+        wsShutdown(id);
+        closeConn(id);
+        return true;
+    };
+    region[ws.MAX_HDR] = @intCast(code >> 8);
+    region[ws.MAX_HDR + 1] = @intCast(code & 0xff);
+    if (reason.len > 0) @memcpy(region[ws.MAX_HDR + 2 ..][0..reason.len], reason);
+    const hlen = ws.buildHeader(region, ws.OP_CLOSE, true, plen);
+    if (hlen != ws.MAX_HDR) @memmove(region[hlen..][0..plen], region[ws.MAX_HDR..][0..plen]);
+    write_lens[id] += @as(usize, hlen) + plen;
+    cflags[id].ws_close_after_write = true;
+    if (!cflags[id].ws_writing) wsKick(id);
+    return true;
+}
+
 pub fn wsSendClose(id: usize, code: u16) void {
     if (states[id] == .closing) return;
     if (!cflags[id].ws_open) {
         closeConn(id);
         return;
     }
-    if (!cflags[id].ws_writing) {
-        write_lens[id] = 0;
-        write_offsets[id] = 0;
-        ws_batch[id] = 0;
-    }
-    var payload: [2]u8 = undefined;
-    payload[0] = @intCast(code >> 8);
-    payload[1] = @intCast(code & 0xff);
-    const region = wsReserve(id, ws.MAX_HDR + 2) orelse {
-        // Cannot fit: tear the connection down rather than corrupt the column.
-        wsShutdown(id);
-        closeConn(id);
-        return;
-    };
-    @memcpy(region[ws.MAX_HDR..][0..2], &payload);
-    const hlen = ws.buildHeader(region, ws.OP_CLOSE, true, 2);
-    if (hlen != ws.MAX_HDR) @memmove(region[hlen..][0..2], region[ws.MAX_HDR..][0..2]);
-    write_lens[id] += @as(usize, hlen) + 2;
-    cflags[id].ws_close_after_write = true;
-    if (!cflags[id].ws_writing) wsKick(id);
+    _ = wsSendCloseReason(id, slot_gen[id], code, "");
 }
 
 fn wsSendCloseEcho(id: usize, payload: []const u8) void {
@@ -2889,12 +3092,12 @@ fn wsNotifyClose(id: usize) void {
 
 fn wsShutdown(id: usize) void {
     if (!cflags[id].ws_open) return;
+    cflags[id].ws_open = false;
     wsNotifyClose(id);
     if (ws_sockets[id]) |v| {
         c.freeValue(handler_ctx, v);
         ws_sockets[id] = null;
     }
-    cflags[id].ws_open = false;
     ws_partial_len[id] = 0;
     ws_frame_rem[id] = 0;
     cflags[id].ws_frame_fin = false;
@@ -2935,6 +3138,9 @@ fn tryUpgrade(id: usize, l: *xev.Loop, headers_end: usize, pr: *const ParsedRequ
     buf_lens[id] = rest;
     hdr_scan_off[id] = 0;
     req_consumed[id] = 0;
+    ws_conn_id[id] = next_ws_conn_id;
+    next_ws_conn_id +%= 1;
+    if (next_ws_conn_id == 0) next_ws_conn_id = 1;
     cflags[id].ws_open = true;
     cflags[id].ws_writing = true;
     cflags[id].ws_close_after_write = false;
@@ -2954,8 +3160,9 @@ fn tryUpgrade(id: usize, l: *xev.Loop, headers_end: usize, pr: *const ParsedRequ
 
 fn closeConn(id: usize) void {
     if (conn_stream[id]) |s_idx| {
-        readable_stream.setHttpConn(s_idx, null);
+        readable_stream.releaseHttpStream(s_idx, conn_stream_gen[id], @intCast(id));
         conn_stream[id] = null;
+        conn_stream_gen[id] = 0;
     }
     if (conn_stream_val[id]) |v| {
         if (handler_ctx) |ctx| c.freeValue(ctx, v);
@@ -3307,7 +3514,7 @@ fn processPlaintext(id: usize, l: *xev.Loop) void {
         // B1 FIX: iterate instead of recursing (was: tail-call
         // processPlaintext per consumed frame — stack grew ~16KB per
         // frame in a burst; now bounded flat).
-        while (true) {
+        for (0..4096) |_| {
             const used = http2_mod.onRecv(id, read_bufs[id][0..buf_lens[id]], l);
             if (used == http2_mod.FATAL) {
                 closeConn(id);
@@ -3324,6 +3531,9 @@ fn processPlaintext(id: usize, l: *xev.Loop) void {
             // Progress made: re-feed immediately. Otherwise (incomplete
             // frame, nothing consumed) fall through and wait for more bytes.
             if (used == 0) break;
+        } else {
+            closeConn(id);
+            return;
         }
         states[id] = .reading;
         // NOTE: never tlsPump() here. pumpWrite (via onRecv's flushNow
@@ -3548,8 +3758,10 @@ pub fn writeCb(
                 wsNotifyOpen(id);
             }
             if (cflags[id].ws_close_after_write) {
-                wsShutdown(id);
-                hardClose(id);
+                if (!cflags[id].ws_writing) {
+                    wsShutdown(id);
+                    hardClose(id);
+                }
                 return .disarm;
             }
         } else if (conn_stream[id]) |stream_idx| {
@@ -3645,11 +3857,13 @@ pub fn writeCb(
             wsNotifyOpen(id);
         }
         if (cflags[id].ws_close_after_write) {
-            wsShutdown(id);
-            closeConn(id);
+            if (!cflags[id].ws_writing) {
+                wsShutdown(id);
+                closeConn(id);
+            }
             return .disarm;
         }
-        if (!cflags[id].ws_read_armed) {
+        if (!cflags[id].ws_writing and !cflags[id].ws_read_armed) {
             states[id] = .reading;
             armReadId(id, l);
         }
@@ -3976,6 +4190,7 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
         conn_chunk_len[i] = 0;
         conn_chunk_off[i] = 0;
         conn_chunk_cstr[i] = null;
+        conn_chunk_owned[i] = null;
     }
     free_count = max_conn;
     @memset(read_armed_bits, 0);

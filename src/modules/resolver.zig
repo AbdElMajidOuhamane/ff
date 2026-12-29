@@ -77,7 +77,7 @@ fn resolveBare(allocator: Allocator, importer_dir: []const u8, specifier: []cons
     defer allocator.free(dir);
     var first: ?[]u8 = null;
     defer if (first) |f| allocator.free(f);
-    while (true) {
+    for (0..256) |_| {
         const cand = try std.fmt.allocPrint(allocator, "{s}/node_modules/{s}", .{ dir, pkg });
         defer allocator.free(cand);
         if (first == null) first = try allocator.dupe(u8, cand);

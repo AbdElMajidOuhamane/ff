@@ -144,7 +144,7 @@ pub fn pumpMicrotasks(ctx: *c.Context) void {
         defer interrupt.leaveJsAuto(idx);
 
         var pctx: ?*c.Context = undefined;
-        while (true) {
+        for (0..1_000_000) |_| {
             const rc = c.executePendingJob(rt, &pctx);
             if (rc == 0) break;
             if (rc < 0) reportUncaught(pctx orelse ctx, "Uncaught (in promise)");

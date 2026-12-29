@@ -12,14 +12,19 @@ const Vec16 = @Vector(SIMD_WIDTH, u8);
 const HEX_LOWER = "0123456789abcdef";
 
 threadlocal var tls_bin_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_bin_scratch_in_use: bool = false;
 
 fn acquireScratch() *std.ArrayList(u8) {
+    assert(!tls_bin_scratch_in_use);
+    tls_bin_scratch_in_use = true;
     tls_bin_scratch.clearRetainingCapacity();
     return &tls_bin_scratch;
 }
 
 fn releaseScratch(buf: *std.ArrayList(u8)) void {
     assert(buf == &tls_bin_scratch);
+    assert(tls_bin_scratch_in_use);
+    tls_bin_scratch_in_use = false;
     if (buf.capacity > SCRATCH_RETAIN_MAX) {
         buf.deinit(gpa);
         buf.* = .empty;
@@ -28,24 +33,33 @@ fn releaseScratch(buf: *std.ArrayList(u8)) void {
     }
 }
 
+fn clearPendingException(ctx: ?*c.Context) void {
+    if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+}
+
 fn getUint8Slice(ctx: ?*c.Context, val: c.Value) ?[]const u8 {
     var len: usize = 0;
     if (c.getUint8Array(ctx, &len, val)) |ptr| {
+        clearPendingException(ctx);
         return ptr[0..len];
     }
+    clearPendingException(ctx);
     var byte_off: usize = 0;
     var byte_len: usize = 0;
     var bpe: usize = 0;
     const ab_val = c.getTypedArrayBuffer(ctx, val, &byte_off, &byte_len, &bpe);
     if (c.isException(ab_val) != 0) {
-        const exc = c.getException(ctx);
-        c.freeValue(ctx, exc);
+        clearPendingException(ctx);
         return null;
     }
     defer c.freeValue(ctx, ab_val);
     var total_len: usize = 0;
-    const ptr = c.getArrayBuffer(ctx, &total_len, ab_val) orelse return null;
-    return ptr[byte_off .. byte_off + byte_len];
+    const ptr = c.getArrayBuffer(ctx, &total_len, ab_val) orelse {
+        clearPendingException(ctx);
+        return null;
+    };
+    if (byte_off > total_len or byte_len > total_len - byte_off) return null;
+    return ptr[byte_off..][0..byte_len];
 }
 
 /// SIMD-accelerated byte substring search.
@@ -187,16 +201,20 @@ fn uint8Concat(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
         return c.throwTypeError(ctx, "Uint8Array.concat requires an array of Uint8Arrays");
     }
     const len_val = c.getPropertyStr(ctx, argv[0], "length");
+    if (c.isException(len_val) != 0) return c.JS_EXCEPTION;
     defer c.freeValue(ctx, len_val);
     var count: u32 = 0;
     if (c.toUint32(ctx, &count, len_val) < 0) return c.JS_EXCEPTION;
 
-    const scratch = acquireScratch();
-    defer releaseScratch(scratch);
+    const use_tls = !tls_bin_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const scratch = if (use_tls) acquireScratch() else &local_buf;
+    defer if (use_tls) releaseScratch(scratch) else local_buf.deinit(gpa);
 
     var idx: u32 = 0;
     while (idx < count) : (idx += 1) {
         const item = c.getPropertyUint32(ctx, argv[0], idx);
+        if (c.isException(item) != 0) return c.JS_EXCEPTION;
         defer c.freeValue(ctx, item);
         const slice = getUint8Slice(ctx, item) orelse {
             return c.throwTypeError(ctx, "Uint8Array.concat: element is not a TypedArray");
@@ -211,29 +229,33 @@ fn uint8Concat(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
 }
 
 fn uint8IndexOfBytes(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const haystack = getUint8Slice(ctx, this_val) orelse {
+    if (getUint8Slice(ctx, this_val) == null) {
         return c.throwTypeError(ctx, "indexOfBytes requires a TypedArray");
-    };
+    }
     if (argc < 1) return c.newInt32(ctx, -1);
 
+    // Coerce needle (if not a TypedArray) and start offset BEFORE holding
+    // raw borrowed slices so toString()/valueOf() cannot detach them.
     var owned: ?[]u8 = null;
     defer if (owned) |o| gpa.free(o);
-    const needle = getUint8Slice(ctx, argv[0]) orelse blk: {
+    const needle_is_ta = getUint8Slice(ctx, argv[0]) != null;
+    if (!needle_is_ta) {
         var slen: usize = 0;
         const cstr = c.toCStringLen(ctx, &slen, argv[0]) orelse return c.JS_EXCEPTION;
         defer c.freeCString(ctx, cstr);
-        const dup = gpa.dupe(u8, cstr[0..slen]) catch return c.throwOutOfMemory(ctx);
-        owned = dup;
-        break :blk dup;
-    };
+        owned = gpa.dupe(u8, cstr[0..slen]) catch return c.throwOutOfMemory(ctx);
+    }
 
     var start: usize = 0;
     if (argc > 1) {
         var off: i64 = 0;
-        if (c.toInt64(ctx, &off, argv[1]) == 0 and off > 0) {
-            start = @intCast(off);
-        }
+        if (c.toInt64(ctx, &off, argv[1]) != 0) return c.JS_EXCEPTION;
+        if (off > 0) start = @intCast(off);
     }
+
+    // Re-acquire borrowed slices after all JS coercions have finished.
+    const haystack = getUint8Slice(ctx, this_val) orelse "";
+    const needle = if (owned) |o| o else (getUint8Slice(ctx, argv[0]) orelse "");
     const found = indexOfBytesSimd(haystack, needle, start) orelse return c.newInt32(ctx, -1);
     return c.newInt64(ctx, @intCast(found));
 }

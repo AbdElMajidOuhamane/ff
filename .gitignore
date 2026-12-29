@@ -6,7 +6,7 @@ zig-pkg
 vendor/quickjs/
 bench/
 examples
-vendor/bearssl 
+vendor/boringssl
 tests
 vendor/sqlite
 vendor/nghttp2

@@ -153,7 +153,7 @@ fn appendFormEncoded(out: *std.ArrayList(u8), raw: []const u8) void {
 fn compareUtf16CodeUnits(a: []const u8, b: []const u8) std.math.Order {
     var ia = std.unicode.Utf8View.initUnchecked(a).iterator();
     var ib = std.unicode.Utf8View.initUnchecked(b).iterator();
-    while (true) {
+    for (0..@max(a.len, b.len) + 1) |_| {
         const ca = ia.nextCodepoint();
         const cb = ib.nextCodepoint();
         if (ca == null and cb == null) return .eq;
@@ -174,6 +174,7 @@ fn compareUtf16CodeUnits(a: []const u8, b: []const u8) std.math.Order {
         if (la < lb) return .lt;
         if (la > lb) return .gt;
     }
+    return .eq;
 }
 
 // ============================================================
@@ -253,7 +254,7 @@ pub const URLSearchParamsData = struct {
         if (strip_leading_q and str.len > 0 and str[0] == '?') str = str[1..];
         if (str.len == 0) return;
         var rest = str;
-        while (true) {
+        for (0..str.len + 1) |_| {
             const amp = std.mem.indexOfScalar(u8, rest, '&');
             const pair_str = if (amp) |a| rest[0..a] else rest;
             if (pair_str.len > 0) {
@@ -364,11 +365,12 @@ fn requireSPData(ctx: ?*c.Context, this_val: c.Value) ?*URLSearchParamsData {
 // URLSearchParams callbacks
 // ============================================================
 fn spGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.get requires 1 argument");
     var name_buf: [128]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_EXCEPTION;
     defer name.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (data.getFirst(name.slice)) |v| {
         return zigStringToJS(ctx, v);
     }
@@ -376,11 +378,12 @@ fn spGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
 }
 
 fn spGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.getAll requires 1 argument");
     var name_buf: [128]u8 = undefined;
     const name = extractStringAuto(ctx, argv[0], &name_buf) orelse return c.JS_EXCEPTION;
     defer name.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     const vals = data.getAllValues(name.slice);
     const arr = c.newArray(ctx);
     for (vals, 0..) |v, i| {
@@ -390,7 +393,7 @@ fn spGetAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 }
 
 fn spHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.has requires 1 argument");
     var name_buf: [128]u8 = undefined;
     var val_stack: [256]u8 = undefined;
@@ -403,6 +406,7 @@ fn spHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
         val = val_ex.?.slice;
     }
     defer if (val_ex) |ex| ex.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     return if (data.hasEntry(name.slice, val)) c.JS_TRUE else c.JS_FALSE;
 }
 
@@ -465,7 +469,7 @@ fn syncUrlFromSP(ctx: ?*c.Context, sp_val: c.Value, data: *URLSearchParamsData) 
 }
 
 fn spSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 2) return c.throwTypeError(ctx, "URLSearchParams.set requires 2 arguments");
     var name_buf: [128]u8 = undefined;
     var value_buf: [256]u8 = undefined;
@@ -473,13 +477,14 @@ fn spSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
     defer name.deinit();
     const value = extractStringAuto(ctx, argv[1], &value_buf) orelse return c.JS_EXCEPTION;
     defer value.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.setEntry(name.slice, value.slice);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
 }
 
 fn spAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 2) return c.throwTypeError(ctx, "URLSearchParams.append requires 2 arguments");
     var name_buf: [128]u8 = undefined;
     var value_buf: [256]u8 = undefined;
@@ -487,13 +492,14 @@ fn spAppend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
     defer name.deinit();
     const value = extractStringAuto(ctx, argv[1], &value_buf) orelse return c.JS_EXCEPTION;
     defer value.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.appendPair(name.slice, value.slice);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
 }
 
 fn spDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.delete requires 1 argument");
     var name_buf: [128]u8 = undefined;
     var val_stack: [256]u8 = undefined;
@@ -506,6 +512,7 @@ fn spDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
         val = val_ex.?.slice;
     }
     defer if (val_ex) |ex| ex.deinit();
+    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     data.deleteEntry(name.slice, val);
     syncUrlFromSP(ctx, this_val, data);
     return c.JS_UNDEFINED;
@@ -624,14 +631,19 @@ fn spValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callc
     return createSPIterator(ctx, this_val, .values);
 }
 
+const MAX_SP_FOREACH_ITERS: usize = 1_000_000;
+
 fn spForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+    _ = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "URLSearchParams.forEach requires a callback");
     const callback = argv[0];
     if (c.isFunction(ctx, callback) == 0) return c.throwTypeError(ctx, "URLSearchParams.forEach callback must be a function");
     const this_arg = if (argc > 1) argv[1] else c.JS_UNDEFINED;
     var i: usize = 0;
-    while (i < data.entries.items.len) : (i += 1) {
+    while (i < MAX_SP_FOREACH_ITERS) : (i += 1) {
+        // Re-read opaque each iteration: callback may mutate parent URL or entries.
+        const data = requireSPData(ctx, this_val) orelse return c.JS_EXCEPTION;
+        if (i >= data.entries.items.len) break;
         const e = data.entries.items[i];
         const v = zigStringToJS(ctx, data.valueOf(e));
         const n = zigStringToJS(ctx, data.nameOf(e));
@@ -1264,18 +1276,22 @@ fn setUrlField(ctx: ?*c.Context, this_val: c.Value, field: UrlField, raw_unclean
     if (!ok) return;
 
     const block = parseUrlAbsolute(buf.items) catch return;
+    replaceUrlBlock(ctx, this_val, old, block);
+}
+
+fn replaceUrlBlock(ctx: ?*c.Context, this_val: c.Value, old: *UrlData, new_block: *UrlBlock) void {
     const sp_obj = c.getPropertyStr(ctx, this_val, "searchParams");
     defer c.freeValue(ctx, sp_obj);
-    if (c.getOpaque2(ctx, sp_obj, sp_class_id) != null) {
-        block.sp.block = block;
-        block.retain();
-        c.setOpaque(sp_obj, &block.sp);
-        old.block.release();
-        old.block.release();
-    } else {
-        old.block.release();
+    if (c.getOpaque2(ctx, sp_obj, sp_class_id)) |sp_ptr| {
+        if (sp_ptr == @as(*anyopaque, @ptrCast(&old.block.sp))) {
+            new_block.sp.block = new_block;
+            new_block.retain();
+            c.setOpaque(sp_obj, &new_block.sp);
+            old.block.release();
+        }
     }
-    c.setOpaque(this_val, &block.url);
+    c.setOpaque(this_val, &new_block.url);
+    old.block.release();
 }
 
 fn getHref(ctx: ?*c.Context, this_val: c.Value) callconv(.c) c.Value {
@@ -1332,18 +1348,7 @@ fn setHref(ctx: ?*c.Context, this_val: c.Value, val: c.Value) callconv(.c) c.Val
     defer gpa.free(cleaned);
     const old = extractUrlData(ctx, this_val) orelse return c.throwTypeError(ctx, "Illegal invocation");
     const block = parseUrlAbsolute(cleaned) catch return c.throwTypeError(ctx, "Invalid URL");
-    const sp_obj = c.getPropertyStr(ctx, this_val, "searchParams");
-    defer c.freeValue(ctx, sp_obj);
-    if (c.getOpaque2(ctx, sp_obj, sp_class_id) != null) {
-        block.sp.block = block;
-        block.retain();
-        c.setOpaque(sp_obj, &block.sp);
-        old.block.release();
-        old.block.release();
-    } else {
-        old.block.release();
-    }
-    c.setOpaque(this_val, &block.url);
+    replaceUrlBlock(ctx, this_val, old, block);
     return c.JS_UNDEFINED;
 }
 fn setProtocol(ctx: ?*c.Context, this_val: c.Value, val: c.Value) callconv(.c) c.Value {
@@ -1488,7 +1493,7 @@ fn createUrlJsObject(ctx: ?*c.Context, data: *UrlData) c.Value {
     data.block.sp.block = data.block;
     data.block.retain();
     const sp_obj = createSPJsObject(ctx, &data.block.sp);
-    _ = c.definePropertyValueStr(ctx, obj, "searchParams", sp_obj, c.PROP_ENUMERABLE | c.PROP_CONFIGURABLE);
+    _ = c.definePropertyValueStr(ctx, obj, "searchParams", sp_obj, c.PROP_ENUMERABLE);
     return obj;
 }
 
@@ -1588,8 +1593,11 @@ pub fn setup(ctx: *c.Context) void {
             .class_name = "URLSearchParams",
             .finalizer = spFinalizer,
         };
-        if (sp_class_id == 0) _ = c.newClassID(rt, &sp_class_id);
-        _ = c.newClass(rt, sp_class_id, &sp_def);
+        if (!web_events.isClassNamed(ctx, rt, sp_class_id, "URLSearchParams")) {
+            sp_class_id = 0;
+            _ = c.newClassID(rt, &sp_class_id);
+            _ = c.newClass(rt, sp_class_id, &sp_def);
+        }
         const sp_proto = c.newObject(ctx);
         const sp_methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
             .{ .name = "get", .func = &spGet, .len = 1 },
@@ -1629,8 +1637,11 @@ pub fn setup(ctx: *c.Context) void {
             .finalizer = spIterFinalizer,
             .gc_mark = spIterGcMark,
         };
-        if (sp_iter_class_id == 0) _ = c.newClassID(rt, &sp_iter_class_id);
-        _ = c.newClass(rt, sp_iter_class_id, &iter_def);
+        if (!web_events.isClassNamed(ctx, rt, sp_iter_class_id, "URLSearchParams Iterator")) {
+            sp_iter_class_id = 0;
+            _ = c.newClassID(rt, &sp_iter_class_id);
+            _ = c.newClass(rt, sp_iter_class_id, &iter_def);
+        }
         const iter_proto = c.newObject(ctx);
         _ = c.definePropertyValueStr(ctx, iter_proto, "next", c.newCFunction(ctx, &spIterNext, "next", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
         _ = c.definePropertyValue(ctx, iter_proto, sym_atom, c.newCFunction(ctx, &spIterSelf, "[Symbol.iterator]", 0), c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
@@ -1649,8 +1660,11 @@ pub fn setup(ctx: *c.Context) void {
             .class_name = "URL",
             .finalizer = urlFinalizer,
         };
-        if (url_class_id == 0) _ = c.newClassID(rt, &url_class_id);
-        _ = c.newClass(rt, url_class_id, &url_def);
+        if (!web_events.isClassNamed(ctx, rt, url_class_id, "URL")) {
+            url_class_id = 0;
+            _ = c.newClassID(rt, &url_class_id);
+            _ = c.newClass(rt, url_class_id, &url_def);
+        }
         const url_proto = c.newObject(ctx);
         const url_methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
             .{ .name = "toString", .func = &urlToString, .len = 0 },

@@ -10,6 +10,7 @@ const fetch_api = @import("../api/fetch.zig");
 const process_api = @import("../api/process.zig");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 pub const server_running = &http_native.server_running;
 
@@ -61,11 +62,24 @@ fn dupeJsString(ctx: ?*c.Context, val: c.Value) ?[]u8 {
 /// TLS input auto-detection: "-----BEGIN..." is PEM content (returned as-is),
 /// anything else is a file path read from cwd (fresh allocation).
 /// Caller frees the result unless it is the same pointer as `owned`.
-fn resolvePem(owned: []u8) ?[]u8 {
+fn resolvePemChecked(ctx: ?*c.Context, owned: []u8, api_name: []const u8) ?[]u8 {
     if (std.mem.startsWith(u8, owned, "-----BEGIN ")) return owned;
-    const io = tls.client().io;
-    return std.Io.Dir.cwd().readFileAlloc(io, owned, std.heap.page_allocator, .limited(512 * 1024)) catch {
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = perm.canonicalizeInput(owned, &canon_buf) catch {
+        if (perm.global().checkPath(.read, owned) == .denied) {
+            _ = deny.throw(ctx, api_name, .read, owned);
+            return null;
+        }
+        throwTypeError(ctx, "could not read TLS file");
+        return null;
+    };
+    if (perm.global().checkPath(.read, canon) == .denied) {
+        _ = deny.throw(ctx, api_name, .read, canon);
+        return null;
+    }
+    return safe_open.readFileCanon(std.heap.page_allocator, canon, 512 * 1024) catch {
         std.debug.print("[https] could not read TLS file '{s}'\n", .{owned});
+        throwTypeError(ctx, "could not read TLS file");
         return null;
     };
 }
@@ -82,7 +96,7 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
         return true; // no tls requested — plain http
     }
     if (!tls_server.available) {
-        throwTypeError(ctx, "built without TLS (rebuild without -Dbearssl=false)");
+        throwTypeError(ctx, "built without TLS (rebuild without -Dboringssl=false)");
         return false;
     }
     tls.init();
@@ -107,30 +121,9 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
     };
     defer std.heap.page_allocator.free(key_str);
 
-    // A path here was chosen by JS, so it is a file read like any other.
-    // Inline PEM content needs no filesystem access.
-    if (!std.mem.startsWith(u8, cert_str, "-----BEGIN ")) {
-        if (perm.global().checkPath(.read, cert_str) == .denied) {
-            _ = deny.throw(ctx, "http.serve tls.cert", .read, cert_str);
-            return false;
-        }
-    }
-    if (!std.mem.startsWith(u8, key_str, "-----BEGIN ")) {
-        if (perm.global().checkPath(.read, key_str) == .denied) {
-            _ = deny.throw(ctx, "http.serve tls.key", .read, key_str);
-            return false;
-        }
-    }
-
-    const cert_pem = resolvePem(cert_str) orelse {
-        throwTypeError(ctx, "could not read tls.cert");
-        return false;
-    };
+    const cert_pem = resolvePemChecked(ctx, cert_str, "http.serve tls.cert") orelse return false;
     defer if (cert_pem.ptr != cert_str.ptr) std.heap.page_allocator.free(cert_pem);
-    const key_pem = resolvePem(key_str) orelse {
-        throwTypeError(ctx, "could not read tls.key");
-        return false;
-    };
+    const key_pem = resolvePemChecked(ctx, key_str, "http.serve tls.key") orelse return false;
     defer if (key_pem.ptr != key_str.ptr) std.heap.page_allocator.free(key_pem);
 
     tls_server.initServer(cert_pem, key_pem) catch |e| {
@@ -143,7 +136,7 @@ fn loadTlsFromOptions(ctx: ?*c.Context, opts_val: c.Value) bool {
     // fetch/wss client trust it (same as --cert). Process-lifetime by design.
     // (Skipped for inline PEM content.)
     if (cert_pem.ptr != cert_str.ptr) {
-        tls.addCaFile(cert_str);
+        tls.addCaPem(cert_pem);
     }
 
     http_native.enableTls();

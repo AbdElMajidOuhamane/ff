@@ -14,6 +14,7 @@ const http = @import("../net/http.zig");
 const cron_api = @import("../api/cron.zig");
 const crypto_api = @import("../api/crypto.zig");
 const url_api = @import("../api/url.zig");
+const url_pattern_api = @import("../api/url_pattern.zig");
 const text_encoding = @import("../api/text_encoding.zig");
 const fetch_api = @import("../api/fetch.zig");
 const fs_api = @import("../api/fs.zig");
@@ -29,6 +30,17 @@ const s3 = @import("../api/s3.zig");
 const schema = @import("../api/schema.zig");
 const web_store = @import("../api/web_store.zig");
 const logger = @import("../api/logger.zig");
+const kv_api = @import("../api/kv.zig");
+const queue_api = @import("../api/queue.zig");
+const embed_api = @import("../api/embed.zig");
+const metrics_api = @import("../api/metrics.zig");
+const sandbox_api = @import("../api/sandbox_api.zig");
+const pubsub_api = @import("../api/pubsub.zig");
+const message_channel_api = @import("../api/message_channel.zig");
+const dns_api = @import("../api/dns.zig");
+const toml_native = @import("../api/toml_native.zig");
+const csv_native = @import("../api/csv_native.zig");
+const resilience = @import("../api/resilience.zig");
 
 // ── TigerStyle Lazy Global API Registry ─────────────────────────────────────
 // Heavy subsystems are registered as self-replacing getters on `globalThis`
@@ -37,7 +49,7 @@ const logger = @import("../api/logger.zig");
 // runs `setup(ctx)` once, and returns the real data property. Subsequent
 // accesses have zero overhead.
 
-pub const ApiId = enum(u5) {
+pub const ApiId = enum(u6) {
     sqlite,
     sql,
     ffi,
@@ -50,6 +62,7 @@ pub const ApiId = enum(u5) {
     cron,
     crypto,
     url,
+    url_pattern,
     text_encoding,
     fetch,
     fs,
@@ -65,6 +78,14 @@ pub const ApiId = enum(u5) {
     schema,
     web_store,
     logger,
+    kv,
+    queue,
+    pubsub,
+    message_channel,
+    dns,
+    toml,
+    csv,
+    resilience,
 };
 
 const Entry = struct {
@@ -92,10 +113,14 @@ const ENTRIES = [_]Entry{
     .{ .name = "http", .api = .http, .needs_loop = true },
     .{ .name = "ff", .api = .cron, .needs_loop = true },
     .{ .name = "crypto", .api = .crypto, .needs_loop = true },
+    .{ .name = "Crypto", .api = .crypto, .needs_loop = true },
+    .{ .name = "CryptoKey", .api = .crypto, .needs_loop = true },
+    .{ .name = "SubtleCrypto", .api = .crypto, .needs_loop = true },
     .{ .name = "btoa", .api = .crypto, .needs_loop = true },
     .{ .name = "atob", .api = .crypto, .needs_loop = true },
     .{ .name = "URL", .api = .url, .needs_loop = false },
     .{ .name = "URLSearchParams", .api = .url, .needs_loop = false },
+    .{ .name = "URLPattern", .api = .url_pattern, .needs_loop = false },
     .{ .name = "TextEncoder", .api = .text_encoding, .needs_loop = false },
     .{ .name = "TextDecoder", .api = .text_encoding, .needs_loop = false },
     .{ .name = "TextEncoderStream", .api = .text_encoding, .needs_loop = false },
@@ -106,13 +131,17 @@ const ENTRIES = [_]Entry{
     .{ .name = "fs", .api = .fs, .needs_loop = true },
     .{ .name = "permissions", .api = .permissions, .needs_loop = false },
     .{ .name = "WritableStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "WritableStreamDefaultWriter", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "WritableStreamDefaultController", .api = .writable_stream, .needs_loop = false },
     .{ .name = "TransformStream", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "TransformStreamDefaultController", .api = .writable_stream, .needs_loop = false },
+    .{ .name = "MessageChannel", .api = .message_channel, .needs_loop = false },
+    .{ .name = "MessagePort", .api = .message_channel, .needs_loop = false },
     .{ .name = "CountQueuingStrategy", .api = .writable_stream, .needs_loop = false },
     .{ .name = "ByteLengthQueuingStrategy", .api = .writable_stream, .needs_loop = false },
     .{ .name = "CompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "DecompressionStream", .api = .compression, .needs_loop = false },
     .{ .name = "Router", .api = .router, .needs_loop = false },
-    .{ .name = "URLPattern", .api = .router, .needs_loop = false },
     .{ .name = "escapeHtml", .api = .text_utils, .needs_loop = false },
     .{ .name = "redis", .api = .redis, .needs_loop = true },
     .{ .name = "Redis", .api = .redis, .needs_loop = true },
@@ -133,16 +162,25 @@ const ENTRIES = [_]Entry{
     .{ .name = "RateLimiter", .api = .web_store, .needs_loop = false },
     .{ .name = "log", .api = .logger, .needs_loop = false },
     .{ .name = "Logger", .api = .logger, .needs_loop = false },
+    .{ .name = "KV", .api = .kv, .needs_loop = false },
+    .{ .name = "Queue", .api = .queue, .needs_loop = true },
+    .{ .name = "pubsub", .api = .pubsub, .needs_loop = true },
+    .{ .name = "BroadcastChannel", .api = .pubsub, .needs_loop = true },
+    .{ .name = "dns", .api = .dns, .needs_loop = true },
+    .{ .name = "TOML", .api = .toml, .needs_loop = false },
+    .{ .name = "CSV", .api = .csv, .needs_loop = false },
+    .{ .name = "CircuitBreaker", .api = .resilience, .needs_loop = false },
+    .{ .name = "retry", .api = .resilience, .needs_loop = true },
 };
 
 comptime {
-    // Bitmask fits in u32.
-    assert(@typeInfo(ApiId).@"enum".field_names.len <= 32);
+    // Bitmask fits in u64.
+    assert(@typeInfo(ApiId).@"enum".field_names.len <= 64);
     // Magic index fits in c_int.
     assert(ENTRIES.len <= 128);
 }
 
-var initialized_mask: u32 = 0;
+var initialized_mask: u64 = 0;
 var g_ensure_loop: ?*const fn () void = null;
 var g_setup_fn: ?*const fn (?*qjs.Context, ApiId) void = null;
 
@@ -153,12 +191,12 @@ pub fn reset() void {
 }
 
 pub fn isInitialized(api: ApiId) bool {
-    const bit: u32 = @as(u32, 1) << @backingInt(api);
+    const bit: u64 = @as(u64, 1) << @backingInt(api);
     return (initialized_mask & bit) != 0;
 }
 
 fn markInitialized(api: ApiId) void {
-    const bit: u32 = @as(u32, 1) << @backingInt(api);
+    const bit: u64 = @as(u64, 1) << @backingInt(api);
     initialized_mask |= bit;
 }
 
@@ -174,9 +212,15 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .udp => udp_api.setup(ctx),
         .tcp => tcp_api.setup(ctx.?),
         .http => http.setup(ctx),
-        .cron => cron_api.setup(ctx.?),
+        .cron => {
+            cron_api.setup(ctx.?);
+            embed_api.setup(ctx.?);
+            metrics_api.setup(ctx.?);
+            sandbox_api.setup(ctx.?);
+        },
         .crypto => crypto_api.setup(ctx.?),
         .url => url_api.setup(ctx.?),
+        .url_pattern => url_pattern_api.setup(ctx.?),
         .text_encoding => text_encoding.setup(ctx.?),
         .fetch => fetch_api.setup(ctx),
         .fs => fs_api.setup(ctx.?),
@@ -192,6 +236,14 @@ fn runSetup(ctx: ?*qjs.Context, api: ApiId) void {
         .schema => schema.setup(ctx),
         .web_store => web_store.setup(ctx),
         .logger => logger.setup(ctx),
+        .kv => kv_api.setup(ctx.?),
+        .queue => queue_api.setup(ctx.?),
+        .pubsub => pubsub_api.setup(ctx.?),
+        .message_channel => message_channel_api.setup(ctx),
+        .dns => dns_api.setup(ctx.?),
+        .toml => toml_native.setup(ctx.?),
+        .csv => csv_native.setup(ctx.?),
+        .resilience => resilience.setup(ctx),
     }
 }
 
@@ -243,7 +295,8 @@ fn lazyGetter(
     magic: c_int,
 ) callconv(.c) qjs.Value {
     assert(ctx != null);
-    assert(magic >= 0 and magic < ENTRIES.len);
+    assert(magic >= 0);
+    assert(magic < ENTRIES.len);
     const entry = ENTRIES[@intCast(magic)];
 
     const global = qjs.getGlobalObject(ctx);
@@ -269,7 +322,8 @@ fn lazySetter(
     magic: c_int,
 ) callconv(.c) qjs.Value {
     assert(ctx != null);
-    assert(magic >= 0 and magic < ENTRIES.len);
+    assert(magic >= 0);
+    assert(magic < ENTRIES.len);
     const entry = ENTRIES[@intCast(magic)];
 
     const atom = qjs.newAtom(ctx, entry.name.ptr);
@@ -303,6 +357,16 @@ fn testSetupStub(ctx: ?*qjs.Context, api: ApiId) void {
         .compression => _ = qjs.definePropertyValueStr(ctx, global, "CompressionStream", fn_stub, qjs.PROP_C_W_E),
         .router => _ = qjs.definePropertyValueStr(ctx, global, "Router", fn_stub, qjs.PROP_C_W_E),
         .text_utils => _ = qjs.definePropertyValueStr(ctx, global, "escapeHtml", fn_stub, qjs.PROP_C_W_E),
+        .kv => {
+            const obj = qjs.newObject(ctx);
+            _ = qjs.definePropertyValueStr(ctx, global, "KV", obj, qjs.PROP_C_W_E);
+            qjs.freeValue(ctx, fn_stub);
+        },
+        .queue => {
+            const obj = qjs.newObject(ctx);
+            _ = qjs.definePropertyValueStr(ctx, global, "Queue", obj, qjs.PROP_C_W_E);
+            qjs.freeValue(ctx, fn_stub);
+        },
         .http => {
             const obj = qjs.newObject(ctx);
             _ = qjs.definePropertyValueStr(ctx, global, "http", obj, qjs.PROP_C_W_E);
@@ -324,7 +388,7 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     defer qjs.freeValue(ctx, global);
     installAllWith(ctx, global, testEnsureLoop, testSetupStub);
 
-    try std.testing.expectEqual(@as(u32, 0), initialized_mask);
+    try std.testing.expectEqual(@as(u64, 0), initialized_mask);
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
 
     // 1. Access URL (needs_loop = false): initializes .url only, not .sqlite or .ffi.
@@ -359,7 +423,8 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
         \\typeof WritableStream === 'function' &&
         \\typeof CompressionStream === 'function' &&
         \\typeof Router === 'function' &&
-        \\typeof escapeHtml === 'function';
+        \\typeof escapeHtml === 'function' &&
+        \\typeof KV === 'object';
     ;
     const r4 = qjs.eval(ctx, js_new.ptr, js_new.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
     defer qjs.freeValue(ctx, r4);
@@ -368,13 +433,15 @@ test "lazy_api: zero init on boot, self-replacing getter, and setter override" {
     try std.testing.expect(isInitialized(.compression));
     try std.testing.expect(isInitialized(.router));
     try std.testing.expect(isInitialized(.text_utils));
+    try std.testing.expect(isInitialized(.kv));
     try std.testing.expectEqual(@as(u32, 0), test_loop_calls);
 
     // 5. Accessing loop-dependent API triggers ensure_loop_fn once.
-    const js_http = "typeof http === 'object' && typeof http === 'object'";
+    const js_http = "typeof http === 'object' && typeof http === 'object' && typeof Queue === 'object'";
     const r5 = qjs.eval(ctx, js_http.ptr, js_http.len, "<test>", qjs.EVAL_TYPE_GLOBAL);
     defer qjs.freeValue(ctx, r5);
     try std.testing.expect(qjs.toBool(ctx, r5) == 1);
     try std.testing.expect(isInitialized(.http));
-    try std.testing.expectEqual(@as(u32, 1), test_loop_calls);
+    try std.testing.expect(isInitialized(.queue));
+    try std.testing.expectEqual(@as(u32, 2), test_loop_calls);
 }

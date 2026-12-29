@@ -178,7 +178,7 @@ fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
         }
         return null;
     };
-    if (byte_offset + byte_length > size) return null;
+    if (byte_offset > size or byte_length > size - byte_offset) return null;
     if (byte_length == 0) return "";
     return base[byte_offset..][0..byte_length];
 }
@@ -197,18 +197,23 @@ fn backingBytesWithDataView(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
     defer c.freeValue(ctx, off_val);
     const len_val = c.getPropertyStr(ctx, arg, "byteLength");
     defer c.freeValue(ctx, len_val);
+    // Coerce offset/length before acquiring the raw ArrayBuffer pointer so
+    // valueOf/toString hooks cannot detach inner_buf while base is held.
+    var dv_off: i64 = 0;
+    var dv_len: i64 = 0;
+    if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) {
+        if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
+        return "";
+    }
+    if (dv_off < 0 or dv_len < 0) return "";
     var total_len: usize = 0;
     const base = c.getArrayBuffer(ctx, &total_len, inner_buf) orelse {
         if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
         return "";
     };
-    var dv_off: i64 = 0;
-    var dv_len: i64 = 0;
-    if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) return "";
-    if (dv_off < 0 or dv_len < 0) return "";
     const off_u: usize = @intCast(dv_off);
     const len_u: usize = @intCast(dv_len);
-    if (off_u + len_u > total_len) return "";
+    if (off_u > total_len or len_u > total_len - off_u) return "";
     return if (len_u == 0) "" else base[off_u..][0..len_u];
 }
 
@@ -628,12 +633,16 @@ fn blobTextStream(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value)
 }
 
 pub fn setup(ctx: ?*c.Context) void {
+    const rt = c.getRuntime(ctx);
     var class_def = c.ClassDef{
         .class_name = "Blob",
         .finalizer = blobFinalizer,
     };
-    _ = c.newClassID(c.getRuntime(ctx), &blob_class_id);
-    _ = c.newClass(c.getRuntime(ctx), blob_class_id, &class_def);
+    if (!web_events.isClassNamed(ctx, rt, blob_class_id, "Blob")) {
+        blob_class_id = 0;
+        _ = c.newClassID(rt, &blob_class_id);
+        _ = c.newClass(rt, blob_class_id, &class_def);
+    }
 
     const proto = c.newObject(ctx);
     const methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
@@ -660,8 +669,11 @@ pub fn setup(ctx: ?*c.Context) void {
         .class_name = "File",
         .finalizer = fileFinalizer,
     };
-    _ = c.newClassID(c.getRuntime(ctx), &file_class_id);
-    _ = c.newClass(c.getRuntime(ctx), file_class_id, &file_def);
+    if (!web_events.isClassNamed(ctx, rt, file_class_id, "File")) {
+        file_class_id = 0;
+        _ = c.newClassID(rt, &file_class_id);
+        _ = c.newClass(rt, file_class_id, &file_def);
+    }
     const file_proto = c.newObject(ctx);
     _ = c.setPrototype(ctx, file_proto, proto);
     c.freeValue(ctx, proto);
@@ -696,4 +708,111 @@ test "BlobData stores bytes and normalizes MIME types" {
 
     b.setTypeNormalized("Application/JSON");
     try std.testing.expectEqualStrings("application/json", b.mimeType());
+}
+
+test "blob and file: constructors, options, slice, readers, and streams" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    web_events.setup(ctx);
+    rs.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\globalThis.__blob_cov = "pending";
+        \\(async () => {
+        \\  // Empty blob + readers + streams
+        \\  const b0 = new Blob();
+        \\  if (b0.size !== 0 || b0.type !== "") return "b0-meta";
+        \\  if (Object.prototype.toString.call(b0) !== "[object Blob]") return "b0-tag";
+        \\  if ((await b0.arrayBuffer()).byteLength !== 0) return "b0-ab";
+        \\  if ((await b0.bytes()).byteLength !== 0) return "b0-bytes";
+        \\  if ((await b0.text()) !== "") return "b0-text";
+        \\  const s0r = b0.stream().getReader();
+        \\  if (!(await s0r.read()).done) return "b0-stream";
+        \\  const ts0r = b0.textStream().getReader();
+        \\  if (!(await ts0r.read()).done) return "b0-tstream";
+        \\
+        \\  // Mixed parts: string, Uint8Array, ArrayBuffer, DataView, Blob
+        \\  const ab = new Uint8Array([100]).buffer;
+        \\  const dv = new DataView(new Uint8Array([101]).buffer);
+        \\  const bMix = new Blob(["a", new Uint8Array([98]), ab, dv, new Blob(["c"])], { type: "Text/Plain" });
+        \\  if (bMix.size !== 5 || bMix.type !== "text/plain") return "mix-meta";
+        \\  if ((await bMix.text()) !== "abdec") return "mix-text:" + (await bMix.text());
+        \\  const mixAb = new Uint8Array(await bMix.arrayBuffer());
+        \\  if (mixAb.length !== 5 || mixAb[4] !== 99) return "mix-ab";
+        \\  const mixU8 = await bMix.bytes();
+        \\  if (mixU8.length !== 5 || mixU8[1] !== 98) return "mix-u8";
+        \\
+        \\  // Iterable generator + endings options + long string (>256B) + invalid type
+        \\  function* gen() { yield "x"; yield "y"; }
+        \\  if ((await new Blob(gen()).text()) !== "xy") return "gen";
+        \\  const bNat = new Blob(["a\r\nb\nc"], { endings: "native" });
+        \\  if (!(await bNat.text()).includes("a")) return "endings-native";
+        \\  const bTrans = new Blob(["a\r\nb"], { endings: "transparent" });
+        \\  if ((await bTrans.text()) !== "a\r\nb") return "endings-trans";
+        \\  const longStr = "L".repeat(300);
+        \\  if ((await new Blob([longStr]).text()).length !== 300) return "long-str";
+        \\  const bBadType = new Blob(["ok"], { type: "text/\x01plain" });
+        \\  if (bBadType.type !== "") return "bad-type:" + bBadType.type;
+        \\
+        \\  // Constructor errors
+        \\  let cErrs = 0;
+        \\  try { new Blob("not-iterable"); } catch (e) { if (e instanceof TypeError) cErrs++; }
+        \\  try { new Blob(["a"], { endings: "bogus" }); } catch (e) { if (e instanceof TypeError) cErrs++; }
+        \\  try { new File(); } catch (e) { if (e instanceof TypeError) cErrs++; }
+        \\  try { new File(null, "a"); } catch (e) { if (e instanceof TypeError) cErrs++; }
+        \\  if (cErrs !== 4) return "c-errs:" + cErrs;
+        \\
+        \\  // File constructor with and without lastModified
+        \\  const f = new File(["hi"], "note.txt", { type: "text/plain", lastModified: 123456 });
+        \\  if (!(f instanceof File) || !(f instanceof Blob)) return "f-inst";
+        \\  if (Object.prototype.toString.call(f) !== "[object File]") return "f-tag";
+        \\  if (f.name !== "note.txt" || f.lastModified !== 123456 || f.size !== 2 || f.type !== "text/plain") return "f-meta";
+        \\  const fDef = new File(["z"], "z.txt");
+        \\  if (fDef.name !== "z.txt" || typeof fDef.lastModified !== "number") return "f-def";
+        \\
+        \\  // slice() edge cases
+        \\  const bs = new Blob(["abcdef"]);
+        \\  if ((await bs.slice().text()) !== "abcdef") return "sl-all";
+        \\  if ((await bs.slice(1, 4).text()) !== "bcd") return "sl-14";
+        \\  if ((await bs.slice(-3, -1).text()) !== "de") return "sl-neg";
+        \\  if ((await bs.slice(NaN, Infinity).text()) !== "abcdef") return "sl-nan-inf";
+        \\  if ((await bs.slice(-Infinity, 100).text()) !== "abcdef") return "sl-ninf-big";
+        \\  if ((await bs.slice(4, 1).text()) !== "") return "sl-empty";
+        \\  const slType = bs.slice(0, 2, "TEXT/HTML");
+        \\  if (slType.type !== "text/html") return "sl-type:" + slType.type;
+        \\
+        \\  // UTF-8 BOM stripped in text()
+        \\  const bBom = new Blob([new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69])]);
+        \\  if ((await bBom.text()) !== "hi") return "bom";
+        \\
+        \\  // stream() and textStream() with content
+        \\  const bStr = new Blob(["hello"]);
+        \\  const sr = bStr.stream().getReader();
+        \\  const c1 = await sr.read();
+        \\  if (c1.done || c1.value.byteLength !== 5) return "stream-c1";
+        \\  if (!(await sr.read()).done) return "stream-end";
+        \\  const tsr = bStr.textStream().getReader();
+        \\  const tc1 = await tsr.read();
+        \\  if (tc1.done || tc1.value !== "hello") return "tstream-c1";
+        \\  if (!(await tsr.read()).done) return "tstream-end";
+        \\
+        \\  return "ok";
+        \\})().then(v => { globalThis.__blob_cov = v; }, e => { globalThis.__blob_cov = "ERR:" + e; });
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<blob_cov>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    const rv = c.getPropertyStr(ctx, g, "__blob_cov");
+    defer c.freeValue(ctx, rv);
+    const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+    c.runGC(rt);
 }

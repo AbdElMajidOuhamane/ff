@@ -8,6 +8,7 @@ const headers_mod = @import("../types/headers.zig");
 const builtin = @import("builtin");
 const microtasks = @import("../event/microtasks.zig");
 const perm = @import("../security/permissions.zig");
+const whatwg_url = @import("../api/whatwg_url.zig");
 
 var job_counter: counting.CountingAllocator = .{ .base = std.heap.smp_allocator };
 const gpa = if (builtin.mode == .debug)
@@ -47,6 +48,8 @@ const JOB_CLAIMED: u8 = 3;
 
 // Hot path touches only `states` + `pending` + ring indices.
 // Payload columns below are cold per-job data, never scanned in drains.
+pub const RedirectMode = enum(u8) { follow = 0, manual = 1, err = 2 };
+
 var states: [MAX_FETCH]std.atomic.Value(u8) = @splat(.{ .raw = JOB_FREE });
 var slot_gens: [MAX_FETCH]std.atomic.Value(u16) = @splat(.{ .raw = 0 });
 var aborted: [MAX_FETCH]std.atomic.Value(bool) = @splat(.{ .raw = false });
@@ -59,6 +62,7 @@ var errs: [MAX_FETCH]?[]const u8 = @splat(null);
 var url_bufs: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var uris: [MAX_FETCH]std.Uri = undefined;
 var methods: [MAX_FETCH]http.Method = undefined;
+var redirect_modes: [MAX_FETCH]RedirectMode = @splat(.follow);
 var headers: [MAX_FETCH]?*headers_mod.HeadersData = @splat(null);
 var bodies: [MAX_FETCH]?[:0]const u8 = @splat(null);
 var redirect_url_bufs: [MAX_FETCH][2048]u8 = undefined;
@@ -124,9 +128,21 @@ fn ringUnlock() void {
     ring_lock.unlock();
 }
 
+fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    std.debug.assert(free_count <= MAX_FETCH);
+    var seen: [MAX_FETCH]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_FETCH);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_FETCH) |i| free_list[i] = @intCast(MAX_FETCH - 1 - i);
     free_count = MAX_FETCH;
+    checkPoolInvariants();
 }
 fn acquireSlot() ?usize {
     if (free_count == 0) return null;
@@ -136,6 +152,7 @@ fn acquireSlot() ?usize {
     aborted[s].store(false, .release);
     active_fds[s].store(-1, .release);
     states[s].store(JOB_BUSY, .release);
+    checkPoolInvariants();
     return s;
 }
 fn releaseSlot(s: usize) void {
@@ -154,6 +171,7 @@ fn releaseSlot(s: usize) void {
     if (free_count >= MAX_FETCH) return;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 fn freeResolvers(s: usize) void {
     if (g_ctx) |ctx| {
@@ -307,6 +325,7 @@ pub fn submit(
     method: http.Method,
     headers_ptr: *headers_mod.HeadersData,
     body: ?[]const u8, // ◀ FIX-4: BORROWED (was caller-owned heap [:0])
+    redirect_mode: RedirectMode,
 ) !SubmitToken {
     poolLock();
     defer poolUnlock();
@@ -358,6 +377,7 @@ pub fn submit(
     } // ◀ FIX-4
     uris[s] = uri;
     methods[s] = method;
+    redirect_modes[s] = redirect_mode;
     headers[s] = headers_ptr;
     results[s] = null;
     errs[s] = null;
@@ -402,39 +422,16 @@ pub fn abortSlot(ctx: ?*c.Context, s: usize, gen: u16, reason: c.Value) void {
     freeResolvers(s);
 }
 fn resolveRedirectInto(out: []u8, current_url: []const u8, loc: []const u8) ?[]const u8 {
-    const scheme_sep = std.mem.indexOf(u8, current_url, "://") orelse return null;
-    const auth_start = scheme_sep + 3;
-    const auth_end = std.mem.indexOfScalarPos(u8, current_url, auth_start, '/') orelse current_url.len;
-    if (std.mem.startsWith(u8, loc, "http://") or std.mem.startsWith(u8, loc, "https://")) {
-        if (loc.len > out.len) return null;
-        @memcpy(out[0..loc.len], loc);
-        return out[0..loc.len];
-    }
-    if (std.mem.startsWith(u8, loc, "//")) {
-        const n = scheme_sep + 1;
-        if (n + loc.len > out.len) return null;
-        @memcpy(out[n..][0..loc.len], loc);
-        return out[0 .. n + loc.len];
-    }
-    if (loc.len > 0 and loc[0] == '/') {
-        if (auth_end + loc.len > out.len) return null;
-        @memcpy(out[0..auth_end], current_url[0..auth_end]);
-        @memcpy(out[auth_end..][0..loc.len], loc);
-        return out[0 .. auth_end + loc.len];
-    }
-    const path = current_url[auth_end..];
-    const q = std.mem.indexOfScalar(u8, path, '?') orelse path.len;
-    const dir_end = std.mem.lastIndexOfScalar(u8, path[0..q], '/') orelse 0;
-    if (auth_end + dir_end + 1 + loc.len > out.len) return null;
-    // FIX: join at auth_end, not auth_start. Writing the directory at
-    // auth_start overwrote the authority ("http://a.com/x/y" + "z" became
-    // "http:///x/z"), so every relative Location failed as an invalid URL.
-    var n: usize = auth_end;
-    @memcpy(out[0..auth_end], current_url[0..auth_end]);
-    @memcpy(out[n..][0 .. dir_end + 1], path[0 .. dir_end + 1]);
-    n += dir_end + 1;
-    @memcpy(out[n..][0..loc.len], loc);
-    return out[0..n];
+    var parsed = whatwg_url.parse(std.heap.smp_allocator, loc, current_url) catch return null;
+    defer parsed.deinit(std.heap.smp_allocator);
+    if (!std.ascii.eqlIgnoreCase(parsed.scheme, "http") and
+        !std.ascii.eqlIgnoreCase(parsed.scheme, "https")) return null;
+    if (parsed.host.len == 0) return null;
+    const href = parsed.formatHref(std.heap.smp_allocator) catch return null;
+    defer std.heap.smp_allocator.free(href);
+    if (href.len > out.len) return null;
+    @memcpy(out[0..href.len], href);
+    return out[0..href.len];
 }
 
 /// Headers that carry caller credentials. Stripped once a redirect leaves the
@@ -508,7 +505,7 @@ fn runJob(slot_id: u16) void {
     defer if (filtered_used_heap) filtered_view.deinit(gpa);
     var cross_origin_hdrs: ?[]http.Header = null;
 
-    hop: while (true) {
+    hop: for (0..7) |_| {
         if (aborted[s].load(.acquire)) {
             failSlot(s, "The operation was aborted");
             return;
@@ -525,21 +522,54 @@ fn runJob(slot_id: u16) void {
             failSlot(s, "Invalid URL");
             return;
         };
-        const hop_host = std.Io.net.HostName.fromUri(current_uri, &host_buf) catch {
-            failSlot(s, "Invalid URL");
-            return;
-        };
         const hop_port: u16 = current_uri.port orelse switch (protocol) {
             .plain => 80,
             .tls => 443,
         };
-        if (perm.global().checkNet(hop_host.bytes, hop_port) == .denied) {
+        const raw_host = (current_uri.host orelse {
+            failSlot(s, "Invalid URL");
+            return;
+        }).toRaw(&host_buf) catch {
+            failSlot(s, "Invalid URL");
+            return;
+        };
+        const unbracketed_ip6: ?[]const u8 = if (raw_host.len >= 2 and raw_host[0] == '[' and raw_host[raw_host.len - 1] == ']')
+            raw_host[1 .. raw_host.len - 1]
+        else
+            null;
+        const ip6_addr: ?std.Io.net.IpAddress = if (unbracketed_ip6) |ip6_s|
+            std.Io.net.IpAddress.parseIp6(ip6_s, hop_port) catch {
+                failSlot(s, "Invalid URL");
+                return;
+            }
+        else
+            null;
+        const check_host = unbracketed_ip6 orelse raw_host;
+        const hop_host: std.Io.net.HostName = if (ip6_addr != null)
+            .{ .bytes = check_host }
+        else
+            std.Io.net.HostName.fromUri(current_uri, &host_buf) catch {
+                failSlot(s, "Invalid URL");
+                return;
+            };
+        if (perm.global().checkNet(check_host, hop_port) == .denied) {
             failSlot(s, "PermissionDenied: fetch requires --allow-net");
             return;
         }
-        if (perm.global().checkHostNotPrivate(hop_host.bytes, hop_port) == .denied) {
-            failSlot(s, "PermissionDenied: private network access denied (--deny-private-net)");
-            return;
+        var validated_addr: ?std.Io.net.IpAddress = null;
+        if (ip6_addr) |a6| {
+            if (perm.global().needsIpValidation()) {
+                if (perm.global().checkResolvedIp(a6) == .denied) {
+                    failSlot(s, "PermissionDenied: private or denied network address");
+                    return;
+                }
+            }
+            validated_addr = a6;
+        } else if (perm.global().needsIpValidation()) {
+            validated_addr = perm.global().resolveAndCheckHost(hop_host.bytes, hop_port) catch {
+                failSlot(s, "PermissionDenied: private or denied network address");
+                return;
+            };
         }
 
         // Origin tracking + credential stripping. Format is host:port:scheme
@@ -589,8 +619,20 @@ fn runJob(slot_id: u16) void {
         var tunnel_conn: ?*http.Client.Connection = null;
         if (protocol == .tls) {
             if (tls.httpsProxyFor(hop_host.bytes, hop_port)) |proxy| {
-                tunnel_conn = tls_tunnel.connect(req_client, proxy, hop_host, hop_port) catch |err| {
+                tunnel_conn = tls_tunnel.connect(req_client, proxy, hop_host, hop_port, validated_addr) catch |err| {
                     if (builtin.mode == .debug) std.debug.print("[fetch] tunnel failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            } else if (ip6_addr) |a6| {
+                tunnel_conn = tls_tunnel.connectTlsIp(req_client, a6, check_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] TLS IPv6 connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            } else if (validated_addr) |addr| {
+                tunnel_conn = tls_tunnel.connectTlsAddr(req_client, addr, hop_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] TLS connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
                     failSlot(s, "Network error");
                     return;
                 };
@@ -601,6 +643,25 @@ fn runJob(slot_id: u16) void {
                     return;
                 };
             } else |_| {}
+        } else if (ip6_addr) |a6| {
+            if (req_client.http_proxy == null) {
+                tunnel_conn = tls_tunnel.connectPlainIp(req_client, a6, check_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] plain IPv6 connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            }
+        } else if (validated_addr) |addr| {
+            if (req_client.http_proxy == null) {
+                tunnel_conn = tls_tunnel.connectPlainAddr(req_client, addr, hop_host, hop_port) catch |err| {
+                    if (builtin.mode == .debug) std.debug.print("[fetch] plain connect failed: {s} url={s}\n", .{ @errorName(err), current_url });
+                    failSlot(s, "Network error");
+                    return;
+                };
+            } else if (std.Io.net.IpAddress.parse(hop_host.bytes, 0)) |_| {} else |_| {
+                failSlot(s, "PermissionDenied: plain HTTP proxy disallowed for hostname when IP validation is enabled");
+                return;
+            }
         }
         var req = req_client.request(current_method, current_uri, .{
             .extra_headers = hop_hdrs,
@@ -677,35 +738,44 @@ fn runJob(slot_id: u16) void {
             }
         }
         if (status_code / 100 == 3 and location != null) {
-            if (redirect_count >= 5) {
-                failSlot(s, "Too many redirects");
-                return;
+            switch (redirect_modes[s]) {
+                .manual => {},
+                .err => {
+                    failSlot(s, "Network error: redirect disallowed");
+                    return;
+                },
+                .follow => {
+                    if (redirect_count >= 5) {
+                        failSlot(s, "Too many redirects");
+                        return;
+                    }
+                    redirect_count += 1;
+                    redirected = true;
+                    const loc = location.?;
+                    if (loc.len == 0 or loc.len > loc_buf.len) {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    }
+                    const new_url = resolveRedirectInto(&loc_buf, current_url, loc) orelse {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    };
+                    if (new_url.len > redirect_url_bufs[s].len) {
+                        failSlot(s, "Invalid redirect location");
+                        return;
+                    }
+                    @memcpy(redirect_url_bufs[s][0..new_url.len], new_url);
+                    current_url = redirect_url_bufs[s][0..new_url.len];
+                    const code = status_code;
+                    if (code == 303 or ((code == 301 or code == 302) and current_method == .POST)) {
+                        current_method = .GET;
+                        current_body = null;
+                    } else if (code != 307 and code != 308) {
+                        current_body = null;
+                    }
+                    continue :hop;
+                },
             }
-            redirect_count += 1;
-            redirected = true;
-            const loc = location.?;
-            if (loc.len == 0 or loc.len > loc_buf.len) {
-                failSlot(s, "Invalid redirect location");
-                return;
-            }
-            const new_url = resolveRedirectInto(&loc_buf, current_url, loc) orelse {
-                failSlot(s, "Invalid redirect location");
-                return;
-            };
-            if (new_url.len > redirect_url_bufs[s].len) {
-                failSlot(s, "Invalid redirect location");
-                return;
-            }
-            @memcpy(redirect_url_bufs[s][0..new_url.len], new_url);
-            current_url = redirect_url_bufs[s][0..new_url.len];
-            const code = status_code;
-            if (code == 303 or ((code == 301 or code == 302) and current_method == .POST)) {
-                current_method = .GET;
-                current_body = null;
-            } else if (code != 307 and code != 308) {
-                current_body = null;
-            }
-            continue :hop;
         }
         const status_class = status_code / 100;
         const has_body = switch (status_class) {
@@ -825,48 +895,34 @@ fn runJob(slot_id: u16) void {
                         const b = body_stage_bufs[s][0..len];
                         const n = reader.readSliceShort(b) catch |err| read_b: {
                             if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                            body_incomplete = true;
                             break :read_b 0;
                         };
-                        if (n == 0) {
+                        if (body_incomplete or n != len) {
                             body_incomplete = true;
-                        } else if (n == len) {
+                        } else {
                             owned_body = b;
                             owned_heap = false;
-                        } else {
-                            const hb = gpa.alloc(u8, n) catch null;
-                            if (hb) |h| {
-                                @memcpy(h, b[0..n]);
-                                owned_body = h;
-                                owned_heap = true;
-                            } else body_incomplete = true;
-                            _ = stat_body_heap.fetchAdd(1, .release);
                         }
                     } else {
                         _ = stat_body_heap.fetchAdd(1, .release);
                         const buf = gpa.alloc(u8, len) catch |err| alloc_b: {
                             if (builtin.mode == .debug) std.debug.print("[fetch] body alloc error: {s}\n", .{@errorName(err)});
+                            body_incomplete = true;
                             break :alloc_b null;
                         };
                         if (buf) |b| {
                             const n = reader.readSliceShort(b) catch |err| read_b: {
                                 if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s}\n", .{@errorName(err)});
+                                body_incomplete = true;
                                 break :read_b 0;
                             };
-                            if (n == 0) {
+                            if (body_incomplete or n != len) {
                                 gpa.free(b);
                                 body_incomplete = true;
-                            } else if (n == len) {
+                            } else {
                                 owned_body = b;
                                 owned_heap = true;
-                            } else {
-                                const shrunk = gpa.realloc(b, n) catch null;
-                                if (shrunk) |sh| {
-                                    owned_body = sh;
-                                    owned_heap = true;
-                                } else {
-                                    gpa.free(b);
-                                    body_incomplete = true;
-                                }
                             }
                         }
                     }
@@ -880,12 +936,13 @@ fn runJob(slot_id: u16) void {
                 var heap_acc: std.ArrayList(u8) = .empty;
                 var heap_used = false;
                 defer if (heap_used) heap_acc.deinit(gpa);
-                while (true) {
+                for (0..MAX_RESPONSE_BODY + 1) |_| {
                     const n = reader.readSliceShort(chunk[0..]) catch |err| acc_b: {
                         if (builtin.mode == .debug) std.debug.print("[fetch] body read error: {s} after {d} bytes\n", .{ @errorName(err), total });
+                        body_incomplete = true;
                         break :acc_b 0;
                     };
-                    if (n == 0) break;
+                    if (body_incomplete or n == 0) break;
                     if (total + n > MAX_RESPONSE_BODY) {
                         failSlot(s, "ResponseTooLarge: body exceeds limit");
                         return;
@@ -913,6 +970,9 @@ fn runJob(slot_id: u16) void {
                         };
                         total += n;
                     }
+                } else {
+                    failSlot(s, "ResponseTooLarge: body exceeds limit");
+                    return;
                 }
                 if (total > 0) {
                     if (heap_used) {
@@ -929,7 +989,14 @@ fn runJob(slot_id: u16) void {
                 }
             }
             if (body_incomplete) {
-                req.connection.?.closing = true;
+                if (req.connection) |cn| cn.closing = true;
+                if (owned_heap) {
+                    if (owned_body) |ob| gpa.free(ob);
+                    owned_body = null;
+                    owned_heap = false;
+                }
+                failSlot(s, "FetchError: truncated response body");
+                return;
             }
         }
         if (owned_body) |b| {
@@ -1046,6 +1113,33 @@ pub fn drainCompleted(ctx: ?*c.Context) void {
         if (claimSlot(s)) completeJob(ctx, s);
     }
 }
+fn makeFetchError(ctx: ?*c.Context, msg: []const u8, is_abort: bool) c.Value {
+    if (is_abort) {
+        const global = c.getGlobalObject(ctx);
+        defer c.freeValue(ctx, global);
+        const ctor = c.getPropertyStr(ctx, global, "DOMException");
+        defer c.freeValue(ctx, ctor);
+        if (c.isFunction(ctx, ctor) != 0) {
+            const msg_v = c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
+            const name_v = c.newStringLen(ctx, "AbortError", 10);
+            defer c.freeValue(ctx, msg_v);
+            defer c.freeValue(ctx, name_v);
+            var ctor_args = [_]c.Value{ msg_v, name_v };
+            const ex = c.callConstructor(ctx, ctor, 2, &ctor_args);
+            if (c.isException(ex) == 0) return ex;
+            c.freeValue(ctx, c.getException(ctx));
+        }
+        const err = c.newError(ctx);
+        if (c.isException(err) == 0) {
+            _ = c.setPropertyStr(ctx, err, "name", c.newStringLen(ctx, "AbortError", 10));
+            _ = c.setPropertyStr(ctx, err, "message", c.newStringLen(ctx, msg.ptr, @intCast(msg.len)));
+            return err;
+        }
+    }
+    _ = c.throwTypeError(ctx, "%.*s", @as(c_int, @intCast(msg.len)), msg.ptr);
+    return c.getException(ctx);
+}
+
 fn completeJob(ctx: ?*c.Context, s: usize) void {
     // BUG-5 FIX: freeResult on the resolver-missing paths — results[s] held
     // a heap ResponseData that releaseSlot would otherwise just null out.
@@ -1072,9 +1166,8 @@ fn completeJob(ctx: ?*c.Context, s: usize) void {
         _ = c.call(ctx, resolve, c.JS_UNDEFINED, 1, &args);
     } else {
         const msg = errs[s] orelse "fetch failed";
-        const ev = c.newStringLen(ctx, msg.ptr, @intCast(msg.len));
-        // BUG-5 FIX: same borrow semantics — one Error string leaked per
-        // failed fetch.
+        const is_abort = std.mem.eql(u8, msg, "The operation was aborted");
+        const ev = makeFetchError(ctx, msg, is_abort);
         defer c.freeValue(ctx, ev);
         var args = [_]c.Value{ev};
         _ = c.call(ctx, reject, c.JS_UNDEFINED, 1, &args);
@@ -1086,4 +1179,28 @@ fn completeJob(ctx: ?*c.Context, s: usize) void {
     results[s] = null;
     errs[s] = null;
     releaseSlot(s);
+}
+
+test "resolveRedirectInto handles pathless bases, protocol-relative, relative, and backslash authority" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/x",
+        resolveRedirectInto(&buf, "http://127.0.0.1:8080", "x").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/x",
+        resolveRedirectInto(&buf, "http://127.0.0.1:8080?a=1", "x").?,
+    );
+    try std.testing.expectEqualStrings(
+        "https://other.com/c",
+        resolveRedirectInto(&buf, "https://example.com/a/b", "//other.com/c").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://example.com/a/c",
+        resolveRedirectInto(&buf, "http://example.com/a/b", "c").?,
+    );
+    try std.testing.expectEqualStrings(
+        "http://allowed.com/@127.0.0.1/",
+        resolveRedirectInto(&buf, "http://example.com/", "http://allowed.com\\@127.0.0.1/").?,
+    );
 }

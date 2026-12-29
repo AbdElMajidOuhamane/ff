@@ -496,8 +496,20 @@ fn closeCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.V
 // magic = symbol index. Hot path allocation-free except `cstring`
 // args, which are freed right after the call.
 
+fn releaseLibInflight(lib: *Lib) void {
+    std.debug.assert(lib.inflight > 0);
+    lib.inflight -= 1;
+    if (lib.inflight == 0 and lib.closed) {
+        if (lib.handle) |h| {
+            _ = dlclose(h);
+            lib.handle = null;
+        }
+    }
+}
+
 fn symCall(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value, magic: c_int, func_data: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
+    if (!requireFfi(ctx, "ffi.call")) return c.JS_EXCEPTION;
     const lib = opaqueAs(Lib, c.getOpaque2(ctx, func_data[0], lib_class_id)) orelse {
         _ = c.throwTypeError(ctx, "ffi: library handle lost");
         return c.JS_EXCEPTION;
@@ -513,6 +525,12 @@ fn symCall(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value, 
         return c.JS_EXCEPTION;
     }
     if (sym.nonblocking) return symCallAsync(ctx, lib, func_data[0], sym, argc, argv);
+
+    // Pin library across argument coercion and ffi_call so lib.close() inside
+    // valueOf()/toString() or a synchronous callback cannot dlclose mid-call.
+    std.debug.assert(lib.inflight < std.math.maxInt(u32));
+    lib.inflight += 1;
+    defer releaseLibInflight(lib);
 
     var store: [MAX_ARGS]u128 align(16) = undefined;
     var avals: [MAX_ARGS]*anyopaque = undefined;
@@ -585,6 +603,13 @@ fn symCall(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value, 
         avals[i] = arg_ptr;
     }
 
+    // Re-check close state and revocation after argument coercion hooks ran.
+    if (lib.closed) {
+        _ = c.throwTypeError(ctx, "ffi: library is closed");
+        return failArgs(ctx, tmp_strs[0..tmp_n]);
+    }
+    if (!requireFfi(ctx, "ffi.call")) return failArgs(ctx, tmp_strs[0..tmp_n]);
+
     // Fixed return arena: scalars read back in place; struct results are
     // copied out to a Uint8Array (Deno semantics).
     var rstore: [MAX_STRUCT]u8 align(16) = undefined;
@@ -615,6 +640,13 @@ fn symCallAsync(ctx: ?*c.Context, lib: *Lib, lib_obj: c.Value, sym: *SymbolDesc,
         c.freeValue(ctx, promise);
         return c.throwOutOfMemory(ctx);
     };
+    // Pin the library before argument marshaling so a JS `lib.close()` inside
+    // valueOf()/toString() cannot unmap it before scheduling the worker job.
+    std.debug.assert(lib.inflight < std.math.maxInt(u32));
+    lib.inflight += 1;
+    var transferred_inflight = false;
+    defer if (!transferred_inflight) releaseLibInflight(lib);
+
     job.sym = sym;
     if (!marshalJobArgs(ctx, job, argv)) {
         freeJobArgs(ctx, job);
@@ -626,17 +658,26 @@ fn symCallAsync(ctx: ?*c.Context, lib: *Lib, lib_obj: c.Value, sym: *SymbolDesc,
         c.freeValue(ctx, promise);
         return c.JS_EXCEPTION;
     }
+    if (lib.closed or !requireFfi(ctx, "ffi.call")) {
+        if (lib.closed and !c.hasException(ctx)) {
+            _ = c.throwTypeError(ctx, "ffi: library is closed");
+        }
+        freeJobArgs(ctx, job);
+        job.used = false;
+        job_state[jobIndex(job)].store(ST_FREE, .release);
+        c.freeValue(ctx, cap[0]);
+        c.freeValue(ctx, cap[1]);
+        c.freeValue(ctx, promise);
+        return c.JS_EXCEPTION;
+    }
     job.resolve = c.dupValue(ctx, cap[0]);
     job.reject = c.dupValue(ctx, cap[1]);
     c.freeValue(ctx, cap[0]);
     c.freeValue(ctx, cap[1]);
-    // Pin the library for the whole call: a JS `lib.close()` (or GC) must not
-    // unmap the code the worker is about to run.
-    std.debug.assert(lib.inflight < std.math.maxInt(u32));
-    lib.inflight += 1;
     job.lib = lib;
     job.lib_obj = c.dupValue(ctx, lib_obj);
     std.debug.assert(c.isException(job.lib_obj) == 0);
+    transferred_inflight = true;
     _ = pending.fetchAdd(1, .acq_rel);
     ensureArmed();
     poolRef().schedule(.from(&job.task));
@@ -1903,6 +1944,7 @@ fn viewOffset(ctx: ?*c.Context, argc: c_int, argv: [*c]c.Value) ?usize {
 }
 
 fn viewGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value, kind: FfiKind) c.Value {
+    if (!requireFfi(ctx, "ffi.view")) return c.JS_EXCEPTION;
     const base = viewBase(ctx, this_val) orelse {
         _ = c.throwTypeError(ctx, "ffi view: not a pointer");
         return c.JS_EXCEPTION;
@@ -1946,6 +1988,7 @@ fn viewGetPointer(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
 }
 
 fn viewGetArrayBufferCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (!requireFfi(ctx, "ffi.view")) return c.JS_EXCEPTION;
     const base = viewBase(ctx, this_val) orelse {
         _ = c.throwTypeError(ctx, "ffi view: not a pointer");
         return c.JS_EXCEPTION;
@@ -1964,6 +2007,7 @@ fn viewGetArrayBufferCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, 
 }
 
 fn viewCopyIntoCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (!requireFfi(ctx, "ffi.view")) return c.JS_EXCEPTION;
     const base = viewBase(ctx, this_val) orelse {
         _ = c.throwTypeError(ctx, "ffi view: copyInto needs a destination");
         return c.JS_EXCEPTION;
@@ -1985,6 +2029,7 @@ fn viewCopyIntoCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
 }
 
 fn viewGetCStringCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (!requireFfi(ctx, "ffi.view")) return c.JS_EXCEPTION;
     const base = viewBase(ctx, this_val) orelse {
         _ = c.throwTypeError(ctx, "ffi view: not a pointer");
         return c.JS_EXCEPTION;

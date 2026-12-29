@@ -286,3 +286,9 @@ test "unmaskWithOffset across arbitrary chunks matches single-pass unmaskScalar"
     }
     try std.testing.expectEqualSlices(u8, &single, &chunked);
 }
+test "isData distinguishes text and binary opcodes from control frames" {
+    try std.testing.expect(isData(OP_TEXT));
+    try std.testing.expect(isData(OP_BINARY));
+    try std.testing.expect(!isData(OP_PING));
+    try std.testing.expect(!isData(OP_CLOSE));
+}

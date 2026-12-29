@@ -33,8 +33,10 @@ const sql_api = @import("../api/sql.zig");
 const pg_client = @import("../net/pg_client.zig");
 const redis_api = @import("../api/redis.zig");
 const redis_client = @import("../net/redis_client.zig");
+const web_events = @import("../api/web_events.zig");
 const ffi_api = @import("../api/ffi.zig");
 const udp_api = @import("../api/udp.zig");
+const dns_api = @import("../api/dns.zig");
 const child_process_api = @import("../api/child_process.zig");
 const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 
@@ -45,6 +47,8 @@ const interrupt = @import("interrupt.zig");
 const rstream = @import("../types/readable_stream.zig");
 const cron_api = @import("../api/cron.zig");
 const lazy_api = @import("lazy_api.zig");
+const pubsub_api = @import("../api/pubsub.zig");
+const perm = @import("../security/permissions.zig");
 const tcp_api = @import("../net/tcp_api.zig");
 var boot_arena: std.heap.ArenaAllocator = undefined;
 var boot_inited: bool = false;
@@ -107,6 +111,7 @@ pub fn deinitNetwork() void {
     worker_mod.deinit();
     sql_api.deinit();
     redis_api.deinit();
+    dns_api.deinit();
     interrupt.stopMonitor();
 }
 
@@ -115,33 +120,47 @@ var g_runtime: ?*Runtime = null;
 var timeout_class_id: qjs.ClassID = 0;
 var timeout_class_registered: bool = false;
 
-// F2: no TimeoutData heap node. The timer slot (u8, max 128) is encoded
-// directly in the opaque pointer as (slot + 1); +1 keeps slot 0 distinct
-// from NULL. Type safety is preserved: getOpaque2 still NULL-guards on the
-// Timeout class id, so a forged integer can never be misread from a
-// non-Timeout object. Zero heap allocation per setTimeout/setInterval and
-// no pointer chase on ref/unref/refresh/hasRef/clear.
-fn slotFromOpaque(ptr: *anyopaque) ?u8 {
-    const v: usize = @intFromPtr(ptr);
-    if (v == 0 or v > 128) return null;
-    return @intCast(v - 1);
+// Timer handle encoded directly in the opaque pointer as
+// (((gen << 8) | slot) + 1); +1 keeps slot 0 / gen 0 distinct from NULL.
+// Type safety is preserved: getOpaque2 NULL-guards on timeout_class_id, and
+// generation matching rejects stale Timeout handles after slot reuse.
+const TimeoutHandle = struct {
+    slot: u8,
+    gen: u32,
+};
+
+fn encodeTimeoutOpaque(slot: usize, gen: u32) *anyopaque {
+    const packed_val: usize = (@as(usize, gen) << 8) | (slot & 0xFF);
+    return @ptrFromInt(packed_val + 1);
+}
+
+fn decodeTimeoutOpaque(ptr: *anyopaque) ?TimeoutHandle {
+    const raw: usize = @intFromPtr(ptr);
+    if (raw == 0) return null;
+    const v = raw - 1;
+    const slot = v & 0xFF;
+    const gen: u32 = @truncate(v >> 8);
+    if (slot >= 128 or gen == 0) return null;
+    return .{ .slot = @intCast(slot), .gen = gen };
 }
 
 fn timeoutFinalizer(rt: ?*qjs.Runtime, val: qjs.Value) callconv(.c) void {
     _ = rt;
     _ = val;
-    // No-op: the opaque is a tagged slot index, not a heap pointer.
+    // No-op: the opaque is a tagged slot/generation handle, not a heap pointer.
 }
 
-fn timeoutSlotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?u8 {
+fn timeoutSlotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value, tm: *const TimerManager) ?u8 {
     const data_ptr = qjs.getOpaque2(ctx, this_val, timeout_class_id) orelse return null;
-    return slotFromOpaque(data_ptr);
+    const h = decodeTimeoutOpaque(data_ptr) orelse return null;
+    if (tm.generation(h.slot) != h.gen) return null;
+    return h.slot;
 }
 
-fn makeTimeout(ctx: ?*qjs.Context, id: usize) ?qjs.Value {
+fn makeTimeout(ctx: ?*qjs.Context, id: usize, gen: u32) ?qjs.Value {
     ensureTimeoutClass(ctx);
     const obj = qjs.newObjectClass(ctx, @intCast(timeout_class_id));
-    qjs.setOpaque(obj, @ptrFromInt(id + 1));
+    qjs.setOpaque(obj, encodeTimeoutOpaque(id, gen));
     return obj;
 }
 
@@ -215,6 +234,10 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
 fn moduleLoader(ctx: ?*qjs.Context, module_name: [*c]const u8, opaque_: ?*anyopaque) callconv(.c) ?*qjs.ModuleDef {
     _ = opaque_;
     const name = std.mem.span(module_name);
+    if (perm.global().checkModuleRead(perm.getEntryDir(), name) == .denied) {
+        _ = qjs.throwReferenceError(ctx, "PermissionDenied: import requires --allow-read for '%s'", name.ptr);
+        return null;
+    }
     const src = mod.readFile(gpa, name) catch {
         _ = qjs.throwReferenceError(ctx, "could not load module filename '%s'", name.ptr);
         return null;
@@ -470,7 +493,7 @@ pub const Runtime = struct {
         if (fetch_api.getAbortSignalData(ctx, sig_val)) |sd| {
             if (sd.aborted) {
                 if (as_object) {
-                    return makeTimeout(ctx, 128) orelse qjs.throwOutOfMemory(ctx);
+                    return makeTimeout(ctx, 128, 0) orelse qjs.throwOutOfMemory(ctx);
                 }
                 return qjs.newInt32(ctx, -1);
             }
@@ -490,19 +513,21 @@ pub const Runtime = struct {
         };
         _ = fetch_api.attachTimerToSignal(ctx, sig_val, slot);
         if (as_object) {
-            return makeTimeout(ctx, slot) orelse qjs.throwOutOfMemory(ctx);
+            return makeTimeout(ctx, slot, tm.generation(@intCast(slot))) orelse qjs.throwOutOfMemory(ctx);
         }
         return qjs.newInt32(ctx, @intCast(slot));
     }
 
-    fn extractTimeoutId(ctx: ?*qjs.Context, val: qjs.Value) ?usize {
+    fn extractTimeoutId(ctx: ?*qjs.Context, val: qjs.Value, tm: *const TimerManager) ?usize {
         // Timeout object or bare numeric id (back-compat + worker numerics).
         if (qjs.getOpaque2(ctx, val, timeout_class_id)) |ptr| {
-            const slot = slotFromOpaque(ptr) orelse return null;
-            return @intCast(slot);
+            const h = decodeTimeoutOpaque(ptr) orelse return null;
+            if (tm.generation(h.slot) != h.gen) return null;
+            return @intCast(h.slot);
         }
+        if (qjs.isNumber(val) == 0) return null;
         var id: i32 = 0;
-        _ = qjs.toInt32(ctx, &id, val);
+        if (qjs.toInt32(ctx, &id, val) != 0) return null;
         if (id < 0 or id >= 128) return null;
         return @intCast(id);
     }
@@ -523,7 +548,7 @@ pub const Runtime = struct {
         const rt = g_runtime orelse return;
         const tm = &(rt.timer_manager orelse return);
         if (argc < 1) return;
-        const id = extractTimeoutId(ctx, argv[0]) orelse return;
+        const id = extractTimeoutId(ctx, argv[0], tm) orelse return;
         tm.clear(id);
     }
 
@@ -532,7 +557,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.unrefSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -542,7 +567,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.refSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -552,7 +577,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_UNDEFINED;
         const tm = &(rt.timer_manager orelse return qjs.JS_UNDEFINED);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_UNDEFINED;
         tm.refreshSlot(id);
         return qjs.dupValue(ctx, this_val);
     }
@@ -562,7 +587,7 @@ pub const Runtime = struct {
         _ = argv;
         const rt = g_runtime orelse return qjs.JS_FALSE;
         const tm = &(rt.timer_manager orelse return qjs.JS_FALSE);
-        const id = timeoutSlotFromThis(ctx, this_val) orelse return qjs.JS_FALSE;
+        const id = timeoutSlotFromThis(ctx, this_val, tm) orelse return qjs.JS_FALSE;
         if (id >= 128) return qjs.JS_FALSE;
         return if (tm.isReferenced(id)) qjs.JS_TRUE else qjs.JS_FALSE;
     }
@@ -599,16 +624,92 @@ pub const Runtime = struct {
         return qjs.JS_UNDEFINED;
     }
 
+    fn illegalPerfCtor(ctx: ?*qjs.Context, _: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+        return qjs.throwTypeError(ctx, "Illegal constructor");
+    }
+
+    fn performanceToJSON(ctx: ?*qjs.Context, this_val: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const obj = qjs.newObject(ctx);
+        if (qjs.isException(obj) != 0) return obj;
+        const origin = qjs.getPropertyStr(ctx, this_val, "timeOrigin");
+        if (qjs.isException(origin) != 0) {
+            qjs.freeValue(ctx, obj);
+            return origin;
+        }
+        _ = qjs.definePropertyValueStr(ctx, obj, "timeOrigin", origin, qjs.PROP_C_W_E);
+        return obj;
+    }
+
+    fn ensureGlobalEventTarget(ctx: ?*qjs.Context) ?qjs.Value {
+        const global = qjs.getGlobalObject(ctx);
+        defer qjs.freeValue(ctx, global);
+        const existing = qjs.getPropertyStr(ctx, global, "__ff_global_et");
+        if (qjs.isObject(existing) != 0) return existing;
+        qjs.freeValue(ctx, existing);
+        const et_ctor = qjs.getPropertyStr(ctx, global, "EventTarget");
+        defer qjs.freeValue(ctx, et_ctor);
+        if (qjs.isFunction(ctx, et_ctor) == 0) return null;
+        const et = qjs.callConstructor(ctx, et_ctor, 0, null);
+        if (qjs.isException(et) != 0) {
+            qjs.freeValue(ctx, qjs.getException(ctx));
+            return null;
+        }
+        _ = qjs.definePropertyValueStr(ctx, global, "__ff_global_et", qjs.dupValue(ctx, et), qjs.PROP_CONFIGURABLE);
+        return et;
+    }
+
+    fn globalAddEventListener(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_UNDEFINED;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "addEventListener");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
+    fn globalRemoveEventListener(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_UNDEFINED;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "removeEventListener");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
+    fn globalDispatchEvent(ctx: ?*qjs.Context, _: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
+        const et = ensureGlobalEventTarget(ctx) orelse return qjs.JS_FALSE;
+        defer qjs.freeValue(ctx, et);
+        const func = qjs.getPropertyStr(ctx, et, "dispatchEvent");
+        defer qjs.freeValue(ctx, func);
+        return qjs.call(ctx, func, et, argc, argv);
+    }
+
     fn setupPerformance(ctx: ?*qjs.Context) void {
         const global = qjs.getGlobalObject(ctx);
         defer qjs.freeValue(ctx, global);
-        const perf = qjs.newObject(ctx);
+
+        // self === globalThis + EventTarget delegation + global error handler slots
+        _ = qjs.definePropertyValueStr(ctx, global, "self", qjs.dupValue(ctx, global), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onerror", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onunhandledrejection", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "onrejectionhandled", qjs.JS_NULL, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "addEventListener", qjs.newCFunction(ctx, globalAddEventListener, "addEventListener", 2), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "removeEventListener", qjs.newCFunction(ctx, globalRemoveEventListener, "removeEventListener", 2), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "dispatchEvent", qjs.newCFunction(ctx, globalDispatchEvent, "dispatchEvent", 1), qjs.PROP_C_W_E);
+
+        const perf_proto = qjs.newObject(ctx);
         const now_fn = qjs.newCFunction(ctx, performanceNow, "now", 0);
-        _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, perf_proto, "now", now_fn, qjs.PROP_C_W_E);
+        const to_json_fn = qjs.newCFunction(ctx, performanceToJSON, "toJSON", 0);
+        _ = qjs.definePropertyValueStr(ctx, perf_proto, "toJSON", to_json_fn, qjs.PROP_C_W_E);
+        web_events.setToStringTag(ctx, perf_proto, "Performance");
+        const perf_ctor = qjs.newCFunction2(ctx, illegalPerfCtor, "Performance", 0, qjs.JS_CFUNC_constructor, 0);
+        _ = qjs.setConstructor(ctx, perf_ctor, perf_proto);
+        const perf = qjs.newObjectProto(ctx, perf_proto);
+        qjs.freeValue(ctx, perf_proto);
         var ts_now: std.c.timespec = undefined;
         _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
         const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
         _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
+        _ = qjs.definePropertyValueStr(ctx, global, "Performance", perf_ctor, qjs.PROP_C_W_E);
         _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
 
         const nav = qjs.newObject(ctx);
@@ -649,6 +750,7 @@ pub const Runtime = struct {
         process_api.deinit(self.ctx);
         if (self.timer_manager) |*tm| tm.cancelAll();
         microtasks.clearUnhandledRejections(self.ctx);
+        pubsub_api.deinitThread(self.ctx);
         lazy_api.reset();
         timeout_class_registered = false;
         timeout_class_id = 0;
@@ -685,6 +787,9 @@ pub const Runtime = struct {
     // script parsing fails — import/export cannot parse as a script. The cost
     // is one extra parse for modules, zero for scripts, and only at startup.
     pub fn evalModule(self: *Runtime, source: []const u8, filename: [:0]const u8) bool {
+        if (!std.mem.startsWith(u8, filename, "<") and !limits.get().sandbox_child) {
+            perm.setEntryDir(std.fs.path.dirname(filename) orelse ".");
+        }
         var stripped_heap: ?[:0]u8 = null;
         defer if (stripped_heap) |h| gpa.free(h);
         const effective_src: []const u8 = if (ts_strip.isTypeScriptPath(filename)) blk: {

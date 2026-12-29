@@ -101,7 +101,7 @@ fn extractBufferSource(ctx: ?*c.Context, arg: c.Value) BufferBytesResult {
                 clearPendingException(ctx);
                 return .detached;
             };
-            if (byte_offset + byte_length > size) return .detached;
+            if (byte_offset > size or byte_length > size - byte_offset) return .detached;
             return .{ .bytes = if (byte_length > 0) p[byte_offset..][0..byte_length] else "" };
         }
     }
@@ -113,20 +113,20 @@ fn extractBufferSource(ctx: ?*c.Context, arg: c.Value) BufferBytesResult {
         defer c.freeValue(ctx, off_val);
         const len_val = c.getPropertyStr(ctx, arg, "byteLength");
         defer c.freeValue(ctx, len_val);
-        const p = c.getArrayBuffer(ctx, &size, inner_buf) orelse {
-            clearPendingException(ctx);
-            return .detached;
-        };
         var dv_off: i64 = 0;
         var dv_len: i64 = 0;
         if (c.toInt64(ctx, &dv_off, off_val) != 0 or c.toInt64(ctx, &dv_len, len_val) != 0) {
             clearPendingException(ctx);
             return .detached;
         }
+        const p = c.getArrayBuffer(ctx, &size, inner_buf) orelse {
+            clearPendingException(ctx);
+            return .detached;
+        };
         if (dv_off < 0 or dv_len < 0) return .detached;
         const off_u: usize = @intCast(dv_off);
         const len_u: usize = @intCast(dv_len);
-        if (off_u + len_u > size) return .detached;
+        if (off_u > size or len_u > size - off_u) return .detached;
         return .{ .bytes = if (len_u > 0) p[off_u..][0..len_u] else "" };
     }
 
@@ -243,8 +243,8 @@ fn writableUint8ArrayBytes(ctx: ?*c.Context, arg: c.Value) ?[]u8 {
 
 fn encoderEncodeInto(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     if (argc < 2) return c.throwTypeError(ctx, "TextEncoder.encodeInto requires source and destination");
-    const dst = writableUint8ArrayBytes(ctx, argv[1]) orelse
-        return c.throwTypeError(ctx, "TextEncoder.encodeInto destination must be a Uint8Array");
+    // Coerce source before borrowing destination bytes so a toString() hook
+    // cannot detach/reclaim the destination ArrayBuffer while dst is held.
     var src_slice: []const u8 = "";
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| gpa.free(h);
@@ -254,6 +254,8 @@ fn encoderEncodeInto(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Valu
         src_slice = input.slice;
         heap_buf = input.heap;
     }
+    const dst = writableUint8ArrayBytes(ctx, argv[1]) orelse
+        return c.throwTypeError(ctx, "TextEncoder.encodeInto destination must be a Uint8Array");
 
     const r = utf8EncodeInto(src_slice, dst);
     const out = c.newObject(ctx);
@@ -1061,7 +1063,7 @@ fn flushPendingHighSurrogate(
 fn encoderStreamWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const ec: *EncoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -1108,13 +1110,13 @@ fn encoderStreamWriteHook(
     const u8_arr = c.newUint8ArrayCopy(ctx, out.items.ptr, out.items.len);
     if (c.isException(u8_arr) != 0) return false;
     defer c.freeValue(ctx, u8_arr);
-    return rs.pushChunk(ctx, readable_slot, u8_arr);
+    return rs.pushChunkChecked(ctx, readable, u8_arr);
 }
 
 fn encoderStreamCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const ec: *EncoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -1127,10 +1129,10 @@ fn encoderStreamCloseHook(
         const u8_arr = c.newUint8ArrayCopy(ctx, fffd.ptr, fffd.len);
         if (c.isException(u8_arr) == 0) {
             defer c.freeValue(ctx, u8_arr);
-            _ = rs.pushChunk(ctx, readable_slot, u8_arr);
+            _ = rs.pushChunkChecked(ctx, readable, u8_arr);
         }
     }
-    if (ctx != null) rs.closeStream(ctx, readable_slot);
+    if (ctx != null) rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
@@ -1183,7 +1185,7 @@ const DecoderStreamCtx = struct {
 fn decoderStreamWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const dc: *DecoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -1212,13 +1214,13 @@ fn decoderStreamWriteHook(
     const s = c.newStringLen(ctx, out.items.ptr, out.items.len);
     if (c.isException(s) != 0) return false;
     defer c.freeValue(ctx, s);
-    return rs.pushChunk(ctx, readable_slot, s);
+    return rs.pushChunkChecked(ctx, readable, s);
 }
 
 fn decoderStreamCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const dc: *DecoderStreamCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -1227,7 +1229,7 @@ fn decoderStreamCloseHook(
     dc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -1248,10 +1250,10 @@ fn decoderStreamCloseHook(
         const s = c.newStringLen(ctx, out.items.ptr, out.items.len);
         if (c.isException(s) != 0) return false;
         defer c.freeValue(ctx, s);
-        if (!rs.pushChunk(ctx, readable_slot, s)) return false;
+        if (!rs.pushChunkChecked(ctx, readable, s)) return false;
     }
 
-    rs.closeStream(ctx, readable_slot);
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
@@ -1705,4 +1707,19 @@ test "QuickJS TextEncoder/TextDecoder DataView, detached buffers, and prototypes
     defer c.freeValue(ctx, l2);
     try std.testing.expectEqual(@as(i32, 2), l2.u.int32);
     c.runGC(rt);
+
+    // ISO-2022-JP truncated escape sequences hit .escape_start and .escape finalize branches
+    const iso_js =
+        \\(() => {
+        \\  const d1 = new TextDecoder('iso-2022-jp');
+        \\  const s1 = d1.decode(new Uint8Array([0x1B, 0x24]));
+        \\  const d2 = new TextDecoder('iso-2022-jp');
+        \\  const s2 = d2.decode(new Uint8Array([0x1B, 0x24, 0x58]));
+        \\  return s1.includes('\uFFFD') && s2.includes('\uFFFD');
+        \\})()
+    ;
+    const ires = c.eval(ctx, iso_js.ptr, iso_js.len, "<iso-esc>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, ires);
+    try std.testing.expect(c.isException(ires) == 0);
+    try std.testing.expect(c.toBool(ctx, ires) == 1);
 }

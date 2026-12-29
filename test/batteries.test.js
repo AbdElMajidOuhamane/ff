@@ -25,7 +25,7 @@ console.log(msg);
 `
 );
 
-const tsRun = child_process.spawn(process.argv[0], [tmpDir + "/app.ts", "--allow-all"]);
+const tsRun = child_process.spawn(process.argv[0], ["--allow-all", tmpDir + "/app.ts"]);
 const tsSt = await tsRun.wait();
 const tsOut = decode(tsRun.stdout) + decode(tsRun.stderr);
 check("ts direct run + .ts import", tsSt.code === 0 && tsOut.includes("hi:fairyfly"));
@@ -35,7 +35,7 @@ const tsCompile = child_process.spawn(process.argv[0], ["compile", tmpDir + "/ap
 const compSt = await tsCompile.wait();
 check("ts compile to ffbc", compSt.code === 0);
 
-const ffbcRun = child_process.spawn(process.argv[0], [ffbcPath, "--allow-all"]);
+const ffbcRun = child_process.spawn(process.argv[0], ["--allow-all", ffbcPath]);
 const ffbcSt = await ffbcRun.wait();
 const ffbcOut = decode(ffbcRun.stdout) + decode(ffbcRun.stderr);
 check("compiled ffbc executes", ffbcSt.code === 0 && ffbcOut.includes("hi:fairyfly"));

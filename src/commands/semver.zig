@@ -253,4 +253,30 @@ test "u32 max partials do not overflow" {
     try std.testing.expect(try satisfies(v150, "<2.0.0"));
     try std.testing.expect(try satisfies(v150, "=1.5.0"));
     try std.testing.expectError(error.BadVersion, satisfies(v150, "1.2.3.4"));
+
+    // Prerelease, tilde, caret 0.x, partials, and maxSatisfying
+    const pre = try parseVersion("1.2.3-alpha+build5");
+    try std.testing.expectEqualStrings("alpha", pre.pre);
+    try std.testing.expectEqual(std.math.Order.lt, compare(pre, try parseVersion("1.2.3")));
+    try std.testing.expectEqual(std.math.Order.gt, compare(try parseVersion("1.2.3"), pre));
+    try std.testing.expectEqual(std.math.Order.lt, compare(pre, try parseVersion("1.2.3-beta")));
+    try std.testing.expectError(error.BadVersion, parseVersion("1-a.2.3"));
+
+    try std.testing.expect(try satisfies(try parseVersion("1.2.5"), "~1.2.0"));
+    try std.testing.expect(!try satisfies(try parseVersion("1.3.0"), "~1.2.0"));
+    try std.testing.expect(try satisfies(try parseVersion("0.2.5"), "^0.2.0"));
+    try std.testing.expect(try satisfies(try parseVersion("0.0.3"), "^0.0.3"));
+    try std.testing.expect(!try satisfies(try parseVersion("0.0.4"), "^0.0.3"));
+    try std.testing.expect(try satisfies(try parseVersion("2.0.0"), "*"));
+    try std.testing.expect(try satisfies(try parseVersion("2.0.0"), "2.x"));
+    try std.testing.expect(!try satisfies(pre, "^1.0.0"));
+    try std.testing.expectError(error.UnsupportedRange, satisfies(v150, "1.0.0 || 2.0.0"));
+    try std.testing.expectError(error.UnsupportedRange, satisfies(v150, "1.0.0 - 2.0.0"));
+    try std.testing.expectError(error.BadRange, parsePartial("1.2.3.4"));
+    try std.testing.expectError(error.BadRange, parsePartial("abc.1"));
+    try std.testing.expectError(error.BadRange, parsePartial("1.abc"));
+
+    const vs = [_][]const u8{ "bad", "1.0.0", "1.5.0", "2.0.0" };
+    try std.testing.expectEqualStrings("1.5.0", (try maxSatisfying(&vs, "^1.0.0")).?);
+    try std.testing.expectError(error.UnsupportedRange, maxSatisfying(&vs, "1.0.0 || 2.0.0"));
 }

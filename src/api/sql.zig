@@ -21,6 +21,7 @@ const pg = @import("../net/pg_client.zig");
 const tls_client = @import("../net/tls_client.zig");
 const perm = @import("../security/permissions.zig");
 const deny = @import("../security/deny.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 const gpa = std.heap.smp_allocator;
 
@@ -98,20 +99,18 @@ pub fn deinit() void {
 }
 
 fn sqlFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     const ptr = c.getOpaque(val, sql_class_id);
     if (ptr != null) {
         const pool: *pg.Pool = @ptrCast(@alignCast(ptr));
-        pool.destroy();
+        pool.destroyFromFinalizer(rt);
     }
 }
 
 fn txFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     const ptr = c.getOpaque(val, tx_class_id);
     if (ptr != null) {
         const tx: *pg.Tx = @ptrCast(@alignCast(ptr));
-        pg.destroyTx(tx);
+        pg.destroyTx(tx, rt);
     }
 }
 
@@ -308,7 +307,7 @@ pub fn parseSslMode(v: []const u8) ?pg.SslMode {
     if (std.ascii.eqlIgnoreCase(v, "disable")) return .disable;
     if (std.ascii.eqlIgnoreCase(v, "verify-full") or
         std.ascii.eqlIgnoreCase(v, "verify_full")) return .verify_full;
-    // libpq's require/prefer/verify-ca are not expressible on BearSSL: the
+    // libpq's require/prefer/verify-ca are not expressible here: the
     // client must validate the chain to obtain the key that verifies the
     // handshake. Refuse rather than pretend.
     return null;
@@ -318,23 +317,44 @@ pub fn parseSslMode(v: []const u8) ?pg.SslMode {
 /// second pool with a different sslrootcert fails loudly instead of silently
 /// trusting the first bundle.
 var pg_tls_anchors_loaded = false;
+var pg_tls_anchors_path_buf: [perm.max_path]u8 = undefined;
+var pg_tls_anchors_path_len: usize = 0;
+
+fn checkLoadedTlsRootCert(
+    loaded: bool,
+    loaded_path: []const u8,
+    candidate_path: []const u8,
+) error{ConflictingSslRootCert}!bool {
+    if (!loaded) return false;
+    if (std.mem.eql(u8, loaded_path, candidate_path)) return true;
+    return error.ConflictingSslRootCert;
+}
 
 fn configureTls(cfg: *const pg.Config) !void {
     if (cfg.sslmode != .verify_full) return;
-    if (!tls_client.available) return error.NoBearssl;
+    if (!tls_client.available) return error.NoTls;
     if (cfg.sslrootcert.len == 0) return error.MissingSslRootCert;
-    if (pg_tls_anchors_loaded) return;
 
     // A CA path from the DSN/JS is a file read like any other.
     if (perm.global().checkPath(.read, cfg.sslrootcert) == .denied)
         return error.PermissionDenied;
 
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const pem = std.Io.Dir.cwd().readFileAlloc(io, cfg.sslrootcert, gpa, .limited(512 * 1024)) catch
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = perm.canonicalizeInput(cfg.sslrootcert, &canon_buf) catch
+        return error.SslRootCertUnreadable;
+    if (try checkLoadedTlsRootCert(
+        pg_tls_anchors_loaded,
+        pg_tls_anchors_path_buf[0..pg_tls_anchors_path_len],
+        canon,
+    )) return;
+
+    const pem = safe_open.readFileCanon(gpa, canon, 512 * 1024) catch
         return error.SslRootCertUnreadable;
     defer gpa.free(pem);
     _ = try tls_client.loadAnchorsFromPem(pem);
     tls_client.sealAnchors();
+    @memcpy(pg_tls_anchors_path_buf[0..canon.len], canon);
+    pg_tls_anchors_path_len = canon.len;
     pg_tls_anchors_loaded = true;
 }
 
@@ -1268,4 +1288,10 @@ test "parseSslMode and parseDsnWithAlloc handle full DSNs, IPv6, queries, and in
         try std.testing.expectError(error.UnsupportedSslMode, parseDsnWithAlloc(alloc, "postgres://host/db?sslmode=require", &cfg));
         try std.testing.expectError(error.InvalidCharacter, parseDsnWithAlloc(alloc, "postgres://host:badport/db", &cfg));
     }
+}
+
+test "checkLoadedTlsRootCert rejects conflicting CA paths after sealing" {
+    try std.testing.expectEqual(false, try checkLoadedTlsRootCert(false, "", "/etc/ssl/ca1.pem"));
+    try std.testing.expectEqual(true, try checkLoadedTlsRootCert(true, "/etc/ssl/ca1.pem", "/etc/ssl/ca1.pem"));
+    try std.testing.expectError(error.ConflictingSslRootCert, checkLoadedTlsRootCert(true, "/etc/ssl/ca1.pem", "/etc/ssl/ca2.pem"));
 }

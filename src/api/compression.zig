@@ -66,7 +66,34 @@ fn isValidZlibHeader(input: []const u8) bool {
     return (check % 31) == 0;
 }
 
-pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) ![]u8 {
+fn readLimited(
+    reader: *std.Io.Reader,
+    out: *std.Io.Writer.Allocating,
+    max_output: usize,
+) error{ InvalidCompressedData, OutputTooLarge, OutOfMemory }!void {
+    const cap = std.math.add(usize, max_output, 1) catch return error.OutputTooLarge;
+    var total: usize = 0;
+    const max_iters = cap + 1;
+    for (0..max_iters) |_| {
+        if (total >= cap) return error.OutputTooLarge;
+        const remaining = cap - total;
+        const n = reader.stream(&out.writer, .limited(remaining)) catch |err| switch (err) {
+            error.EndOfStream => return,
+            error.ReadFailed => return error.InvalidCompressedData,
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        total += n;
+        if (total > max_output) return error.OutputTooLarge;
+    }
+    return error.OutputTooLarge;
+}
+
+pub fn decompressBytesLimited(
+    alloc: std.mem.Allocator,
+    fmt: Format,
+    input: []const u8,
+    max_output: usize,
+) ![]u8 {
     assert(input.len <= MAX_OUTPUT_BYTES);
     if (input.len == 0) return error.InvalidCompressedData;
     if (fmt == .deflate and !isValidZlibHeader(input)) return error.InvalidCompressedData;
@@ -77,16 +104,16 @@ pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8)
     var in_reader: std.Io.Reader = .fixed(input);
     if (fmt == .zstd) {
         var dec: zstd.Decompress = .init(&in_reader, &.{}, .{});
-        _ = dec.reader.streamRemaining(&out.writer) catch return error.InvalidCompressedData;
+        try readLimited(&dec.reader, &out, max_output);
     } else {
         const container = fmt.toFlateContainer().?;
         var dec: flate.Decompress = .init(&in_reader, container, &.{});
-        _ = dec.reader.streamRemaining(&out.writer) catch return error.InvalidCompressedData;
+        try readLimited(&dec.reader, &out, max_output);
     }
     if (in_reader.seek < input.len) return error.InvalidCompressedData;
 
     const written = out.written();
-    if (written.len > MAX_OUTPUT_BYTES) return error.OutputTooLarge;
+    if (written.len > max_output) return error.OutputTooLarge;
     if (fmt == .deflate) {
         const expected_adler = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .big);
         if (std.hash.Adler32.hash(written) != expected_adler) return error.InvalidCompressedData;
@@ -97,6 +124,10 @@ pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8)
         if (@as(u32, @truncate(written.len)) != expected_isize) return error.InvalidCompressedData;
     }
     return try out.toOwnedSlice();
+}
+
+pub fn decompressBytes(alloc: std.mem.Allocator, fmt: Format, input: []const u8) ![]u8 {
+    return decompressBytesLimited(alloc, fmt, input, MAX_OUTPUT_BYTES);
 }
 
 // ── Streaming JS State ──────────────────────────────────────────────────────
@@ -186,7 +217,8 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
         defer c.freeValue(ctx, ab_val);
         var total_len: usize = 0;
         if (c.getArrayBuffer(ctx, &total_len, ab_val)) |ptr| {
-            return if (byte_len == 0) "" else ptr[byte_offset .. byte_offset + byte_len];
+            if (byte_offset > total_len or byte_len > total_len - byte_offset) return "";
+            return if (byte_len == 0) "" else ptr[byte_offset..][0..byte_len];
         }
     } else {
         clearPendingException(ctx);
@@ -202,16 +234,16 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
         defer c.freeValue(ctx, off_val);
         const len_val = c.getPropertyStr(ctx, chunk, "byteLength");
         defer c.freeValue(ctx, len_val);
-        var total_len: usize = 0;
-        if (c.getArrayBuffer(ctx, &total_len, inner_buf)) |ptr| {
-            var dv_off: i64 = 0;
-            var dv_len: i64 = 0;
-            if (c.toInt64(ctx, &dv_off, off_val) == 0 and c.toInt64(ctx, &dv_len, len_val) == 0 and
-                dv_off >= 0 and dv_len >= 0)
-            {
+        var dv_off: i64 = 0;
+        var dv_len: i64 = 0;
+        if (c.toInt64(ctx, &dv_off, off_val) == 0 and c.toInt64(ctx, &dv_len, len_val) == 0 and
+            dv_off >= 0 and dv_len >= 0)
+        {
+            var total_len: usize = 0;
+            if (c.getArrayBuffer(ctx, &total_len, inner_buf)) |ptr| {
                 const off_u: usize = @intCast(dv_off);
                 const len_u: usize = @intCast(dv_len);
-                if (off_u + len_u <= total_len) {
+                if (off_u <= total_len and len_u <= total_len - off_u) {
                     return if (len_u == 0) "" else ptr[off_u..][0..len_u];
                 }
             }
@@ -223,18 +255,18 @@ fn extractChunkBytes(ctx: ?*c.Context, chunk: c.Value) ?[]const u8 {
     return null;
 }
 
-fn pushUint8ArrayChunk(ctx: ?*c.Context, r_slot: u16, bytes: []const u8) bool {
+fn pushUint8ArrayChunk(ctx: ?*c.Context, readable: rs.StreamHandle, bytes: []const u8) bool {
     if (bytes.len == 0) return true;
     const u8_arr = c.newUint8ArrayCopy(ctx, bytes.ptr, bytes.len);
     if (c.isException(u8_arr) != 0) return false;
     defer c.freeValue(ctx, u8_arr);
-    return rs.pushChunk(ctx, r_slot, u8_arr);
+    return rs.pushChunkChecked(ctx, readable, u8_arr);
 }
 
 fn compressWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const cc: *CompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -254,7 +286,7 @@ fn compressWriteHook(
             return false;
         }
         cc.total_out += produced.len;
-        if (!pushUint8ArrayChunk(ctx, readable_slot, produced)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, produced)) return false;
         cc.out.clearRetainingCapacity();
     }
     return true;
@@ -263,7 +295,7 @@ fn compressWriteHook(
 fn compressCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const cc: *CompressCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -272,7 +304,7 @@ fn compressCloseHook(
     cc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -287,16 +319,16 @@ fn compressCloseHook(
             _ = c.throwRangeError(ctx, "CompressionStream output exceeds 64 MiB limit");
             return false;
         }
-        if (!pushUint8ArrayChunk(ctx, readable_slot, produced)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, produced)) return false;
     }
-    rs.closeStream(ctx, readable_slot);
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
 fn decompressWriteHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     chunk: c.Value,
 ) bool {
     const dc: *DecompressCtx = @ptrCast(@alignCast(native_ctx orelse return false));
@@ -322,7 +354,7 @@ fn decompressWriteHook(
     // callers await reader.read() before writer.close()).
     if (decompressBytes(gpa, dc.fmt, dc.in_buf.items)) |out| {
         defer gpa.free(out);
-        if (!pushUint8ArrayChunk(ctx, readable_slot, out)) return false;
+        if (!pushUint8ArrayChunk(ctx, readable, out)) return false;
         dc.in_buf.clearRetainingCapacity();
         dc.emitted = true;
     } else |err| switch (err) {
@@ -338,7 +370,7 @@ fn decompressWriteHook(
 fn decompressCloseHook(
     ctx: ?*c.Context,
     native_ctx: ?*anyopaque,
-    readable_slot: u16,
+    readable: rs.StreamHandle,
     is_abort: bool,
 ) bool {
     const dc: *DecompressCtx = @ptrCast(@alignCast(native_ctx orelse return true));
@@ -347,11 +379,11 @@ fn decompressCloseHook(
     dc.finished = true;
 
     if (is_abort or ctx == null) {
-        if (ctx != null) rs.closeStream(ctx, readable_slot);
+        if (ctx != null) rs.closeStreamChecked(ctx, readable);
         return true;
     }
     if (dc.emitted) {
-        rs.closeStream(ctx, readable_slot);
+        rs.closeStreamChecked(ctx, readable);
         return true;
     }
 
@@ -365,8 +397,8 @@ fn decompressCloseHook(
     };
     defer gpa.free(out);
 
-    if (!pushUint8ArrayChunk(ctx, readable_slot, out)) return false;
-    rs.closeStream(ctx, readable_slot);
+    if (!pushUint8ArrayChunk(ctx, readable, out)) return false;
+    rs.closeStreamChecked(ctx, readable);
     return true;
 }
 
@@ -707,4 +739,20 @@ test "compression: zlib header, Adler32/CRC32/ISIZE validation, DataView, and tr
         if (compressBytes(fa.allocator(), .gzip, "hello world")) |out| fa.allocator().free(out) else |_| {}
         if (decompressBytes(fa.allocator(), .gzip, gz)) |out| fa.allocator().free(out) else |_| {}
     }
+}
+
+test "decompressBytesLimited stops streaming when output exceeds cap" {
+    const a = std.testing.allocator;
+    const zeroes = try a.alloc(u8, 256 * 1024);
+    defer a.free(zeroes);
+    @memset(zeroes, 0);
+
+    const gz = try compressBytes(a, .gzip, zeroes);
+    defer a.free(gz);
+    try std.testing.expect(gz.len < 4096);
+
+    try std.testing.expectError(error.OutputTooLarge, decompressBytesLimited(a, .gzip, gz, 4096));
+    const ok = try decompressBytesLimited(a, .gzip, gz, 256 * 1024);
+    defer a.free(ok);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), ok.len);
 }

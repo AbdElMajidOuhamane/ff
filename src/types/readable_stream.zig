@@ -1,7 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
 const c = @import("../c.zig").c;
 const interrupt = @import("../engine/interrupt.zig");
 const ws = @import("writable_stream.zig");
+const web_events = @import("../api/web_events.zig");
+
+const gpa = std.heap.smp_allocator;
 
 pub const MAX_STREAMS = 1024;
 pub const QCAP = 8; // queue capacity per stream
@@ -40,13 +45,23 @@ pub var st_error: [MAX_STREAMS]c.Value = undefined;
 pub var st_closed_promise: [MAX_STREAMS]c.Value = undefined;
 pub var st_closed_resolve: [MAX_STREAMS]c.Value = undefined;
 pub var st_closed_reject: [MAX_STREAMS]c.Value = undefined;
+var st_owner_stream: [MAX_STREAMS]c.Value = undefined;
 pub var st_locked: [MAX_STREAMS]bool = @splat(false);
 pub var st_pull_fn: [MAX_STREAMS]c.Value = undefined;
 pub var st_http_conn: [MAX_STREAMS]?u16 = @splat(null);
+pub var st_h2_stream_id: [MAX_STREAMS]i32 = @splat(0);
 pub var on_stream_ready: ?*const fn (conn_id: u16) void = null;
 
 // Cold columns
 pub var st_source: [MAX_STREAMS]SourceType = @splat(.none);
+pub var st_is_byte: [MAX_STREAMS]bool = @splat(false);
+pub var st_auto_alloc_size: [MAX_STREAMS]usize = @splat(0);
+pub var st_byte_buf: [MAX_STREAMS]std.ArrayList(u8) = @splat(.empty);
+pub var st_byte_off: [MAX_STREAMS]usize = @splat(0);
+var st_byob_view: [MAX_STREAMS]c.Value = undefined;
+var st_byob_result_view: [MAX_STREAMS]c.Value = undefined;
+var st_byob_responded: [MAX_STREAMS]bool = @splat(false);
+const BYTE_QUEUE_TARGET: i32 = 64 * 1024;
 var st_free: [MAX_STREAMS]u16 = undefined;
 var st_free_count: usize = 0;
 var initialized: bool = false;
@@ -54,6 +69,9 @@ var initialized: bool = false;
 var stream_class_id: c.ClassID = 0;
 var reader_class_id: c.ClassID = 0;
 var controller_class_id: c.ClassID = 0;
+var byob_reader_class_id: c.ClassID = 0;
+var byte_controller_class_id: c.ClassID = 0;
+var byob_request_class_id: c.ClassID = 0;
 
 fn isMyClass(ctx: ?*c.Context, rt: ?*c.Runtime, id: c.ClassID, expected: []const u8) bool {
     if (id == 0 or !c.isRegisteredClass(rt, id)) return false;
@@ -98,11 +116,27 @@ pub fn init() void {
         st_r_head[i] = 0;
         st_r_len[i] = 0;
         st_error[i] = c.JS_UNDEFINED;
+        st_owner_stream[i] = c.JS_UNDEFINED;
         st_locked[i] = false;
         st_pull_fn[i] = c.JS_UNDEFINED;
         st_http_conn[i] = null;
+        st_h2_stream_id[i] = 0;
     }
     st_free_count = MAX_STREAMS;
+    checkPoolInvariants();
+}
+
+pub fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    if (!initialized) return;
+    std.debug.assert(st_free_count <= MAX_STREAMS);
+    var seen: [MAX_STREAMS]bool = @splat(false);
+    for (st_free[0..st_free_count]) |slot| {
+        std.debug.assert(slot < MAX_STREAMS);
+        std.debug.assert(!seen[slot]);
+        std.debug.assert(st_state[slot] == .free);
+        seen[slot] = true;
+    }
 }
 
 pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
@@ -119,11 +153,21 @@ pub fn createStream(ctx: ?*c.Context, src_type: SourceType) ?u16 {
     st_closed_promise[idx] = c.JS_UNDEFINED;
     st_closed_resolve[idx] = c.JS_UNDEFINED;
     st_closed_reject[idx] = c.JS_UNDEFINED;
+    st_owner_stream[idx] = c.JS_UNDEFINED;
     st_locked[idx] = false;
     st_pull_fn[idx] = c.JS_UNDEFINED;
     st_http_conn[idx] = null;
+    st_h2_stream_id[idx] = 0;
     st_source[idx] = src_type;
+    st_is_byte[idx] = false;
+    st_auto_alloc_size[idx] = 0;
+    st_byte_buf[idx] = .empty;
+    st_byte_off[idx] = 0;
+    st_byob_view[idx] = c.JS_UNDEFINED;
+    st_byob_result_view[idx] = c.JS_UNDEFINED;
+    st_byob_responded[idx] = false;
     _ = ctx;
+    checkPoolInvariants();
     return idx;
 }
 
@@ -142,6 +186,35 @@ fn settleReaderClosed(ctx: ?*c.Context, idx: u16, resolved: bool, val: c.Value) 
     c.freeValue(c_ctx, st_closed_reject[idx]);
     st_closed_resolve[idx] = c.JS_UNDEFINED;
     st_closed_reject[idx] = c.JS_UNDEFINED;
+}
+
+pub const StreamHandle = struct {
+    slot: u16,
+    gen: u16,
+};
+
+pub fn handleOf(idx: u16) StreamHandle {
+    if (idx >= MAX_STREAMS or st_state[idx] == .free) return .{ .slot = idx, .gen = 0 };
+    return .{ .slot = idx, .gen = st_gen[idx] };
+}
+
+pub fn isLive(h: StreamHandle) bool {
+    return h.slot < MAX_STREAMS and st_state[h.slot] != .free and h.gen != 0 and st_gen[h.slot] == h.gen;
+}
+
+pub fn closeStreamChecked(ctx: ?*c.Context, h: StreamHandle) void {
+    if (!isLive(h)) return;
+    closeStream(ctx, h.slot);
+}
+
+pub fn errorStreamChecked(ctx: ?*c.Context, h: StreamHandle, err_val: c.Value) void {
+    if (!isLive(h)) return;
+    errorStream(ctx, h.slot, err_val);
+}
+
+pub fn pushChunkChecked(ctx: ?*c.Context, h: StreamHandle, val: c.Value) bool {
+    if (!isLive(h)) return true; // Paired readable was collected; drop chunk safely.
+    return pushChunk(ctx, h.slot, val);
 }
 
 pub fn closeStream(ctx: ?*c.Context, idx: u16) void {
@@ -192,6 +265,9 @@ pub fn errorStream(ctx: ?*c.Context, idx: u16, err_val: c.Value) void {
         var r_argv = [_]c.Value{st_error[idx]};
         _ = c.call(ctx, pr.reject, c.JS_UNDEFINED, 1, &r_argv);
     }
+    if (st_http_conn[idx]) |conn_id| {
+        if (on_stream_ready) |cb| cb(conn_id);
+    }
 }
 
 pub fn pushChunk(ctx: ?*c.Context, idx: u16, val: c.Value) bool {
@@ -239,6 +315,8 @@ fn streamGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) ca
     if (idx >= MAX_STREAMS or st_state[idx] == .free or st_gen[idx] != h.gen) return;
     c.markValue(rt, st_pull_fn[idx], mark_func);
     c.markValue(rt, st_error[idx], mark_func);
+    c.markValue(rt, st_byob_view[idx], mark_func);
+    c.markValue(rt, st_byob_result_view[idx], mark_func);
     c.markValue(rt, st_closed_promise[idx], mark_func);
     c.markValue(rt, st_closed_resolve[idx], mark_func);
     c.markValue(rt, st_closed_reject[idx], mark_func);
@@ -288,25 +366,82 @@ fn streamFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
                 c.freeValueRT(rt, st_closed_reject[idx]);
                 st_closed_reject[idx] = c.JS_UNDEFINED;
             }
+            if (c.isUndefined(st_owner_stream[idx]) == 0) {
+                c.freeValueRT(rt, st_owner_stream[idx]);
+                st_owner_stream[idx] = c.JS_UNDEFINED;
+            }
             if (c.isUndefined(st_pull_fn[idx]) == 0) {
                 c.freeValueRT(rt, st_pull_fn[idx]);
                 st_pull_fn[idx] = c.JS_UNDEFINED;
             }
+            if (c.isUndefined(st_byob_view[idx]) == 0) {
+                c.freeValueRT(rt, st_byob_view[idx]);
+                st_byob_view[idx] = c.JS_UNDEFINED;
+            }
+            if (c.isUndefined(st_byob_result_view[idx]) == 0) {
+                c.freeValueRT(rt, st_byob_result_view[idx]);
+                st_byob_result_view[idx] = c.JS_UNDEFINED;
+            }
+            st_byte_buf[idx].deinit(gpa);
+            st_byte_buf[idx] = .empty;
+            st_byte_off[idx] = 0;
+            st_is_byte[idx] = false;
+            st_auto_alloc_size[idx] = 0;
+            st_byob_responded[idx] = false;
             st_http_conn[idx] = null;
+            st_h2_stream_id[idx] = 0;
             st_locked[idx] = false;
             st_state[idx] = .free;
             st_gen[idx] +%= 1;
+            if (st_gen[idx] == 0) st_gen[idx] = 1;
             st_free[st_free_count] = idx;
             st_free_count += 1;
+            checkPoolInvariants();
         }
     }
+}
+
+fn readerGcMarkImpl(rt: ?*c.Runtime, val: c.Value, class_id: c.ClassID, mark_func: ?*const c.MarkFunc) void {
+    const ptr = c.getOpaque(val, class_id) orelse return;
+    const h = unpackHandle(ptr);
+    if (h.slot >= MAX_STREAMS) return;
+    if (st_state[h.slot] == .free or st_gen[h.slot] != h.gen) return;
+    c.markValue(rt, st_owner_stream[h.slot], mark_func);
+}
+
+fn readerFinalizerImpl(rt: ?*c.Runtime, val: c.Value, class_id: c.ClassID) void {
+    const ptr = c.getOpaque(val, class_id) orelse return;
+    const h = unpackHandle(ptr);
+    if (h.slot >= MAX_STREAMS) return;
+    if (st_state[h.slot] == .free or st_gen[h.slot] != h.gen) return;
+    const owner = st_owner_stream[h.slot];
+    st_owner_stream[h.slot] = c.JS_UNDEFINED;
+    c.freeValueRT(rt, owner);
+}
+
+fn readerGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) callconv(.c) void {
+    readerGcMarkImpl(rt, val, reader_class_id, mark_func);
+}
+
+fn readerFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
+    readerFinalizerImpl(rt, val, reader_class_id);
+}
+
+fn byobReaderGcMark(rt: ?*c.Runtime, val: c.Value, mark_func: ?*const c.MarkFunc) callconv(.c) void {
+    readerGcMarkImpl(rt, val, byob_reader_class_id, mark_func);
+}
+
+fn byobReaderFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
+    readerFinalizerImpl(rt, val, byob_reader_class_id);
 }
 
 pub fn maybePull(ctx: ?*c.Context, idx: u16) void {
     if (idx >= MAX_STREAMS or st_state[idx] != .readable) return;
     if (st_len[idx] > 0 or c.isUndefined(st_pull_fn[idx]) != 0) return;
+    if (st_is_byte[idx] and st_byte_buf[idx].items.len > st_byte_off[idx]) return;
     const c_ctx = ctx orelse return;
-    const ctrl = c.newObjectClass(c_ctx, controller_class_id);
+    const ctrl_cls = if (st_is_byte[idx]) byte_controller_class_id else controller_class_id;
+    const ctrl = c.newObjectClass(c_ctx, ctrl_cls);
     _ = c.setOpaque(ctrl, packHandle(idx, st_gen[idx]));
     defer c.freeValue(c_ctx, ctrl);
     var pull_args = [_]c.Value{ctrl};
@@ -317,10 +452,156 @@ pub fn maybePull(ctx: ?*c.Context, idx: u16) void {
     if (c.isException(p_res) != 0) {
         const exc = c.getException(c_ctx);
         var err_argv = [_]c.Value{exc};
-        _ = controllerErrorCallback(c_ctx, ctrl, 1, &err_argv);
+        _ = controllerErrorCallbackImpl(c_ctx, idx, 1, &err_argv);
         c.freeValue(c_ctx, exc);
     }
     c.freeValue(c_ctx, p_res);
+}
+
+const ViewInfo = struct {
+    ptr: [*]u8,
+    byte_offset: usize,
+    byte_length: usize,
+    bpe: usize,
+    is_dataview: bool,
+    buf_val: c.Value,
+
+    fn deinit(self: ViewInfo, ctx: ?*c.Context) void {
+        c.freeValue(ctx, self.buf_val);
+    }
+};
+
+fn isDataView(ctx: ?*c.Context, val: c.Value) bool {
+    if (c.isObject(val) == 0) return false;
+    const global = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, global);
+    const dv_ctor = c.getPropertyStr(ctx, global, "DataView");
+    defer c.freeValue(ctx, dv_ctor);
+    if (c.isUndefined(dv_ctor) != 0) return false;
+    return c.isInstanceOf(ctx, val, dv_ctor) > 0;
+}
+
+fn extractViewInfo(ctx: ?*c.Context, val: c.Value) ?ViewInfo {
+    if (c.isObject(val) == 0) return null;
+    var bo: usize = 0;
+    var bl: usize = 0;
+    var bpe: usize = 0;
+    const ta_buf = c.getTypedArrayBuffer(ctx, val, &bo, &bl, &bpe);
+    if (c.isException(ta_buf) == 0) {
+        var ab_len: usize = 0;
+        const p = c.getArrayBuffer(ctx, &ab_len, ta_buf) orelse {
+            c.freeValue(ctx, ta_buf);
+            return null;
+        };
+        if (bo > ab_len or bl > ab_len - bo) {
+            c.freeValue(ctx, ta_buf);
+            return null;
+        }
+        return .{
+            .ptr = p + bo,
+            .byte_offset = bo,
+            .byte_length = bl,
+            .bpe = if (bpe == 0) 1 else bpe,
+            .is_dataview = false,
+            .buf_val = ta_buf,
+        };
+    }
+    c.freeValue(ctx, c.getException(ctx));
+
+    if (isDataView(ctx, val)) {
+        const inner_buf = c.getPropertyStr(ctx, val, "buffer");
+        const off_v = c.getPropertyStr(ctx, val, "byteOffset");
+        const len_v = c.getPropertyStr(ctx, val, "byteLength");
+        defer c.freeValue(ctx, off_v);
+        defer c.freeValue(ctx, len_v);
+        var dv_off: i64 = 0;
+        var dv_len: i64 = 0;
+        if (c.toInt64(ctx, &dv_off, off_v) == 0 and c.toInt64(ctx, &dv_len, len_v) == 0 and dv_off >= 0 and dv_len >= 0) {
+            var ab_len: usize = 0;
+            if (c.getArrayBuffer(ctx, &ab_len, inner_buf)) |p| {
+                const o: usize = @intCast(dv_off);
+                const l: usize = @intCast(dv_len);
+                if (o <= ab_len and l <= ab_len - o) {
+                    return .{
+                        .ptr = p + o,
+                        .byte_offset = o,
+                        .byte_length = l,
+                        .bpe = 1,
+                        .is_dataview = true,
+                        .buf_val = inner_buf,
+                    };
+                }
+            }
+        }
+        c.freeValue(ctx, inner_buf);
+    }
+    return null;
+}
+
+fn makeViewSlice(ctx: ?*c.Context, orig_view: c.Value, info: ViewInfo, byte_len: usize) c.Value {
+    assert(byte_len <= info.byte_length);
+    const ctor = c.getPropertyStr(ctx, orig_view, "constructor");
+    defer c.freeValue(ctx, ctor);
+    if (c.isFunction(ctx, ctor) != 0) {
+        const off_v = c.newInt64(ctx, @intCast(info.byte_offset));
+        const len_v = c.newInt64(ctx, @intCast(if (info.is_dataview) byte_len else byte_len / info.bpe));
+        defer c.freeValue(ctx, off_v);
+        defer c.freeValue(ctx, len_v);
+        var args = [_]c.Value{ info.buf_val, off_v, len_v };
+        const res = c.callConstructor(ctx, ctor, 3, &args);
+        if (c.isException(res) == 0) return res;
+        c.freeValue(ctx, c.getException(ctx));
+    }
+    return c.newUint8ArrayCopy(ctx, info.ptr, byte_len);
+}
+
+fn takeQueuedBytes(ctx: ?*c.Context, idx: u16, max_bytes: ?usize) ?c.Value {
+    const avail = st_byte_buf[idx].items.len - st_byte_off[idx];
+    if (avail == 0) return null;
+    const take = if (max_bytes) |mb| @min(avail, mb) else avail;
+    const src = st_byte_buf[idx].items[st_byte_off[idx]..][0..take];
+    const out = c.newUint8ArrayCopy(ctx, src.ptr, take);
+    st_byte_off[idx] += take;
+    if (st_byte_off[idx] >= st_byte_buf[idx].items.len) {
+        st_byte_buf[idx].clearRetainingCapacity();
+        st_byte_off[idx] = 0;
+    }
+    return out;
+}
+
+fn resolveWithChunk(ctx: ?*c.Context, resolve_fn: c.Value, val: c.Value) void {
+    const res_obj = c.newObject(ctx);
+    _ = c.definePropertyValueStr(ctx, res_obj, "value", c.dupValue(ctx, val), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, res_obj, "done", c.JS_FALSE, c.PROP_C_W_E);
+    var r_argv = [_]c.Value{res_obj};
+    _ = c.call(ctx, resolve_fn, c.JS_UNDEFINED, 1, &r_argv);
+    c.freeValue(ctx, res_obj);
+}
+
+fn resolveDone(ctx: ?*c.Context, resolve_fn: c.Value) void {
+    const res_obj = c.newObject(ctx);
+    _ = c.definePropertyValueStr(ctx, res_obj, "value", c.JS_UNDEFINED, c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, res_obj, "done", c.JS_TRUE, c.PROP_C_W_E);
+    var r_argv = [_]c.Value{res_obj};
+    _ = c.call(ctx, resolve_fn, c.JS_UNDEFINED, 1, &r_argv);
+    c.freeValue(ctx, res_obj);
+}
+
+fn rejectWithVal(ctx: ?*c.Context, reject_fn: c.Value, err_val: c.Value) void {
+    var r_argv = [_]c.Value{err_val};
+    _ = c.call(ctx, reject_fn, c.JS_UNDEFINED, 1, &r_argv);
+}
+
+fn clearActiveByob(ctx: ?*c.Context, idx: u16) void {
+    if (c.isUndefined(st_byob_view[idx]) == 0) {
+        c.freeValue(ctx, st_byob_view[idx]);
+        st_byob_view[idx] = c.JS_UNDEFINED;
+    }
+    if (c.isUndefined(st_byob_result_view[idx]) == 0) {
+        c.freeValue(ctx, st_byob_result_view[idx]);
+        st_byob_result_view[idx] = c.JS_UNDEFINED;
+    }
+    st_byob_responded[idx] = false;
 }
 
 fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -334,17 +615,59 @@ fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     const promise = c.newPromiseCapability(ctx, &resolving_funcs);
     if (c.isException(promise) != 0) return promise;
 
-    // If queue is empty and pull callback exists, invoke pull(controller)
-    maybePull(ctx, idx);
+    // For byte streams with autoAllocateChunkSize, prepare an auto-allocated view for pull().
+    if (st_is_byte[idx] and st_byte_buf[idx].items.len <= st_byte_off[idx] and st_auto_alloc_size[idx] > 0 and c.isUndefined(st_pull_fn[idx]) == 0) {
+        const auto_buf = c.newArrayBufferCopy(ctx, "", 0);
+        c.freeValue(ctx, auto_buf);
+        const global = c.getGlobalObject(ctx);
+        const u8_ctor = c.getPropertyStr(ctx, global, "Uint8Array");
+        c.freeValue(ctx, global);
+        const sz_v = c.newInt64(ctx, @intCast(st_auto_alloc_size[idx]));
+        var uargs = [_]c.Value{sz_v};
+        const auto_view = c.callConstructor(ctx, u8_ctor, 1, &uargs);
+        c.freeValue(ctx, sz_v);
+        c.freeValue(ctx, u8_ctor);
+        if (c.isException(auto_view) == 0) {
+            clearActiveByob(ctx, idx);
+            st_byob_view[idx] = auto_view;
+            maybePull(ctx, idx);
+            if (st_byob_responded[idx] and c.isUndefined(st_byob_result_view[idx]) == 0) {
+                const rv = st_byob_result_view[idx];
+                st_byob_result_view[idx] = c.JS_UNDEFINED;
+                defer c.freeValue(ctx, rv);
+                clearActiveByob(ctx, idx);
+                defer c.freeValue(ctx, resolving_funcs[0]);
+                defer c.freeValue(ctx, resolving_funcs[1]);
+                resolveWithChunk(ctx, resolving_funcs[0], rv);
+                return promise;
+            }
+            clearActiveByob(ctx, idx);
+        } else {
+            c.freeValue(ctx, c.getException(ctx));
+            maybePull(ctx, idx);
+        }
+    } else {
+        // If queue is empty and pull callback exists, invoke pull(controller)
+        maybePull(ctx, idx);
+    }
 
     // If stream is in errored state, reject immediately
     if (st_state[idx] == .errored) {
         defer c.freeValue(ctx, resolving_funcs[0]);
         defer c.freeValue(ctx, resolving_funcs[1]);
         const err = if (c.isUndefined(st_error[idx]) == 0) st_error[idx] else c.newError(ctx);
-        var r_argv = [_]c.Value{err};
-        _ = c.call(ctx, resolving_funcs[1], c.JS_UNDEFINED, 1, &r_argv);
+        rejectWithVal(ctx, resolving_funcs[1], err);
         if (c.isUndefined(st_error[idx]) != 0) c.freeValue(ctx, err);
+        return promise;
+    }
+
+    // Byte stream queued bytes
+    if (st_is_byte[idx] and st_byte_buf[idx].items.len > st_byte_off[idx]) {
+        defer c.freeValue(ctx, resolving_funcs[0]);
+        defer c.freeValue(ctx, resolving_funcs[1]);
+        const val = takeQueuedBytes(ctx, idx, null).?;
+        defer c.freeValue(ctx, val);
+        resolveWithChunk(ctx, resolving_funcs[0], val);
         return promise;
     }
 
@@ -353,12 +676,7 @@ fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
         defer c.freeValue(ctx, resolving_funcs[1]);
         const val = popChunk(idx).?;
         defer c.freeValue(ctx, val); // popChunk transferred queue ref to us
-        const res_obj = c.newObject(ctx);
-        _ = c.definePropertyValueStr(ctx, res_obj, "value", c.dupValue(ctx, val), c.PROP_C_W_E);
-        _ = c.definePropertyValueStr(ctx, res_obj, "done", c.JS_FALSE, c.PROP_C_W_E);
-        var r_argv = [_]c.Value{res_obj};
-        _ = c.call(ctx, resolving_funcs[0], c.JS_UNDEFINED, 1, &r_argv);
-        c.freeValue(ctx, res_obj);
+        resolveWithChunk(ctx, resolving_funcs[0], val);
         c.freeValue(ctx, resolving_funcs[0]);
         return promise;
     }
@@ -367,12 +685,7 @@ fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     if (st_state[idx] == .closed) {
         if (st_len[idx] == 0) settleReaderClosed(ctx, idx, true, c.JS_UNDEFINED);
         defer c.freeValue(ctx, resolving_funcs[1]);
-        const res_obj = c.newObject(ctx);
-        _ = c.definePropertyValueStr(ctx, res_obj, "value", c.JS_UNDEFINED, c.PROP_C_W_E);
-        _ = c.definePropertyValueStr(ctx, res_obj, "done", c.JS_TRUE, c.PROP_C_W_E);
-        var r_argv = [_]c.Value{res_obj};
-        _ = c.call(ctx, resolving_funcs[0], c.JS_UNDEFINED, 1, &r_argv);
-        c.freeValue(ctx, res_obj);
+        resolveDone(ctx, resolving_funcs[0]);
         c.freeValue(ctx, resolving_funcs[0]);
         return promise;
     }
@@ -395,17 +708,156 @@ fn readerReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     return promise;
 }
 
+fn byobReaderReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byob_reader_class_id) orelse {
+        return c.throwTypeError(ctx, "BYOB reader is closed, released, or invalid");
+    };
+    var cap: [2]c.Value = undefined;
+    const promise = c.newPromiseCapability(ctx, &cap);
+    if (c.isException(promise) != 0) return promise;
+
+    if (argc < 1) {
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        _ = c.throwTypeError(ctx, "BYOB read requires an ArrayBufferView argument");
+        const exc = c.getException(ctx);
+        defer c.freeValue(ctx, exc);
+        rejectWithVal(ctx, cap[1], exc);
+        return promise;
+    }
+    const info = extractViewInfo(ctx, argv[0]) orelse {
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        _ = c.throwTypeError(ctx, "BYOB read argument must be a valid ArrayBufferView");
+        const exc = c.getException(ctx);
+        defer c.freeValue(ctx, exc);
+        rejectWithVal(ctx, cap[1], exc);
+        return promise;
+    };
+    defer info.deinit(ctx);
+    if (info.byte_length == 0) {
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        _ = c.throwTypeError(ctx, "BYOB read view must have byteLength > 0");
+        const exc = c.getException(ctx);
+        defer c.freeValue(ctx, exc);
+        rejectWithVal(ctx, cap[1], exc);
+        return promise;
+    }
+
+    // Drain already-queued bytes honoring exact view.byteLength.
+    const avail = st_byte_buf[idx].items.len - st_byte_off[idx];
+    if (avail > 0) {
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        const n = @min(info.byte_length, avail);
+        @memcpy(info.ptr[0..n], st_byte_buf[idx].items[st_byte_off[idx]..][0..n]);
+        st_byte_off[idx] += n;
+        if (st_byte_off[idx] >= st_byte_buf[idx].items.len) {
+            st_byte_buf[idx].clearRetainingCapacity();
+            st_byte_off[idx] = 0;
+        }
+        const out_view = makeViewSlice(ctx, argv[0], info, n);
+        defer c.freeValue(ctx, out_view);
+        resolveWithChunk(ctx, cap[0], out_view);
+        return promise;
+    }
+
+    // Otherwise expose byobRequest and call pull(controller).
+    clearActiveByob(ctx, idx);
+    st_byob_view[idx] = c.dupValue(ctx, argv[0]);
+    maybePull(ctx, idx);
+
+    if (st_state[idx] == .errored) {
+        clearActiveByob(ctx, idx);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        const err = if (c.isUndefined(st_error[idx]) == 0) st_error[idx] else c.newError(ctx);
+        rejectWithVal(ctx, cap[1], err);
+        if (c.isUndefined(st_error[idx]) != 0) c.freeValue(ctx, err);
+        return promise;
+    }
+
+    if (st_byob_responded[idx] and c.isUndefined(st_byob_result_view[idx]) == 0) {
+        const rv = st_byob_result_view[idx];
+        st_byob_result_view[idx] = c.JS_UNDEFINED;
+        defer c.freeValue(ctx, rv);
+        clearActiveByob(ctx, idx);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        resolveWithChunk(ctx, cap[0], rv);
+        return promise;
+    }
+    clearActiveByob(ctx, idx);
+
+    const post_avail = st_byte_buf[idx].items.len - st_byte_off[idx];
+    if (post_avail > 0) {
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        const n = @min(info.byte_length, post_avail);
+        @memcpy(info.ptr[0..n], st_byte_buf[idx].items[st_byte_off[idx]..][0..n]);
+        st_byte_off[idx] += n;
+        if (st_byte_off[idx] >= st_byte_buf[idx].items.len) {
+            st_byte_buf[idx].clearRetainingCapacity();
+            st_byte_off[idx] = 0;
+        }
+        const out_view = makeViewSlice(ctx, argv[0], info, n);
+        defer c.freeValue(ctx, out_view);
+        resolveWithChunk(ctx, cap[0], out_view);
+        return promise;
+    }
+
+    if (st_state[idx] == .closed) {
+        settleReaderClosed(ctx, idx, true, c.JS_UNDEFINED);
+        defer c.freeValue(ctx, cap[0]);
+        defer c.freeValue(ctx, cap[1]);
+        resolveDone(ctx, cap[0]);
+        return promise;
+    }
+
+    if (st_r_len[idx] < MAX_PENDING_READERS) {
+        const r_slot = (st_r_head[idx] + st_r_len[idx]) % MAX_PENDING_READERS;
+        st_readers[idx][r_slot] = .{ .resolve = cap[0], .reject = cap[1] };
+        st_r_len[idx] += 1;
+    } else {
+        c.freeValue(ctx, promise);
+        c.freeValue(ctx, cap[0]);
+        c.freeValue(ctx, cap[1]);
+        return c.throwTypeError(ctx, "Max concurrent reads exceeded");
+    }
+    return promise;
+}
+
 fn streamGetReaderCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = argc;
-    _ = argv;
     const idx = liveSlot(ctx, this_val, stream_class_id) orelse {
         return c.throwTypeError(ctx, "Stream is closed or invalid");
     };
+    var want_byob = false;
+    if (argc >= 1 and c.isUndefined(argv[0]) == 0 and c.isNull(argv[0]) == 0) {
+        if (c.isObject(argv[0]) == 0) return c.throwTypeError(ctx, "getReader options must be an object");
+        const mode_v = c.getPropertyStr(ctx, argv[0], "mode");
+        defer c.freeValue(ctx, mode_v);
+        if (c.isUndefined(mode_v) == 0) {
+            var mlen: usize = 0;
+            const ms = c.toCStringLen(ctx, &mlen, mode_v) orelse return c.JS_EXCEPTION;
+            defer c.freeCString(ctx, ms);
+            if (std.mem.eql(u8, ms[0..mlen], "byob")) {
+                want_byob = true;
+            } else {
+                return c.throwTypeError(ctx, "Invalid reader mode");
+            }
+        }
+    }
+    if (want_byob and !st_is_byte[idx]) {
+        return c.throwTypeError(ctx, "BYOB reader can only be acquired for a byte ReadableStream");
+    }
     if (st_locked[idx]) {
         return c.throwTypeError(ctx, "ReadableStream is already locked by a reader");
     }
     st_locked[idx] = true;
-    const reader_obj = c.newObjectClass(ctx, reader_class_id);
+    st_owner_stream[idx] = c.dupValue(ctx, this_val);
+    const cls = if (want_byob) byob_reader_class_id else reader_class_id;
+    const reader_obj = c.newObjectClass(ctx, cls);
     _ = c.setOpaque(reader_obj, packHandle(idx, st_gen[idx]));
     return reader_obj;
 }
@@ -441,8 +893,12 @@ fn streamCancelCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
     return promise;
 }
 
+fn liveAnyReaderSlot(ctx: ?*c.Context, this_val: c.Value) ?u16 {
+    return liveSlot(ctx, this_val, reader_class_id) orelse liveSlot(ctx, this_val, byob_reader_class_id);
+}
+
 fn readerClosedGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const idx = liveSlot(ctx, this_val, reader_class_id) orelse {
+    const idx = liveAnyReaderSlot(ctx, this_val) orelse {
         var cap: [2]c.Value = undefined;
         const p = c.newPromiseCapability(ctx, &cap);
         defer c.freeValue(ctx, cap[0]);
@@ -484,7 +940,7 @@ fn readerClosedGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Va
 fn readerReleaseLockCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = argc;
     _ = argv;
-    const idx = liveSlot(ctx, this_val, reader_class_id) orelse {
+    const idx = liveAnyReaderSlot(ctx, this_val) orelse {
         return c.throwTypeError(ctx, "Reader is closed or already released");
     };
     if (st_r_len[idx] > 0) {
@@ -492,13 +948,16 @@ fn readerReleaseLockCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, a
     }
     st_locked[idx] = false;
     _ = c.setOpaque(this_val, null);
+    const owner = st_owner_stream[idx];
+    st_owner_stream[idx] = c.JS_UNDEFINED;
+    c.freeValue(ctx, owner);
     return c.JS_UNDEFINED;
 }
 
 fn readerCancelCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = argc;
     _ = argv;
-    const idx = liveSlot(ctx, this_val, reader_class_id) orelse {
+    const idx = liveAnyReaderSlot(ctx, this_val) orelse {
         return c.throwTypeError(ctx, "Reader is closed or already released");
     };
     closeStream(ctx, idx);
@@ -506,8 +965,13 @@ fn readerCancelCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: 
         const item = popChunk(idx) orelse break;
         c.freeValue(ctx, item);
     }
+    st_byte_buf[idx].clearRetainingCapacity();
+    st_byte_off[idx] = 0;
     st_locked[idx] = false;
     _ = c.setOpaque(this_val, null);
+    const owner = st_owner_stream[idx];
+    st_owner_stream[idx] = c.JS_UNDEFINED;
+    c.freeValue(ctx, owner);
 
     var resolving_funcs: [2]c.Value = undefined;
     const promise = c.newPromiseCapability(ctx, &resolving_funcs);
@@ -536,8 +1000,7 @@ fn controllerCloseCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, arg
     return c.JS_UNDEFINED;
 }
 
-fn controllerErrorCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const idx = liveSlot(ctx, this_val, controller_class_id) orelse return c.throwTypeError(ctx, "Controller is closed or invalid");
+fn controllerErrorCallbackImpl(ctx: ?*c.Context, idx: u16, argc: c_int, argv: [*c]c.Value) c.Value {
     const err_val = if (argc > 0) argv[0] else c.newError(ctx);
     if (c.isUndefined(st_error[idx]) == 0) {
         c.freeValue(ctx, st_error[idx]);
@@ -560,6 +1023,141 @@ fn controllerErrorCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, arg
     return c.JS_UNDEFINED;
 }
 
+fn controllerErrorCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, controller_class_id) orelse
+        (liveSlot(ctx, this_val, byte_controller_class_id) orelse return c.throwTypeError(ctx, "Controller is closed or invalid"));
+    return controllerErrorCallbackImpl(ctx, idx, argc, argv);
+}
+
+fn byteControllerEnqueueCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byte_controller_class_id) orelse return c.throwTypeError(ctx, "Controller is closed or invalid");
+    if (st_state[idx] != .readable) return c.throwTypeError(ctx, "Stream is not readable");
+    if (argc < 1) return c.throwTypeError(ctx, "enqueue requires an ArrayBufferView");
+    const info = extractViewInfo(ctx, argv[0]) orelse return c.throwTypeError(ctx, "Byte stream enqueue requires an ArrayBufferView");
+    defer info.deinit(ctx);
+    if (info.byte_length == 0) return c.JS_UNDEFINED;
+
+    // If a BYOB request is active, fill it first and buffer any remainder.
+    var src = info.ptr[0..info.byte_length];
+    if (!st_byob_responded[idx] and c.isUndefined(st_byob_view[idx]) == 0) {
+        if (extractViewInfo(ctx, st_byob_view[idx])) |dst_info| {
+            defer dst_info.deinit(ctx);
+            const n = @min(dst_info.byte_length, src.len);
+            @memcpy(dst_info.ptr[0..n], src[0..n]);
+            if (c.isUndefined(st_byob_result_view[idx]) == 0) c.freeValue(ctx, st_byob_result_view[idx]);
+            st_byob_result_view[idx] = makeViewSlice(ctx, st_byob_view[idx], dst_info, n);
+            st_byob_responded[idx] = true;
+            src = src[n..];
+        }
+    }
+    if (src.len > 0) {
+        st_byte_buf[idx].appendSlice(gpa, src) catch return c.throwOutOfMemory(ctx);
+    }
+    // Fulfill waiting default readers immediately if any.
+    while (st_r_len[idx] > 0 and st_byte_buf[idx].items.len > st_byte_off[idx]) {
+        const pr = st_readers[idx][st_r_head[idx]];
+        st_r_head[idx] = (st_r_head[idx] + 1) % MAX_PENDING_READERS;
+        st_r_len[idx] -= 1;
+        defer c.freeValue(ctx, pr.resolve);
+        defer c.freeValue(ctx, pr.reject);
+        const chunk = takeQueuedBytes(ctx, idx, null).?;
+        defer c.freeValue(ctx, chunk);
+        resolveWithChunk(ctx, pr.resolve, chunk);
+    }
+    return c.JS_UNDEFINED;
+}
+
+fn byteControllerCloseCallback(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byte_controller_class_id) orelse return c.throwTypeError(ctx, "Controller is closed or invalid");
+    closeStream(ctx, idx);
+    return c.JS_UNDEFINED;
+}
+
+fn byteControllerDesiredSizeGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byte_controller_class_id) orelse return c.JS_NULL;
+    if (st_state[idx] == .errored) return c.JS_NULL;
+    if (st_state[idx] == .closed) return c.newInt32(ctx, 0);
+    const queued: i64 = @intCast(st_byte_buf[idx].items.len - st_byte_off[idx]);
+    return c.newInt32(ctx, @intCast(@max(@as(i64, 0), @as(i64, BYTE_QUEUE_TARGET) - queued)));
+}
+
+fn byteControllerByobRequestGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byte_controller_class_id) orelse return c.JS_NULL;
+    if (c.isUndefined(st_byob_view[idx]) != 0 or st_byob_responded[idx]) return c.JS_NULL;
+    const req = c.newObjectClass(ctx, byob_request_class_id);
+    _ = c.setOpaque(req, packHandle(idx, st_gen[idx]));
+    return req;
+}
+
+fn byobRequestViewGetter(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byob_request_class_id) orelse return c.JS_NULL;
+    if (c.isUndefined(st_byob_view[idx]) != 0) return c.JS_NULL;
+    return c.dupValue(ctx, st_byob_view[idx]);
+}
+
+fn byobRequestRespondCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byob_request_class_id) orelse return c.throwTypeError(ctx, "Invalid BYOB request");
+    if (c.isUndefined(st_byob_view[idx]) != 0 or st_byob_responded[idx]) {
+        return c.throwTypeError(ctx, "BYOB request already responded");
+    }
+    var n_i: i64 = 0;
+    if (argc < 1 or c.toInt64(ctx, &n_i, argv[0]) != 0 or n_i < 0) {
+        return c.throwTypeError(ctx, "respond() requires a non-negative integer");
+    }
+    const info = extractViewInfo(ctx, st_byob_view[idx]) orelse return c.throwTypeError(ctx, "BYOB view detached");
+    defer info.deinit(ctx);
+    const n: usize = @intCast(n_i);
+    if (n > info.byte_length) return c.throwRangeError(ctx, "bytesWritten exceeds view byteLength");
+    if (n == 0 and st_state[idx] == .readable) return c.throwTypeError(ctx, "bytesWritten must be > 0 while stream is readable");
+    if (c.isUndefined(st_byob_result_view[idx]) == 0) c.freeValue(ctx, st_byob_result_view[idx]);
+    st_byob_result_view[idx] = makeViewSlice(ctx, st_byob_view[idx], info, n);
+    st_byob_responded[idx] = true;
+    return c.JS_UNDEFINED;
+}
+
+fn byobRequestRespondWithNewViewCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    const idx = liveSlot(ctx, this_val, byob_request_class_id) orelse return c.throwTypeError(ctx, "Invalid BYOB request");
+    if (c.isUndefined(st_byob_view[idx]) != 0 or st_byob_responded[idx]) {
+        return c.throwTypeError(ctx, "BYOB request already responded");
+    }
+    if (argc < 1) return c.throwTypeError(ctx, "respondWithNewView requires an ArrayBufferView");
+    const info = extractViewInfo(ctx, argv[0]) orelse return c.throwTypeError(ctx, "respondWithNewView requires a valid ArrayBufferView");
+    info.deinit(ctx);
+    if (c.isUndefined(st_byob_result_view[idx]) == 0) c.freeValue(ctx, st_byob_result_view[idx]);
+    st_byob_result_view[idx] = c.dupValue(ctx, argv[0]);
+    st_byob_responded[idx] = true;
+    return c.JS_UNDEFINED;
+}
+
+fn illegalCtor(ctx: ?*c.Context, _: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
+    return c.throwTypeError(ctx, "Illegal constructor");
+}
+
+fn defaultReaderCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (c.isUndefined(new_target) != 0) return c.throwTypeError(ctx, "ReadableStreamDefaultReader requires 'new'");
+    if (argc < 1) return c.throwTypeError(ctx, "ReadableStreamDefaultReader requires a ReadableStream");
+    const idx = liveSlot(ctx, argv[0], stream_class_id) orelse return c.throwTypeError(ctx, "Invalid ReadableStream");
+    if (st_locked[idx]) return c.throwTypeError(ctx, "ReadableStream is already locked");
+    st_locked[idx] = true;
+    st_owner_stream[idx] = c.dupValue(ctx, argv[0]);
+    const obj = c.newObjectClass(ctx, reader_class_id);
+    _ = c.setOpaque(obj, packHandle(idx, st_gen[idx]));
+    return obj;
+}
+
+fn byobReaderCtor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
+    if (c.isUndefined(new_target) != 0) return c.throwTypeError(ctx, "ReadableStreamBYOBReader requires 'new'");
+    if (argc < 1) return c.throwTypeError(ctx, "ReadableStreamBYOBReader requires a byte ReadableStream");
+    const idx = liveSlot(ctx, argv[0], stream_class_id) orelse return c.throwTypeError(ctx, "Invalid ReadableStream");
+    if (!st_is_byte[idx]) return c.throwTypeError(ctx, "BYOB reader requires a byte ReadableStream");
+    if (st_locked[idx]) return c.throwTypeError(ctx, "ReadableStream is already locked");
+    st_locked[idx] = true;
+    st_owner_stream[idx] = c.dupValue(ctx, argv[0]);
+    const obj = c.newObjectClass(ctx, byob_reader_class_id);
+    _ = c.setOpaque(obj, packHandle(idx, st_gen[idx]));
+    return obj;
+}
+
 fn controllerDesiredSizeGetter(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = argc;
     _ = argv;
@@ -571,9 +1169,40 @@ fn controllerDesiredSizeGetter(ctx: ?*c.Context, this_val: c.Value, argc: c_int,
 
 fn streamConstructor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = new_target;
+    var is_byte = false;
+    var auto_alloc: usize = 0;
+
+    if (argc > 0 and c.isObject(argv[0]) != 0) {
+        const type_v = c.getPropertyStr(ctx, argv[0], "type");
+        defer c.freeValue(ctx, type_v);
+        if (c.isUndefined(type_v) == 0) {
+            var tlen: usize = 0;
+            const ts = c.toCStringLen(ctx, &tlen, type_v) orelse return c.JS_EXCEPTION;
+            defer c.freeCString(ctx, ts);
+            if (std.mem.eql(u8, ts[0..tlen], "bytes")) {
+                is_byte = true;
+            } else {
+                return c.throwTypeError(ctx, "Invalid ReadableStream type");
+            }
+        }
+        if (is_byte) {
+            const aa_v = c.getPropertyStr(ctx, argv[0], "autoAllocateChunkSize");
+            defer c.freeValue(ctx, aa_v);
+            if (c.isUndefined(aa_v) == 0) {
+                var aa: i64 = 0;
+                if (c.toInt64(ctx, &aa, aa_v) != 0 or aa <= 0) {
+                    return c.throwTypeError(ctx, "autoAllocateChunkSize must be a positive integer");
+                }
+                auto_alloc = @intCast(aa);
+            }
+        }
+    }
+
     const idx = createStream(ctx, .js_pull) orelse {
         return c.throwTypeError(ctx, "Max ReadableStreams exceeded");
     };
+    st_is_byte[idx] = is_byte;
+    st_auto_alloc_size[idx] = auto_alloc;
 
     const obj = c.newObjectClass(ctx, stream_class_id);
     _ = c.setOpaque(obj, packHandle(idx, st_gen[idx]));
@@ -589,7 +1218,8 @@ fn streamConstructor(ctx: ?*c.Context, new_target: c.Value, argc: c_int, argv: [
         const start_fn = c.getPropertyStr(ctx, argv[0], "start");
         defer c.freeValue(ctx, start_fn);
         if (c.isFunction(ctx, start_fn) != 0) {
-            const ctrl = c.newObjectClass(ctx, controller_class_id);
+            const ctrl_cls = if (is_byte) byte_controller_class_id else controller_class_id;
+            const ctrl = c.newObjectClass(ctx, ctrl_cls);
             _ = c.setOpaque(ctrl, packHandle(idx, st_gen[idx]));
             var start_args = [_]c.Value{ctrl};
             const res = c.call(ctx, start_fn, argv[0], 1, &start_args);
@@ -613,6 +1243,40 @@ pub fn getStreamSlot(ctx: ?*c.Context, val: c.Value) ?u16 {
 pub fn setHttpConn(idx: u16, conn_id: ?u16) void {
     if (idx < MAX_STREAMS) {
         st_http_conn[idx] = conn_id;
+        st_h2_stream_id[idx] = 0;
+    }
+}
+
+pub fn setH2Stream(idx: u16, conn_id: ?u16, stream_id: i32) void {
+    if (idx < MAX_STREAMS) {
+        st_http_conn[idx] = conn_id;
+        st_h2_stream_id[idx] = stream_id;
+    }
+}
+
+/// Atomically lock and bind a ReadableStream to a single HTTP/1.1 or HTTP/2 response.
+/// Returns false if the stream is invalid, already locked by a reader, or bound to another response.
+pub fn acquireHttpStream(idx: u16, conn_id: u16, h2_stream_id: i32) bool {
+    if (idx >= MAX_STREAMS) return false;
+    if (st_state[idx] == .free) return false;
+    if (st_locked[idx]) return false;
+    if (st_http_conn[idx] != null) return false;
+    st_locked[idx] = true;
+    st_http_conn[idx] = conn_id;
+    st_h2_stream_id[idx] = h2_stream_id;
+    return true;
+}
+
+/// Release an HTTP/1.1 or HTTP/2 stream binding iff generation and owner match.
+pub fn releaseHttpStream(idx: u16, gen: u16, conn_id: u16) void {
+    if (idx >= MAX_STREAMS) return;
+    if (st_gen[idx] != gen) return;
+    if (st_http_conn[idx]) |owner| {
+        if (owner == conn_id) {
+            st_http_conn[idx] = null;
+            st_h2_stream_id[idx] = 0;
+            st_locked[idx] = false;
+        }
     }
 }
 
@@ -737,9 +1401,15 @@ pub fn setup(ctx: *c.Context) void {
         stream_class_id = 0;
         reader_class_id = 0;
         controller_class_id = 0;
+        byob_reader_class_id = 0;
+        byte_controller_class_id = 0;
+        byob_request_class_id = 0;
         _ = c.newClassID(rt, &stream_class_id);
         _ = c.newClassID(rt, &reader_class_id);
         _ = c.newClassID(rt, &controller_class_id);
+        _ = c.newClassID(rt, &byob_reader_class_id);
+        _ = c.newClassID(rt, &byte_controller_class_id);
+        _ = c.newClassID(rt, &byob_request_class_id);
 
         const class_def: c.ClassDef = .{
             .class_name = "ReadableStream",
@@ -752,21 +1422,26 @@ pub fn setup(ctx: *c.Context) void {
 
         const reader_def: c.ClassDef = .{
             .class_name = "ReadableStreamDefaultReader",
-            .finalizer = null,
-            .gc_mark = null,
-            .call = null,
-            .exotic = null,
+            .finalizer = readerFinalizer,
+            .gc_mark = readerGcMark,
         };
         _ = c.newClass(rt, reader_class_id, &reader_def);
 
-        const ctrl_def: c.ClassDef = .{
-            .class_name = "ReadableStreamDefaultController",
-            .finalizer = null,
-            .gc_mark = null,
-            .call = null,
-            .exotic = null,
-        };
+        const ctrl_def: c.ClassDef = .{ .class_name = "ReadableStreamDefaultController" };
         _ = c.newClass(rt, controller_class_id, &ctrl_def);
+
+        const byob_r_def: c.ClassDef = .{
+            .class_name = "ReadableStreamBYOBReader",
+            .finalizer = byobReaderFinalizer,
+            .gc_mark = byobReaderGcMark,
+        };
+        _ = c.newClass(rt, byob_reader_class_id, &byob_r_def);
+
+        const byte_c_def: c.ClassDef = .{ .class_name = "ReadableByteStreamController" };
+        _ = c.newClass(rt, byte_controller_class_id, &byte_c_def);
+
+        const byob_req_def: c.ClassDef = .{ .class_name = "ReadableStreamBYOBRequest" };
+        _ = c.newClass(rt, byob_request_class_id, &byob_req_def);
     }
 
     const proto = c.newObject(ctx);
@@ -782,46 +1457,111 @@ pub fn setup(ctx: *c.Context) void {
     const locked_atom = c.newAtom(ctx, "locked");
     defer c.freeAtom(ctx, locked_atom);
     _ = c.definePropertyGetSet(ctx, proto, locked_atom, c.newCFunction(ctx, streamLockedGetter, "locked", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, proto, "ReadableStream");
     c.setClassProto(ctx, stream_class_id, c.dupValue(ctx, proto));
 
     const reader_proto = c.newObject(ctx);
     defer c.freeValue(ctx, reader_proto);
-    const read_fn = c.newCFunction(ctx, readerReadCallback, "read", 0);
-    _ = c.definePropertyValueStr(ctx, reader_proto, "read", read_fn, c.PROP_C_W_E);
-    const release_fn = c.newCFunction(ctx, readerReleaseLockCallback, "releaseLock", 0);
-    _ = c.definePropertyValueStr(ctx, reader_proto, "releaseLock", release_fn, c.PROP_C_W_E);
-    const r_cancel_fn = c.newCFunction(ctx, readerCancelCallback, "cancel", 1);
-    _ = c.definePropertyValueStr(ctx, reader_proto, "cancel", r_cancel_fn, c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, reader_proto, "read", c.newCFunction(ctx, readerReadCallback, "read", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, reader_proto, "releaseLock", c.newCFunction(ctx, readerReleaseLockCallback, "releaseLock", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, reader_proto, "cancel", c.newCFunction(ctx, readerCancelCallback, "cancel", 1), c.PROP_C_W_E);
     const rclosed_atom = c.newAtom(ctx, "closed");
     defer c.freeAtom(ctx, rclosed_atom);
     _ = c.definePropertyGetSet(ctx, reader_proto, rclosed_atom, c.newCFunction(ctx, readerClosedGetter, "get closed", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, reader_proto, "ReadableStreamDefaultReader");
     c.setClassProto(ctx, reader_class_id, c.dupValue(ctx, reader_proto));
 
     const ctrl_proto = c.newObject(ctx);
     defer c.freeValue(ctx, ctrl_proto);
-    const enq_fn = c.newCFunction(ctx, controllerEnqueueCallback, "enqueue", 1);
-    _ = c.definePropertyValueStr(ctx, ctrl_proto, "enqueue", enq_fn, c.PROP_C_W_E);
-    const close_fn = c.newCFunction(ctx, controllerCloseCallback, "close", 0);
-    _ = c.definePropertyValueStr(ctx, ctrl_proto, "close", close_fn, c.PROP_C_W_E);
-    const err_fn = c.newCFunction(ctx, controllerErrorCallback, "error", 1);
-    _ = c.definePropertyValueStr(ctx, ctrl_proto, "error", err_fn, c.PROP_C_W_E);
-
+    _ = c.definePropertyValueStr(ctx, ctrl_proto, "enqueue", c.newCFunction(ctx, controllerEnqueueCallback, "enqueue", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, ctrl_proto, "close", c.newCFunction(ctx, controllerCloseCallback, "close", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, ctrl_proto, "error", c.newCFunction(ctx, controllerErrorCallback, "error", 1), c.PROP_C_W_E);
     const ds_atom = c.newAtom(ctx, "desiredSize");
     defer c.freeAtom(ctx, ds_atom);
     _ = c.definePropertyGetSet(ctx, ctrl_proto, ds_atom, c.newCFunction(ctx, controllerDesiredSizeGetter, "desiredSize", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
-
+    web_events.setToStringTag(ctx, ctrl_proto, "ReadableStreamDefaultController");
     c.setClassProto(ctx, controller_class_id, c.dupValue(ctx, ctrl_proto));
+
+    const byob_r_proto = c.newObject(ctx);
+    defer c.freeValue(ctx, byob_r_proto);
+    _ = c.definePropertyValueStr(ctx, byob_r_proto, "read", c.newCFunction(ctx, byobReaderReadCallback, "read", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, byob_r_proto, "releaseLock", c.newCFunction(ctx, readerReleaseLockCallback, "releaseLock", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, byob_r_proto, "cancel", c.newCFunction(ctx, readerCancelCallback, "cancel", 1), c.PROP_C_W_E);
+    _ = c.definePropertyGetSet(ctx, byob_r_proto, rclosed_atom, c.newCFunction(ctx, readerClosedGetter, "get closed", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, byob_r_proto, "ReadableStreamBYOBReader");
+    c.setClassProto(ctx, byob_reader_class_id, c.dupValue(ctx, byob_r_proto));
+
+    const byte_c_proto = c.newObject(ctx);
+    defer c.freeValue(ctx, byte_c_proto);
+    _ = c.definePropertyValueStr(ctx, byte_c_proto, "enqueue", c.newCFunction(ctx, byteControllerEnqueueCallback, "enqueue", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, byte_c_proto, "close", c.newCFunction(ctx, byteControllerCloseCallback, "close", 0), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, byte_c_proto, "error", c.newCFunction(ctx, controllerErrorCallback, "error", 1), c.PROP_C_W_E);
+    _ = c.definePropertyGetSet(ctx, byte_c_proto, ds_atom, c.newCFunction(ctx, byteControllerDesiredSizeGetter, "get desiredSize", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    const br_atom = c.newAtom(ctx, "byobRequest");
+    defer c.freeAtom(ctx, br_atom);
+    _ = c.definePropertyGetSet(ctx, byte_c_proto, br_atom, c.newCFunction(ctx, byteControllerByobRequestGetter, "get byobRequest", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, byte_c_proto, "ReadableByteStreamController");
+    c.setClassProto(ctx, byte_controller_class_id, c.dupValue(ctx, byte_c_proto));
+
+    const byob_req_proto = c.newObject(ctx);
+    defer c.freeValue(ctx, byob_req_proto);
+    const view_atom = c.newAtom(ctx, "view");
+    defer c.freeAtom(ctx, view_atom);
+    _ = c.definePropertyGetSet(ctx, byob_req_proto, view_atom, c.newCFunction(ctx, byobRequestViewGetter, "get view", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    _ = c.definePropertyValueStr(ctx, byob_req_proto, "respond", c.newCFunction(ctx, byobRequestRespondCallback, "respond", 1), c.PROP_C_W_E);
+    _ = c.definePropertyValueStr(ctx, byob_req_proto, "respondWithNewView", c.newCFunction(ctx, byobRequestRespondWithNewViewCallback, "respondWithNewView", 1), c.PROP_C_W_E);
+    web_events.setToStringTag(ctx, byob_req_proto, "ReadableStreamBYOBRequest");
+    c.setClassProto(ctx, byob_request_class_id, c.dupValue(ctx, byob_req_proto));
 
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);
 
     const ctor = c.newCFunction2(ctx, streamConstructor, "ReadableStream", 1, c.JS_CFUNC_constructor, 0);
-    _ = c.definePropertyValueStr(ctx, ctor, "prototype", c.dupValue(ctx, proto), c.PROP_CONFIGURABLE);
+    _ = c.setConstructor(ctx, ctor, proto);
     _ = c.definePropertyValueStr(ctx, global, "ReadableStream", ctor, c.PROP_C_W_E);
+
+    const r_ctor = c.newCFunction2(ctx, defaultReaderCtor, "ReadableStreamDefaultReader", 1, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, r_ctor, reader_proto);
+    _ = c.definePropertyValueStr(ctx, global, "ReadableStreamDefaultReader", r_ctor, c.PROP_C_W_E);
+
+    const c_ctor = c.newCFunction2(ctx, illegalCtor, "ReadableStreamDefaultController", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, c_ctor, ctrl_proto);
+    _ = c.definePropertyValueStr(ctx, global, "ReadableStreamDefaultController", c_ctor, c.PROP_C_W_E);
+
+    const br_ctor = c.newCFunction2(ctx, byobReaderCtor, "ReadableStreamBYOBReader", 1, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, br_ctor, byob_r_proto);
+    _ = c.definePropertyValueStr(ctx, global, "ReadableStreamBYOBReader", br_ctor, c.PROP_C_W_E);
+
+    const bc_ctor = c.newCFunction2(ctx, illegalCtor, "ReadableByteStreamController", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, bc_ctor, byte_c_proto);
+    _ = c.definePropertyValueStr(ctx, global, "ReadableByteStreamController", bc_ctor, c.PROP_C_W_E);
+
+    const breq_ctor = c.newCFunction2(ctx, illegalCtor, "ReadableStreamBYOBRequest", 0, c.JS_CFUNC_constructor, 0);
+    _ = c.setConstructor(ctx, breq_ctor, byob_req_proto);
+    _ = c.definePropertyValueStr(ctx, global, "ReadableStreamBYOBRequest", breq_ctor, c.PROP_C_W_E);
 
     const ext_js =
         \\(() => {
         \\  const p = ReadableStream.prototype;
+        \\  ReadableStream.from = function(iterable) {
+        \\    if (iterable == null) throw new TypeError("ReadableStream.from requires an iterable");
+        \\    const asyncIter = iterable[Symbol.asyncIterator];
+        \\    const syncIter = iterable[Symbol.iterator];
+        \\    const iter = typeof asyncIter === "function" ? asyncIter.call(iterable)
+        \\      : (typeof syncIter === "function" ? syncIter.call(iterable) : null);
+        \\    if (!iter) throw new TypeError("ReadableStream.from argument is not iterable");
+        \\    return new ReadableStream({
+        \\      pull(ctrl) {
+        \\        return Promise.resolve(iter.next()).then(res => {
+        \\          if (res.done) ctrl.close();
+        \\          else ctrl.enqueue(res.value);
+        \\        }, err => ctrl.error(err));
+        \\      },
+        \\      cancel(reason) {
+        \\        if (typeof iter.return === "function") return iter.return(reason);
+        \\      }
+        \\    });
+        \\  };
         \\  p.values = function() {
         \\    const self = this;
         \\    const r = self.getReader();
@@ -1021,5 +1761,260 @@ test "readable_stream: pull, cancel, lock, error, pending readers, pipeTo/pipeTh
     c.freeValue(ctx, e1);
     _ = c.setPropertyStr(ctx, g, "__rsErr", c.JS_NULL);
     while (c.executePendingJob(rt, &pctx) > 0) {}
+    c.runGC(rt);
+}
+
+test "readable_stream: WebIDL globals, toStringTag, from(), and BYOB byte streams" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\globalThis.__p2_rs = "pending";
+        \\(async () => {
+        \\  const def = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2, 3, 4])); c.close(); } });
+        \\  if (Object.prototype.toString.call(def) !== "[object ReadableStream]") return "rs-tag";
+        \\  const dr = def.getReader();
+        \\  if (!(dr instanceof ReadableStreamDefaultReader)) return "dr-inst";
+        \\  if (Object.prototype.toString.call(dr) !== "[object ReadableStreamDefaultReader]") return "dr-tag";
+        \\  dr.releaseLock();
+        \\
+        \\  // BYOB reader rejected on non-byte stream
+        \\  let nonByteThrew = false;
+        \\  try { def.getReader({ mode: "byob" }); } catch (e) { nonByteThrew = e instanceof TypeError; }
+        \\  if (!nonByteThrew) return "nonbyte";
+        \\
+        \\  // Byte stream with BYOB reader honoring exact view length
+        \\  const bs = new ReadableStream({
+        \\    type: "bytes",
+        \\    start(c) {
+        \\      if (!(c instanceof ReadableByteStreamController)) throw new Error("bc-inst");
+        \\      c.enqueue(new Uint8Array([10, 20, 30, 40]));
+        \\      c.close();
+        \\    }
+        \\  });
+        \\  const br = bs.getReader({ mode: "byob" });
+        \\  if (!(br instanceof ReadableStreamBYOBReader)) return "br-inst";
+        \\  if (Object.prototype.toString.call(br) !== "[object ReadableStreamBYOBReader]") return "br-tag";
+        \\  const r1 = await br.read(new Uint8Array(2));
+        \\  if (r1.done || r1.value.byteLength !== 2 || r1.value[0] !== 10 || r1.value[1] !== 20) return "r1";
+        \\  const r2 = await br.read(new Uint8Array(4));
+        \\  if (r2.done || r2.value.byteLength !== 2 || r2.value[0] !== 30 || r2.value[1] !== 40) return "r2";
+        \\  const r3 = await br.read(new Uint8Array(2));
+        \\  if (!r3.done) return "r3";
+        \\
+        \\  // BYOB pull + byobRequest.respond()
+        \\  let reqOk = false;
+        \\  const bpull = new ReadableStream({
+        \\    type: "bytes",
+        \\    pull(c) {
+        \\      const req = c.byobRequest;
+        \\      if (req instanceof ReadableStreamBYOBRequest && req.view.byteLength === 3) {
+        \\        req.view[0] = 7; req.view[1] = 8; req.respond(2);
+        \\        reqOk = true;
+        \\      }
+        \\      c.close();
+        \\    }
+        \\  });
+        \\  const br2 = new ReadableStreamBYOBReader(bpull);
+        \\  const rp = await br2.read(new Uint8Array(3));
+        \\  if (!reqOk || rp.value.byteLength !== 2 || rp.value[0] !== 7 || rp.value[1] !== 8) return "bpull";
+        \\
+        \\  // autoAllocateChunkSize with default reader
+        \\  const auto = new ReadableStream({
+        \\    type: "bytes",
+        \\    autoAllocateChunkSize: 4,
+        \\    pull(c) {
+        \\      c.byobRequest.view.set([5, 6]);
+        \\      c.byobRequest.respond(2);
+        \\      c.close();
+        \\    }
+        \\  });
+        \\  const ar = await auto.getReader().read();
+        \\  if (ar.value.byteLength !== 2 || ar.value[0] !== 5 || ar.value[1] !== 6) return "auto";
+        \\
+        \\  // ReadableStream.from() sync + async iterable
+        \\  const sFrom = ReadableStream.from([1, 2, 3]);
+        \\  const items = [];
+        \\  const fr = sFrom.getReader();
+        \\  while (true) {
+        \\    const x = await fr.read();
+        \\    if (x.done) break;
+        \\    items.push(x.value);
+        \\  }
+        \\  if (items.join(",") !== "1,2,3") return "from:" + items.join(",");
+        \\
+        \\  // Illegal constructors
+        \\  let ill = 0;
+        \\  try { new ReadableStreamDefaultController(); } catch (e) { if (e instanceof TypeError) ill++; }
+        \\  try { new ReadableByteStreamController(); } catch (e) { if (e instanceof TypeError) ill++; }
+        \\  try { new ReadableStreamBYOBRequest(); } catch (e) { if (e instanceof TypeError) ill++; }
+        \\  if (ill !== 3) return "ill:" + ill;
+        \\
+        \\  // Active default and BYOB readers retain their parent ReadableStream until releaseLock()/cancel().
+        \\  const tr = await new ReadableStream({ start(c) { c.enqueue("ok"); c.close(); } }).getReader().read();
+        \\  if (tr.done || tr.value !== "ok") return "temp-dr";
+        \\  const tb = await new ReadableStream({ type: "bytes", start(c) { c.enqueue(new Uint8Array([7, 8])); c.close(); } }).getReader({ mode: "byob" }).read(new Uint8Array(2));
+        \\  if (tb.done || tb.value.byteLength !== 2 || tb.value[0] !== 7 || tb.value[1] !== 8) return "temp-br";
+        \\  const cyc = new ReadableStream({});
+        \\  cyc._r = cyc.getReader();
+        \\
+        \\  return "ok";
+        \\})().then(v => { globalThis.__p2_rs = v; }, e => { globalThis.__p2_rs = "ERR:" + e; });
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<p2_rs>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    const rv = c.getPropertyStr(ctx, g, "__p2_rs");
+    defer c.freeValue(ctx, rv);
+    const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+    c.runGC(rt);
+}
+
+test "readable_stream: BYOB edge cases, async from(), tee/values, and error paths" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+
+    const js =
+        \\globalThis.__rs_edge = "pending";
+        \\(async () => {
+        \\  // ReadableStream.from() async iterable + early cancel calling return()
+        \\  let retCalled = false;
+        \\  const asyncSrc = {
+        \\    i: 0,
+        \\    [Symbol.asyncIterator]() { return this; },
+        \\    async next() { return this.i < 3 ? { value: ++this.i, done: false } : { done: true }; },
+        \\    return() { retCalled = true; return Promise.resolve({ done: true }); }
+        \\  };
+        \\  const sa = ReadableStream.from(asyncSrc);
+        \\  const ra = sa.getReader();
+        \\  const first = await ra.read();
+        \\  if (first.value !== 1) return "async-from-1";
+        \\  await ra.cancel();
+        \\  // from() errors
+        \\  let fErrs = 0;
+        \\  try { ReadableStream.from(null); } catch (e) { if (e instanceof TypeError) fErrs++; }
+        \\  try { ReadableStream.from(42); } catch (e) { if (e instanceof TypeError) fErrs++; }
+        \\  if (fErrs !== 2) return "f-errs:" + fErrs;
+        \\
+        \\  // values() / for await early break + tee() normal + cancel + error
+        \\  const sv = ReadableStream.from([10, 20, 30]);
+        \\  const picked = [];
+        \\  for await (const v of sv) { picked.push(v); if (v === 20) break; }
+        \\  if (picked.join(",") !== "10,20") return "values";
+        \\
+        \\  const [t1, t2] = ReadableStream.from(["a", "b"]).tee();
+        \\  const o1 = [], o2 = [];
+        \\  for await (const v of t1) o1.push(v);
+        \\  for await (const v of t2) o2.push(v);
+        \\  if (o1.join(",") !== "a,b" || o2.join(",") !== "a,b") return "tee";
+        \\
+        \\  // Byte stream & BYOB edge cases
+        \\  let bErrs = 0;
+        \\  try { new ReadableStream({ type: "bogus" }); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { new ReadableStream({ type: "bytes", autoAllocateChunkSize: 0 }); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  const bs0 = new ReadableStream({ type: "bytes" });
+        \\  try { bs0.getReader({ mode: "bogus" }); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { ReadableStreamDefaultReader(bs0); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { ReadableStreamBYOBReader(bs0); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { new ReadableStreamDefaultReader(); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { new ReadableStreamBYOBReader(); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  try { new ReadableStreamBYOBReader(new ReadableStream({})); } catch (e) { if (e instanceof TypeError) bErrs++; }
+        \\  if (bErrs !== 8) return "b-errs:" + bErrs;
+        \\
+        \\  // respondWithNewView + invalid respond(0), respond(999), double respond
+        \\  let reqErrs = 0;
+        \\  const bNew = new ReadableStream({
+        \\    type: "bytes",
+        \\    pull(ctrl) {
+        \\      if (ctrl.desiredSize <= 0) throw new Error("ds");
+        \\      const req = ctrl.byobRequest;
+        \\      try { req.respond(0); } catch (e) { if (e instanceof TypeError) reqErrs++; }
+        \\      try { req.respond(999); } catch (e) { if (e instanceof RangeError) reqErrs++; }
+        \\      req.respondWithNewView(new Uint8Array([9]));
+        \\      try { req.respond(1); } catch (e) { if (e instanceof TypeError) reqErrs++; }
+        \\      ctrl.enqueue(new Uint8Array([])); // 0-length no-op
+        \\      ctrl.close();
+        \\    }
+        \\  });
+        \\  const br = bNew.getReader({ mode: "byob" });
+        \\  let brErrs = 0;
+        \\  try { await br.read(); } catch (e) { if (e instanceof TypeError) brErrs++; }
+        \\  try { await br.read(123); } catch (e) { if (e instanceof TypeError) brErrs++; }
+        \\  try { await br.read(new Uint8Array(0)); } catch (e) { if (e instanceof TypeError) brErrs++; }
+        \\  const rnw = await br.read(new Uint8Array(4));
+        \\  if (rnw.value[0] !== 9 || reqErrs !== 3 || brErrs !== 3) return "byob-edge:" + reqErrs + ":" + brErrs;
+        \\
+        \\  // byteController.enqueue non-view + desiredSize closed/errored
+        \\  let bcRef;
+        \\  const bErr = new ReadableStream({
+        \\    type: "bytes",
+        \\    start(ctrl) { bcRef = ctrl; }
+        \\  });
+        \\  let enqBad = false;
+        \\  try { bcRef.enqueue("not-a-view"); } catch (e) { enqBad = e instanceof TypeError; }
+        \\  bcRef.error("boom");
+        \\  if (bcRef.desiredSize !== null || !enqBad) return "bc-err";
+        \\  let enqAfter = false;
+        \\  try { bcRef.enqueue(new Uint8Array([1])); } catch (e) { enqAfter = e instanceof TypeError; }
+        \\  if (!enqAfter) return "bc-enq-after";
+        \\
+        \\  // BYOB reader read on errored stream rejects + closed promise rejects
+        \\  const be = bErr.getReader({ mode: "byob" });
+        \\  let rRej = false;
+        \\  try { await be.read(new Uint8Array(2)); } catch (e) { rRej = e === "boom"; }
+        \\  let cRej = false;
+        \\  try { await be.closed; } catch (e) { cRej = e === "boom"; }
+        \\  if (!rRej || !cRej) return "byob-rej";
+        \\
+        \\  // Byte stream pull() that enqueues directly fulfills waiting BYOB request
+        \\  const bPullEnq = new ReadableStream({
+        \\    type: "bytes",
+        \\    pull(ctrl) { ctrl.enqueue(new Uint8Array([42, 43, 44])); ctrl.close(); }
+        \\  });
+        \\  const bpe = await bPullEnq.getReader({ mode: "byob" }).read(new Uint8Array(2));
+        \\  if (bpe.value.byteLength !== 2 || bpe.value[0] !== 42 || bpe.value[1] !== 43) return "bpull-enq";
+        \\
+        \\  // Invalid reader closed / cancel
+        \\  const relR = new ReadableStream({}).getReader();
+        \\  relR.releaseLock();
+        \\  let invClosed = false;
+        \\  try { await relR.closed; } catch (_) { invClosed = true; }
+        \\  if (!invClosed) return "inv-closed";
+        \\
+        \\  // Acquire lock twice via constructor
+        \\  const sL = new ReadableStream({});
+        \\  const lr = new ReadableStreamDefaultReader(sL);
+        \\  let dblCtor = false;
+        \\  try { new ReadableStreamDefaultReader(sL); } catch (e) { dblCtor = e instanceof TypeError; }
+        \\  lr.releaseLock();
+        \\  if (!dblCtor) return "dbl-ctor";
+        \\
+        \\  return "ok";
+        \\})().then(v => { globalThis.__rs_edge = v; }, e => { globalThis.__rs_edge = "ERR:" + e; });
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<rs_edge>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    var pctx: ?*c.Context = null;
+    while (c.executePendingJob(rt, &pctx) > 0) {}
+
+    const g = c.getGlobalObject(ctx);
+    defer c.freeValue(ctx, g);
+    const rv = c.getPropertyStr(ctx, g, "__rs_edge");
+    defer c.freeValue(ctx, rv);
+    const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
     c.runGC(rt);
 }

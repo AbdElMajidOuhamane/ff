@@ -82,7 +82,8 @@ pub fn verifySignature(alg: Alg, secret: []const u8, signing_input: []const u8, 
 }
 
 pub fn signRaw(alloc: std.mem.Allocator, alg: Alg, header_json: []const u8, payload_json: []const u8, secret: []const u8) ![]u8 {
-    assert(header_json.len > 0 and payload_json.len > 0);
+    assert(header_json.len > 0);
+    assert(payload_json.len > 0);
     const h_len = b64_enc.calcSize(header_json.len);
     const p_len = b64_enc.calcSize(payload_json.len);
     const s_len = b64_enc.calcSize(alg.macLen());
@@ -97,7 +98,8 @@ pub fn signRaw(alloc: std.mem.Allocator, alg: Alg, header_json: []const u8, payl
     const mac = computeHmac(alg, secret, out[0 .. h_len + 1 + p_len], &mac_buf);
     out[h_len + 1 + p_len] = '.';
     _ = b64_enc.encode(out[h_len + 1 + p_len + 1 ..][0..s_len], mac);
-    assert(out.len == total and total <= MAX_JWT_BYTES);
+    assert(out.len == total);
+    assert(total <= MAX_JWT_BYTES);
     return out;
 }
 
@@ -146,7 +148,10 @@ fn decodeB64Json(ctx: ?*c.Context, b64: []const u8) ?c.Value {
 fn extractBytesOrStr(ctx: ?*c.Context, val: c.Value, owned: *?[]u8) ?[]const u8 {
     var ab_len: usize = 0;
     if (c.getUint8Array(ctx, &ab_len, val)) |ptr| {
-        return ptr[0..ab_len];
+        if (ab_len == 0) return "";
+        const copy = gpa.dupe(u8, ptr[0..ab_len]) catch return null;
+        owned.* = copy;
+        return copy;
     }
     if (c.hasException(ctx)) c.freeValue(ctx, c.getException(ctx));
     var slen: usize = 0;
@@ -163,30 +168,48 @@ fn nowUnixSeconds() i64 {
     return @intCast(ts.sec);
 }
 
-fn applySignOptions(ctx: ?*c.Context, payload: c.Value, opts: c.Value, now: i64) void {
+fn safeFloatToI64(f: f64) ?i64 {
+    if (!std.math.isFinite(f)) return null;
+    if (@abs(f) > 1.0e15) return null;
+    return @intFromFloat(f);
+}
+
+fn applySignOptions(ctx: ?*c.Context, payload: c.Value, opts: c.Value, now: i64) bool {
     const iat_val = c.getPropertyStr(ctx, payload, "iat");
     const has_iat = c.isUndefined(iat_val) == 0;
     c.freeValue(ctx, iat_val);
     if (!has_iat) {
         _ = c.definePropertyValueStr(ctx, payload, "iat", c.newInt64(ctx, now), c.PROP_C_W_E);
     }
-    if (c.isObject(opts) == 0) return;
+    if (c.isObject(opts) == 0) return true;
 
     const exp_in = c.getPropertyStr(ctx, opts, "expiresIn");
     defer c.freeValue(ctx, exp_in);
-    if (c.isNumber(exp_in) != 0) {
+    if (c.isUndefined(exp_in) == 0) {
         var secs: f64 = 0;
-        if (c.toFloat64(ctx, &secs, exp_in) == 0) {
-            _ = c.definePropertyValueStr(ctx, payload, "exp", c.newInt64(ctx, now + @as(i64, @intFromFloat(secs))), c.PROP_C_W_E);
+        if (c.isNumber(exp_in) == 0 or c.toFloat64(ctx, &secs, exp_in) != 0) {
+            _ = c.throwTypeError(ctx, "expiresIn must be a finite number");
+            return false;
         }
+        const delta = safeFloatToI64(secs) orelse {
+            _ = c.throwTypeError(ctx, "expiresIn must be a finite number");
+            return false;
+        };
+        _ = c.definePropertyValueStr(ctx, payload, "exp", c.newInt64(ctx, now +| delta), c.PROP_C_W_E);
     }
     const nbf_in = c.getPropertyStr(ctx, opts, "notBefore");
     defer c.freeValue(ctx, nbf_in);
-    if (c.isNumber(nbf_in) != 0) {
+    if (c.isUndefined(nbf_in) == 0) {
         var secs: f64 = 0;
-        if (c.toFloat64(ctx, &secs, nbf_in) == 0) {
-            _ = c.definePropertyValueStr(ctx, payload, "nbf", c.newInt64(ctx, now + @as(i64, @intFromFloat(secs))), c.PROP_C_W_E);
+        if (c.isNumber(nbf_in) == 0 or c.toFloat64(ctx, &secs, nbf_in) != 0) {
+            _ = c.throwTypeError(ctx, "notBefore must be a finite number");
+            return false;
         }
+        const delta = safeFloatToI64(secs) orelse {
+            _ = c.throwTypeError(ctx, "notBefore must be a finite number");
+            return false;
+        };
+        _ = c.definePropertyValueStr(ctx, payload, "nbf", c.newInt64(ctx, now +| delta), c.PROP_C_W_E);
     }
     const map = [_]struct { opt: [*:0]const u8, claim: [*:0]const u8 }{
         .{ .opt = "issuer", .claim = "iss" },
@@ -202,6 +225,7 @@ fn applySignOptions(ctx: ?*c.Context, payload: c.Value, opts: c.Value, now: i64)
             c.freeValue(ctx, v);
         }
     }
+    return true;
 }
 
 fn jsJwtSign(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -239,7 +263,7 @@ fn jsJwtSign(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callc
     if (c.isException(ar) != 0) return ar;
     c.freeValue(ctx, ar);
 
-    applySignOptions(ctx, payload, opts, nowUnixSeconds());
+    if (!applySignOptions(ctx, payload, opts, nowUnixSeconds())) return c.JS_EXCEPTION;
 
     const hdr = c.newObject(ctx);
     defer c.freeValue(ctx, hdr);
@@ -290,9 +314,17 @@ fn validateClaims(ctx: ?*c.Context, payload: c.Value, opts: c.Value) bool {
     if (c.isObject(opts) != 0) {
         const tv = c.getPropertyStr(ctx, opts, "clockTolerance");
         defer c.freeValue(ctx, tv);
-        if (c.isNumber(tv) != 0) {
+        if (c.isUndefined(tv) == 0) {
             var tf: f64 = 0;
-            if (c.toFloat64(ctx, &tf, tv) == 0) tol = @intFromFloat(@max(0.0, tf));
+            if (c.isNumber(tv) == 0 or c.toFloat64(ctx, &tf, tv) != 0) {
+                _ = c.throwTypeError(ctx, "clockTolerance must be a finite number");
+                return false;
+            }
+            const t_int = safeFloatToI64(tf) orelse {
+                _ = c.throwTypeError(ctx, "clockTolerance must be a finite number");
+                return false;
+            };
+            tol = @max(@as(i64, 0), t_int);
         }
     }
 
@@ -300,7 +332,15 @@ fn validateClaims(ctx: ?*c.Context, payload: c.Value, opts: c.Value) bool {
     defer c.freeValue(ctx, exp_val);
     if (c.isUndefined(exp_val) == 0) {
         var exp_f: f64 = 0;
-        if (c.isNumber(exp_val) == 0 or c.toFloat64(ctx, &exp_f, exp_val) != 0 or now - tol >= @as(i64, @intFromFloat(exp_f))) {
+        if (c.isNumber(exp_val) == 0 or c.toFloat64(ctx, &exp_f, exp_val) != 0) {
+            _ = c.throwTypeError(ctx, "JWT expired");
+            return false;
+        }
+        const exp_i = safeFloatToI64(exp_f) orelse {
+            _ = c.throwTypeError(ctx, "JWT expired");
+            return false;
+        };
+        if (now -| tol >= exp_i) {
             _ = c.throwTypeError(ctx, "JWT expired");
             return false;
         }
@@ -310,7 +350,15 @@ fn validateClaims(ctx: ?*c.Context, payload: c.Value, opts: c.Value) bool {
     defer c.freeValue(ctx, nbf_val);
     if (c.isUndefined(nbf_val) == 0) {
         var nbf_f: f64 = 0;
-        if (c.isNumber(nbf_val) == 0 or c.toFloat64(ctx, &nbf_f, nbf_val) != 0 or now + tol < @as(i64, @intFromFloat(nbf_f))) {
+        if (c.isNumber(nbf_val) == 0 or c.toFloat64(ctx, &nbf_f, nbf_val) != 0) {
+            _ = c.throwTypeError(ctx, "JWT not yet valid");
+            return false;
+        }
+        const nbf_i = safeFloatToI64(nbf_f) orelse {
+            _ = c.throwTypeError(ctx, "JWT not yet valid");
+            return false;
+        };
+        if (now +| tol < nbf_i) {
             _ = c.throwTypeError(ctx, "JWT not yet valid");
             return false;
         }
@@ -451,9 +499,13 @@ test "QuickJS jwt.sign, jwt.verify, jwt.decode, Uint8Array, nbf, claims, and err
         \\  try { jwt.sign(); } catch { errs++; }
         \\  try { jwt.sign({}, 's', { alg: 'RS256' }); } catch { errs++; }
         \\  try { jwt.verify(); } catch { errs++; }
+        \\  try { jwt.sign({}, 's', { expiresIn: Infinity }); } catch { errs++; }
+        \\  try { jwt.sign({}, 's', { notBefore: NaN }); } catch { errs++; }
+        \\  try { jwt.verify(expTok, 's', { clockTolerance: Infinity }); } catch { errs++; }
+        \\  try { jwt.verify(expTok, 's', { clockTolerance: 1e30 }); } catch { errs++; }
         \\  if (jwt.decode() !== null) return false;
         \\  if (jwt.decode('eyJhbGciOiJIUzI1NiJ9.bnVsbA.sig') !== null) return false;
-        \\  return errs === 13;
+        \\  return errs === 17;
         \\})();
     ;
     const res = c.eval(ctx, js.ptr, js.len, "<test>", c.EVAL_TYPE_GLOBAL);

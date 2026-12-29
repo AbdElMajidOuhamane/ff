@@ -106,4 +106,23 @@ test "CountingAllocator tracks alloc, resize, remap, free, and reset" {
     try std.testing.expectEqual(@as(usize, 0), ca.bytes_allocated);
     try std.testing.expectEqual(@as(usize, 0), ca.bytes_freed);
     try std.testing.expect(ca.balanced());
+
+    // FixedBufferAllocator supports in-place resize and remap (both shrink and grow).
+    var backing: [256]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var ca2: CountingAllocator = .{ .base = fba.allocator() };
+    const a2 = ca2.allocator();
+    var p = try a2.alloc(u8, 64);
+    try std.testing.expect(a2.resize(p, 32));
+    p = p[0..32];
+    try std.testing.expectEqual(@as(usize, 32), ca2.bytes_freed);
+    if (a2.resize(p, 48)) {
+        p = p.ptr[0..48];
+        try std.testing.expectEqual(@as(usize, 80), ca2.bytes_allocated);
+    }
+    p = a2.remap(p, 24).?;
+    try std.testing.expectEqual(@as(usize, 56), ca2.bytes_freed);
+    p = a2.remap(p, 96).?;
+    try std.testing.expect(a2.remap(p, 1024) == null);
+    a2.free(p);
 }

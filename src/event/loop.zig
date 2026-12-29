@@ -14,12 +14,31 @@ const ffi_api = @import("../api/ffi.zig");
 const fs_mod = @import("../api/fs.zig");
 const bcrypt_pool = @import("../crypto/bcrypt_pool.zig");
 const child_process = @import("../api/child_process.zig");
+const sandbox_api = @import("../api/sandbox_api.zig");
 const process_api = @import("../api/process.zig");
+const pubsub_api = @import("../api/pubsub.zig");
 
 var g_thread_pool: xev.ThreadPool = undefined;
 
 // Set once by Runtime.init (engine owns both ends). Null-safe: no timers yet.
 pub var timer_mgr: ?*timers_mod.TimerManager = null;
+
+pub var metric_ticks: u64 = 0;
+pub var metric_last_lag_ns: u64 = 0;
+pub var metric_max_lag_ns: u64 = 0;
+pub var process_start_ns: u64 = 0;
+
+pub fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    const sec: u64 = @intCast(@max(ts.sec, 0));
+    const nsec: u64 = @intCast(@max(ts.nsec, 0));
+    return sec *| std.time.ns_per_s +| nsec;
+}
+
+pub fn ensureStartTime() void {
+    if (process_start_ns == 0) process_start_ns = monotonicNowNs();
+}
 
 fn timersAlive() bool {
     const tm = timer_mgr orelse return false;
@@ -40,7 +59,8 @@ inline fn unrefArmed() usize {
         ffi_api.unrefAsyncCount() +
         bcrypt_pool.unrefAsyncCount() +
         ws_client.unrefAsyncCount() +
-        async_fetch.unrefAsyncCount();
+        async_fetch.unrefAsyncCount() +
+        pubsub_api.unrefAsyncCount();
 }
 
 pub const EventLoop = struct {
@@ -115,6 +135,8 @@ pub const EventLoop = struct {
         if (bcrypt_pool.pending.load(.acquire) > 0) return true;
         if (worker_mod.liveCount() > 0) return true;
         if (child_process.liveCount() > 0) return true;
+        if (sandbox_api.liveCount() > 0) return true;
+        if (pubsub_api.hasPendingMain()) return true;
         if (@import("../api/stdio.zig").isStdinPending()) return true;
         // Queue entries only count as blocking when nothing is unref'd:
         // with an unref'd timer pending, an entry in submissions may be that
@@ -154,11 +176,25 @@ pub const EventLoop = struct {
     }
 
     pub fn runWithMicrotasks(self: *EventLoop, ctx: *c.Context) void {
+        ensureStartTime();
         var gc_ticks: usize = 0;
         var next_gc_check: usize = GC_POLICE;
         var idle_delay_ns: u64 = IDLE_MIN_NS;
 
         while (true) {
+            pubsub_api.arm(&self.loop);
+            if (pubsub_api.hasPendingMain()) {
+                const tick_t0 = monotonicNowNs();
+                pubsub_api.drainMain(ctx);
+                microtasks.pumpMicrotasks(ctx);
+                const tick_dt = monotonicNowNs() -| tick_t0;
+                metric_ticks +%= 1;
+                metric_last_lag_ns = tick_dt;
+                if (tick_dt > metric_max_lag_ns) metric_max_lag_ns = tick_dt;
+                if (self.loop.stopped()) break;
+                if (!hasRelevantWork(&self.loop)) break;
+                continue;
+            }
             var did_work = false;
             if ((self.loop.active -| unrefArmed()) > 0) {
                 // Real work armed (referenced timers, sockets, fetch…):
@@ -172,6 +208,7 @@ pub const EventLoop = struct {
                 self.runNoWait();
                 did_work = true;
             }
+            const tick_t0 = if (did_work) monotonicNowNs() else 0;
             // Batched completion drains: contiguous, reusable slot storage,
             // zero allocations per drain. Order is fixed for predictability.
             if (async_fetch.pending.load(.acquire) > 0) {
@@ -199,9 +236,18 @@ pub const EventLoop = struct {
                 worker_mod.arm(&self.loop);
             }
             worker_mod.drainCompleted(ctx);
+            pubsub_api.arm(&self.loop);
+            pubsub_api.drainMain(ctx);
             child_process.drainCompleted(ctx);
+            sandbox_api.drainCompleted(ctx);
             process_api.drainSignals(ctx);
             microtasks.pumpMicrotasks(ctx);
+            if (did_work) {
+                const tick_dt = monotonicNowNs() -| tick_t0;
+                metric_ticks +%= 1;
+                metric_last_lag_ns = tick_dt;
+                if (tick_dt > metric_max_lag_ns) metric_max_lag_ns = tick_dt;
+            }
             if (gc_ticks >= next_gc_check) {
                 next_gc_check += GC_POLICE;
                 const rt = c.getRuntime(ctx);

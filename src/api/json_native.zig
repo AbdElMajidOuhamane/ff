@@ -25,18 +25,25 @@ const DIGIT_PAIRS: [200]u8 = blk: {
     break :blk table;
 };
 
-// Thread-local reusable scratch buffer for JSON.stringify so repeated calls
-// perform zero Zig heap allocations while capping retained idle RSS at 16 KiB.
+// Thread-local reusable scratch buffers for JSON.stringify/parse so repeated
+// non-reentrant calls perform zero Zig heap allocations while capping retained
+// idle RSS at 16 KiB. Reentrant calls fall back to a stack-local buffer.
 threadlocal var tls_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_scratch_in_use: bool = false;
 threadlocal var tls_parse_scratch: std.ArrayList(u8) = .empty;
+threadlocal var tls_parse_scratch_in_use: bool = false;
 
 fn acquireTlsScratch() *std.ArrayList(u8) {
+    assert(!tls_scratch_in_use);
+    tls_scratch_in_use = true;
     tls_scratch.clearRetainingCapacity();
     return &tls_scratch;
 }
 
 fn releaseTlsScratch(buf: *std.ArrayList(u8)) void {
     assert(buf == &tls_scratch);
+    assert(tls_scratch_in_use);
+    tls_scratch_in_use = false;
     if (buf.capacity > SCRATCH_RETAIN_MAX) {
         buf.deinit(gpa);
         buf.* = .empty;
@@ -46,12 +53,16 @@ fn releaseTlsScratch(buf: *std.ArrayList(u8)) void {
 }
 
 fn acquireParseScratch() *std.ArrayList(u8) {
+    assert(!tls_parse_scratch_in_use);
+    tls_parse_scratch_in_use = true;
     tls_parse_scratch.clearRetainingCapacity();
     return &tls_parse_scratch;
 }
 
 fn releaseParseScratch(buf: *std.ArrayList(u8)) void {
     assert(buf == &tls_parse_scratch);
+    assert(tls_parse_scratch_in_use);
+    tls_parse_scratch_in_use = false;
     if (buf.capacity > SCRATCH_RETAIN_MAX) {
         buf.deinit(gpa);
         buf.* = .empty;
@@ -440,12 +451,16 @@ pub const Parser = struct {
 /// `RangeError`) on `ctx` and returns `c.JS_EXCEPTION`.
 pub fn parseSlice(ctx: ?*c.Context, input: []const u8) c.Value {
     assert(ctx != null);
+    const use_tls = !tls_parse_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const scratch = if (use_tls) acquireParseScratch() else &local_buf;
+    defer if (use_tls) releaseParseScratch(scratch) else local_buf.deinit(gpa);
+
     var p = Parser{
         .ctx = ctx,
         .input = input,
-        .str_buf = acquireParseScratch(),
+        .str_buf = scratch,
     };
-    defer p.deinit();
 
     skipWhitespace(&p);
     if (p.pos >= p.input.len) {
@@ -507,7 +522,8 @@ fn parseLiteral(p: *Parser, comptime lit: []const u8, val: c.Value) ?c.Value {
 /// Returns either a zero-copy slice into `p.input` (when no escapes) or
 /// a slice into `p.str_buf.items` (when unescaped).
 fn parseStringSlice(p: *Parser) ?[]const u8 {
-    assert(p.pos < p.input.len and p.input[p.pos] == '"');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '"');
     p.pos += 1;
     const start = p.pos;
 
@@ -782,7 +798,8 @@ fn parseNumber(p: *Parser) ?c.Value {
 }
 
 fn parseArray(p: *Parser) ?c.Value {
-    assert(p.pos < p.input.len and p.input[p.pos] == '[');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '[');
     if (p.depth >= MAX_DEPTH) {
         _ = c.throwRangeError(p.ctx, "JSON.parse: maximum nesting depth exceeded");
         return null;
@@ -802,7 +819,7 @@ fn parseArray(p: *Parser) ?c.Value {
     }
 
     var idx: u32 = 0;
-    while (true) {
+    while (idx <= MAX_CONTAINER_LEN) {
         if (idx >= MAX_CONTAINER_LEN) {
             c.freeValue(p.ctx, arr);
             _ = c.throwRangeError(p.ctx, "JSON.parse: array exceeds maximum length");
@@ -835,10 +852,12 @@ fn parseArray(p: *Parser) ?c.Value {
         }
         p.pos += 1;
     }
+    unreachable;
 }
 
 fn parseObject(p: *Parser) ?c.Value {
-    assert(p.pos < p.input.len and p.input[p.pos] == '{');
+    assert(p.pos < p.input.len);
+    assert(p.input[p.pos] == '{');
     if (p.depth >= MAX_DEPTH) {
         _ = c.throwRangeError(p.ctx, "JSON.parse: maximum nesting depth exceeded");
         return null;
@@ -857,7 +876,7 @@ fn parseObject(p: *Parser) ?c.Value {
     }
 
     var count: u32 = 0;
-    while (true) {
+    while (count <= MAX_CONTAINER_LEN) {
         if (count >= MAX_CONTAINER_LEN) {
             c.freeValue(p.ctx, obj);
             _ = c.throwRangeError(p.ctx, "JSON.parse: object exceeds maximum property count");
@@ -920,6 +939,7 @@ fn parseObject(p: *Parser) ?c.Value {
         }
         p.pos += 1;
     }
+    unreachable;
 }
 
 // ── JS Global `JSON.stringify` / `JSON.parse` Integration ───────────────────
@@ -936,8 +956,10 @@ fn jsonStringifyCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.
         return c.jsonStringify(ctx, val, replacer, space);
     }
 
-    const scratch = acquireTlsScratch();
-    defer releaseTlsScratch(scratch);
+    const use_tls = !tls_scratch_in_use;
+    var local_buf: std.ArrayList(u8) = .empty;
+    const scratch = if (use_tls) acquireTlsScratch() else &local_buf;
+    defer if (use_tls) releaseTlsScratch(scratch) else local_buf.deinit(gpa);
 
     const outcome = stringifyInto(ctx, val, scratch, gpa) catch |err| switch (err) {
         error.JsException, error.OutputTooLarge, error.DepthExceeded => return c.JS_EXCEPTION,

@@ -39,7 +39,7 @@ the [Mozilla Public License 2.0](LICENSE) — the same license as the project.
   (DOM, `window`) or full npm compatibility (CommonJS, `node:` builtins) are
   out of scope — see [README](README.md#why-fairyfly).
 - **No drive-by dependency additions.** The runtime vendors QuickJS,
-  BearSSL, SQLite, and nghttp2 on purpose. Propose new vendored libraries in
+  BoringSSL, SQLite, and nghttp2 on purpose. Propose new vendored libraries in
   an issue first.
 
 ## Prerequisites
@@ -57,7 +57,7 @@ Vendor sources are **gitignored** and fetched separately — pinned versions
 
     ./scripts/fetch-vendors.sh
 
-This pulls quickjs-ng v0.16.2, BearSSL 0.6, SQLite 3.53.4, and nghttp2
+This pulls quickjs-ng v0.16.2, BoringSSL 0.20261208.0, SQLite 3.53.4, and nghttp2
 1.70.0 into `vendor/`. Run it once per fresh clone.
 
 ## What's gitignored (never commit these)
@@ -86,7 +86,7 @@ Debug builds (slower runtime, better assertions):
 
 Useful build options:
 
-    zig build -Dbearssl=false          # drop TLS (https/wss) support
+    zig build -Dboringssl=false        # drop TLS (https/wss) support
     zig build -Dio_uring=false         # Linux: epoll backend instead of io_uring
     zig build -Dffi=false              # compile ffi.dlopen stubs instead of libffi
     zig build -Dstrip=false            # keep debug symbols in ReleaseFast/ReleaseSmall builds
@@ -258,7 +258,7 @@ Unexplained large regressions will block review.
   (`docs/index.md` is the map).
 - New hard limit or cap ⇒ also update `docs/reference/limitations.md` and
   the README limitations section.
-- New global or API ⇒ add a row to `docs/api/overview.md`.
+- New global or API ⇒ add a row to `docs/reference/api/overview.md`.
 
 ## Pull request checklist
 

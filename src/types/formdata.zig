@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("../c.zig").c;
 const pool_slice_mod = @import("pool_slice.zig");
 const blob_mod = @import("blob.zig");
+const web_events = @import("../api/web_events.zig");
 const gpa = std.heap.smp_allocator;
 
 pub var formdata_class_id: c.ClassID = 0;
@@ -305,21 +306,27 @@ fn formDataValues(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value)
     return arrayToIterator(ctx, arr);
 }
 
+const MAX_FORMDATA_FOREACH_ITERS: usize = 1_000_000;
+
 fn formDataForEach(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const fd = extractFormData(ctx, this_val) orelse return c.JS_UNDEFINED;
     if (argc < 1) return c.JS_UNDEFINED;
     const callback = argv[0];
-    for (fd.entries.items) |e| {
+    const this_arg = if (argc > 1) argv[1] else this_val;
+    var i: usize = 0;
+    while (i < fd.entries.items.len and i < MAX_FORMDATA_FOREACH_ITERS) : (i += 1) {
+        // Re-index entries.items each iteration: callback may append (realloc) or delete.
+        const e = fd.entries.items[i];
         var args = [_]c.Value{
             entryValueToJS(ctx, fd, e),
             zigStringToJS(ctx, fd.nameOf(e)),
             this_val,
         };
-        // FIX: JS_Call copies argv (JS_CALL_FLAG_COPY_ARGV), so these two
-        // fresh refs stay ours — they used to leak on every iteration.
-        defer c.freeValue(ctx, args[0]);
-        defer c.freeValue(ctx, args[1]);
-        _ = c.call(ctx, callback, this_val, 3, &args);
+        const ret = c.call(ctx, callback, this_arg, 3, &args);
+        c.freeValue(ctx, args[0]);
+        c.freeValue(ctx, args[1]);
+        if (c.isException(ret) != 0) return ret;
+        c.freeValue(ctx, ret);
     }
     return c.JS_UNDEFINED;
 }
@@ -349,12 +356,16 @@ fn formDataConstructor(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
 }
 
 pub fn setup(ctx: ?*c.Context) void {
+    const rt = c.getRuntime(ctx);
     var class_def = c.ClassDef{
         .class_name = "FormData",
         .finalizer = formDataFinalizer,
     };
-    _ = c.newClassID(c.getRuntime(ctx), &formdata_class_id);
-    _ = c.newClass(c.getRuntime(ctx), formdata_class_id, &class_def);
+    if (!web_events.isClassNamed(ctx, rt, formdata_class_id, "FormData")) {
+        formdata_class_id = 0;
+        _ = c.newClassID(rt, &formdata_class_id);
+        _ = c.newClass(rt, formdata_class_id, &class_def);
+    }
 
     const proto = c.newObject(ctx);
     const methods = [_]struct { name: [*:0]const u8, func: *const c.CFunction, len: c_int }{
@@ -368,12 +379,15 @@ pub fn setup(ctx: ?*c.Context) void {
         .{ .name = "keys", .func = &formDataKeys, .len = 0 },
         .{ .name = "values", .func = &formDataValues, .len = 0 },
         .{ .name = "forEach", .func = &formDataForEach, .len = 1 },
-        .{ .name = "size", .func = &formDataSize, .len = 0 },
     };
     for (methods) |m| {
         const fn_val = c.newCFunction(ctx, m.func, m.name, m.len);
         _ = c.definePropertyValueStr(ctx, proto, m.name, fn_val, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
     }
+    const size_atom = c.newAtomLen(ctx, "size", 4);
+    defer c.freeAtom(ctx, size_atom);
+    _ = c.definePropertyGetSet(ctx, proto, size_atom, c.newCFunction(ctx, &formDataSize, "get size", 0), c.JS_UNDEFINED, c.PROP_CONFIGURABLE | c.PROP_ENUMERABLE);
+    web_events.setToStringTag(ctx, proto, "FormData");
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);
     const sym_obj = c.getPropertyStr(ctx, global, "Symbol");
@@ -649,4 +663,78 @@ test "parseBody urlencoded, multipart, and error cases" {
         try std.testing.expectEqualStrings("BIN", fd.valueOf(fd.entries.items[1]));
         try std.testing.expectEqualStrings("a.bin", fd.bytesOf(fd.entries.items[1].filename));
     }
+}
+
+test "formdata: JS API CRUD, Blob/File values, iterators, forEach, and errors" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    web_events.setup(ctx);
+    blob_mod.setup(ctx);
+    setup(ctx);
+
+    const js =
+        \\(() => {
+        \\  const fd = new FormData();
+        \\  if (Object.prototype.toString.call(fd) !== "[object FormData]") return "tag";
+        \\  if (fd.size !== 0) return "init-size";
+        \\  if (fd.get() !== null || fd.getAll().length !== 0 || fd.has()) return "empty-noarg";
+        \\  fd.delete();
+        \\
+        \\  fd.append("k", "v1");
+        \\  fd.append("k", "v2");
+        \\  fd.append("b", new Blob(["data"], { type: "text/plain" }));
+        \\  fd.append("f", new File(["bin"], "a.bin", { type: "application/octet-stream" }));
+        \\  fd.append("b2", new Blob(["x"]), "custom.txt");
+        \\  if (fd.size !== 5) return "size5:" + fd.size;
+        \\  if (fd.get("k") !== "v1" || fd.get("missing") !== null) return "get";
+        \\  if (fd.getAll("k").join(",") !== "v1,v2") return "getAll";
+        \\  if (!fd.has("b") || fd.has("nope")) return "has";
+        \\  const gotF = fd.get("f");
+        \\  if (!(gotF instanceof Blob) || gotF.size !== 3) return "file";
+        \\
+        \\  fd.set("k", "v3");
+        \\  fd.set("b", new Blob(["new"]));
+        \\  if (fd.get("k") !== "v3" || fd.size !== 4) return "set:" + fd.size;
+        \\
+        \\  const ents = Array.from(fd.entries());
+        \\  const ks = Array.from(fd.keys());
+        \\  const vs = Array.from(fd.values());
+        \\  const iter = [];
+        \\  for (const [k, v] of fd) iter.push(k);
+        \\  if (ents.length !== 4 || ks.length !== 4 || vs.length !== 4 || iter.length !== 4) return "iters";
+        \\
+        \\  const seen = [];
+        \\  const thisObj = { p: "P:" };
+        \\  fd.forEach(function (v, k) { seen.push(this.p + k); }, thisObj);
+        \\  if (seen.length !== 4 || !seen[0].startsWith("P:")) return "forEach";
+        \\  let feThrow = false;
+        \\  try { fd.forEach(() => { throw new Error("boom"); }); } catch (e) { feThrow = e.message === "boom"; }
+        \\  if (!feThrow) return "fe-throw";
+        \\
+        \\  fd.delete("k");
+        \\  if (fd.has("k") || fd.size !== 3) return "del";
+        \\
+        \\  let errs = 0;
+        \\  try { fd.append("only1"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { fd.set("only1"); } catch (e) { if (e instanceof TypeError) errs++; }
+        \\  try { FormData.prototype.get.call({}); } catch (e) { errs++; }
+        \\  try { FormData.prototype.set.call({}, "a", "b"); } catch (e) { errs++; }
+        \\  try { FormData.prototype.has.call({}, "a"); } catch (e) { errs++; }
+        \\  try { FormData.prototype.delete.call({}, "a"); } catch (e) { errs++; }
+        \\  if (errs !== 6) return "errs:" + errs;
+        \\  if (Array.from(FormData.prototype.entries.call({})).length !== 0) return "ill-ent";
+        \\  if (Array.from(FormData.prototype.keys.call({})).length !== 0) return "ill-key";
+        \\  if (Array.from(FormData.prototype.values.call({})).length !== 0) return "ill-val";
+        \\  return "ok";
+        \\})()
+    ;
+    const res = c.eval(ctx, js.ptr, js.len, "<fd_cov>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    const cs = c.toCString(ctx, res) orelse return error.TestUnexpectedResult;
+    defer c.freeCString(ctx, cs);
+    try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+    c.runGC(rt);
 }

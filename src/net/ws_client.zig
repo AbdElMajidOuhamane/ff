@@ -151,15 +151,28 @@ fn poolUnlock() void {
     pool_lock.unlock(lockIo());
 }
 
+fn checkPoolInvariants() void {
+    if (comptime (builtin.mode != .debug and builtin.mode != .safe)) return;
+    std.debug.assert(free_count <= MAX_WS);
+    var seen: [MAX_WS]bool = @splat(false);
+    for (free_list[0..free_count]) |slot| {
+        std.debug.assert(slot < MAX_WS);
+        std.debug.assert(!seen[slot]);
+        seen[slot] = true;
+    }
+}
+
 fn poolInit() void {
     for (0..MAX_WS) |i| free_list[i] = @intCast(MAX_WS - 1 - i);
     free_count = MAX_WS;
+    checkPoolInvariants();
 }
 
 fn acquireSlot() ?usize {
     if (free_count == 0) return null;
     free_count -= 1;
     const s: usize = free_list[free_count];
+    checkPoolInvariants();
     return s;
 }
 
@@ -188,6 +201,7 @@ fn releaseSlot(s: usize) void {
     if (free_count >= MAX_WS) return;
     free_list[free_count] = @intCast(s);
     free_count += 1;
+    checkPoolInvariants();
 }
 
 pub fn init(ctx: ?*c.Context) void { // CHANGED: takes ctx
@@ -396,10 +410,25 @@ fn connectSlot(s: usize) void {
     var conn: ?*http.Client.Connection = null;
     var req: ?http.Client.Request = null;
     defer if (req) |*r| r.deinit();
-    if (perm.global().checkHostNotPrivate(hosts[s], ports[s]) == .denied) {
-        failClose(s, null, "PermissionDenied: private network", &req);
+    var validated_addr: ?std.Io.net.IpAddress = null;
+    if (perm.global().checkNet(hosts[s], ports[s]) == .denied) {
+        failClose(s, null, "PermissionDenied: net permission denied", &req);
         return;
     }
+    if (perm.global().needsIpValidation()) {
+        validated_addr = perm.global().resolveAndCheckHost(hosts[s], ports[s]) catch {
+            failClose(s, null, "PermissionDenied: private or denied network", &req);
+            return;
+        };
+    }
+    const unbracketed_ip6: ?[]const u8 = if (hosts[s].len >= 2 and hosts[s][0] == '[' and hosts[s][hosts[s].len - 1] == ']')
+        hosts[s][1 .. hosts[s].len - 1]
+    else
+        null;
+    const ip6_addr: ?std.Io.net.IpAddress = if (unbracketed_ip6) |ip6_s|
+        std.Io.net.IpAddress.parseIp6(ip6_s, ports[s]) catch null
+    else
+        null;
     if (wflags[s].tls_active) {
         var uri_buf: [768]u8 = undefined;
         const uri_str = std.fmt.bufPrint(&uri_buf, "wss://{s}:{d}{s}", .{ hosts[s], ports[s], paths[s] }) catch {
@@ -416,11 +445,28 @@ fn connectSlot(s: usize) void {
         // and request() adopts it through RequestOptions.connection.
         var tunnel_conn: ?*http.Client.Connection = null;
         if (tls.httpsProxyFor(hosts[s], ports[s])) |proxy| {
+            const host_name: std.Io.net.HostName = if (unbracketed_ip6) |ip6_s|
+                .{ .bytes = ip6_s }
+            else
+                std.Io.net.HostName.init(hosts[s]) catch {
+                    failClose(s, null, "invalid host", &req);
+                    return;
+                };
+            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s], validated_addr) catch {
+                failClose(s, null, "connect failed", &req);
+                return;
+            };
+        } else if (ip6_addr) |a6| {
+            tunnel_conn = tls_tunnel.connectTlsIp(wss_client, a6, unbracketed_ip6.?, ports[s]) catch {
+                failClose(s, null, "connect failed", &req);
+                return;
+            };
+        } else if (validated_addr) |addr| {
             const host_name = std.Io.net.HostName.init(hosts[s]) catch {
                 failClose(s, null, "invalid host", &req);
                 return;
             };
-            tunnel_conn = tls_tunnel.connect(wss_client, proxy, host_name, ports[s]) catch {
+            tunnel_conn = tls_tunnel.connectTlsAddr(wss_client, addr, host_name, ports[s]) catch {
                 failClose(s, null, "connect failed", &req);
                 return;
             };
@@ -442,6 +488,7 @@ fn connectSlot(s: usize) void {
                 .{ .name = "Sec-WebSocket-Version", .value = "13" },
             },
             .connection = tunnel_conn,
+            .redirect_behavior = .not_allowed,
         }) catch {
             // request() did not adopt the tunnel connection; release it into
             // its own client pool or it stays pinned in the used list.
@@ -483,7 +530,11 @@ fn connectSlot(s: usize) void {
             failClose(s, null, "invalid host", &req);
             return;
         };
-        conn = tls.clientForHost(hosts[s], ports[s], .plain).connect(host, ports[s], .plain) catch {
+        const ws_client = tls.clientForHost(hosts[s], ports[s], .plain);
+        conn = (if (validated_addr) |addr|
+            tls_tunnel.connectPlainAddr(ws_client, addr, host, ports[s])
+        else
+            ws_client.connect(host, ports[s], .plain)) catch {
             failClose(s, null, "connect failed", &req);
             return;
         };
@@ -515,7 +566,7 @@ fn sharedWorkerMain() void {
     var wake: [64]u8 = undefined;
     while (true) {
         // Drain wake pipe (bytes coalesce; the columns hold the work).
-        while (true) {
+        for (0..1024) |_| {
             const n = std.c.read(cmd_pipe[0], &wake, wake.len);
             if (n <= 0) break;
         }
@@ -787,7 +838,9 @@ fn initiateClose(s: usize, cn: *http.Client.Connection, code: u16, reason: []con
         rx_code[s] = code;
         rx_err_len[s] = 0;
         const rl = @min(reason.len, CLOSE_REASON_MAX);
-        @memcpy(rx_reason[s][0..rl], reason[0..rl]);
+        if (rl > 0 and @intFromPtr(&rx_reason[s][0]) != @intFromPtr(reason.ptr)) {
+            @memcpy(rx_reason[s][0..rl], reason[0..rl]);
+        }
         rx_reason_len[s] = @intCast(rl);
     }
     return writeCloseFrame(s, cn, code, reason);

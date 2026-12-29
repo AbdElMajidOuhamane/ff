@@ -102,7 +102,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                 const parsed = json_native.parseSlice(ctx, s);
                 assert(c.isException(parsed) == 0);
                 defer c.freeValue(ctx, parsed);
-                assert(parsed.tag == c.TAG_INT and parsed.u.int32 == n);
+                assert(parsed.tag == c.TAG_INT);
+                assert(parsed.u.int32 == n);
             },
         }
     }

@@ -8,6 +8,10 @@ const port_mod = @import("message_port.zig");
 const serialize = @import("serialize.zig");
 const crypto_api = @import("../api/crypto.zig");
 const thread_marker = @import("thread_marker.zig");
+const pubsub_api = @import("../api/pubsub.zig");
+const perm = @import("../security/permissions.zig");
+const deny = @import("../security/deny.zig");
+const web_events = @import("../api/web_events.zig");
 
 const gpa = std.heap.smp_allocator;
 const limits = @import("../util/limits.zig");
@@ -33,6 +37,33 @@ const Slot = struct {
     js_obj: ?qjs.Value = null, // dup'd Worker instance (for onmessage lookup)
 };
 var slots: [MAX_WORKERS]Slot = @splat(.{});
+var slot_gens: [MAX_WORKERS]u32 = @splat(1);
+
+const WorkerHandle = struct {
+    slot: u16,
+    gen: u32,
+};
+
+fn bumpSlotGen(slot: u16) void {
+    slot_gens[slot] +%= 1;
+    if (slot_gens[slot] == 0) slot_gens[slot] = 1;
+}
+
+fn encodeWorkerOpaque(slot: u16, gen: u32) *anyopaque {
+    const packed_val: usize = (@as(usize, gen) << 8) | @as(usize, slot);
+    return @ptrFromInt(packed_val + 1);
+}
+
+fn decodeWorkerOpaque(ptr: ?*anyopaque) ?WorkerHandle {
+    const p = ptr orelse return null;
+    const raw: usize = @intFromPtr(p);
+    if (raw == 0) return null;
+    const v = raw - 1;
+    const slot = v & 0xFF;
+    const gen: u32 = @truncate(v >> 8);
+    if (slot >= MAX_WORKERS or gen == 0) return null;
+    return .{ .slot = @intCast(slot), .gen = gen };
+}
 
 // ── Worker-thread thread-locals (one worker per thread, set by workerMain) ──
 
@@ -91,18 +122,12 @@ pub fn setup(ctx: ?*qjs.Context) void {
     serialize.setup(ctx);
 }
 
-fn slotFromOpaque(ptr: ?*anyopaque) ?u16 {
-    const p = ptr orelse return null;
-    const v: usize = @intFromPtr(p);
-    if (v == 0 or v > MAX_WORKERS) return null;
-    return @intCast(v - 1);
-}
-
 fn workerFinalizer(rt: ?*qjs.Runtime, val: qjs.Value) callconv(.c) void {
     _ = rt;
     // No ctx in a finalizer: use the non-ctx getOpaque variant.
-    const slot = slotFromOpaque(qjs.getOpaque(val, worker_class_id)) orelse return;
-    terminateSlot(slot);
+    const h = decodeWorkerOpaque(qjs.getOpaque(val, worker_class_id)) orelse return;
+    if (slot_gens[h.slot] != h.gen) return;
+    terminateSlot(h.slot);
 }
 
 // ── Parent-side JS bindings ──
@@ -148,6 +173,13 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
         return qjs.JS_EXCEPTION;
     };
 
+    if (perm.global().checkModuleRead(perm.getEntryDir(), abs) == .denied) {
+        freeSlot(slot);
+        gpa.free(abs);
+        if (initial) |b| gpa.free(b);
+        return deny.throw(ctx, "Worker", .read, path);
+    }
+
     var ch = port_mod.MessagePort.create() catch {
         freeSlot(slot);
         gpa.free(abs);
@@ -184,7 +216,7 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
     ensureArmed();
 
     const obj = qjs.newObjectClass(ctx, worker_class_id);
-    qjs.setOpaque(obj, @ptrFromInt(slot + 1));
+    qjs.setOpaque(obj, encodeWorkerOpaque(slot, slot_gens[slot]));
     // FIX: transfer the newObjectClass ref to the slot and hand the caller a
     // dup. The old code dup'd twice and never released the base ref, so the
     // Worker object could never reach refcount 0 and workerFinalizer (the GC
@@ -193,19 +225,20 @@ fn jsConstructor(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
     return qjs.dupValue(ctx, obj);
 }
 
-fn slotFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?u16 {
-    return slotFromOpaque(qjs.getOpaque2(ctx, this_val, worker_class_id));
+fn handleFromThis(ctx: ?*qjs.Context, this_val: qjs.Value) ?WorkerHandle {
+    return decodeWorkerOpaque(qjs.getOpaque2(ctx, this_val, worker_class_id));
 }
 
 fn jsPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
-    const slot = slotFromThis(ctx, this_val) orelse {
+    const h = handleFromThis(ctx, this_val) orelse {
         _ = qjs.throwTypeError(ctx, "postMessage called on invalid Worker");
         return qjs.JS_EXCEPTION;
     };
-    if (slots[slot].state != .alive) {
+    if (slot_gens[h.slot] != h.gen or slots[h.slot].state != .alive) {
         _ = qjs.throwInternalError(ctx, "postMessage on terminated Worker");
         return qjs.JS_EXCEPTION;
     }
+    const slot = h.slot;
     if (argc < 1) {
         _ = qjs.throwTypeError(ctx, "postMessage requires an argument");
         return qjs.JS_EXCEPTION;
@@ -231,8 +264,9 @@ fn jsPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c
 fn jsTerminate(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
     _ = argc;
     _ = argv;
-    const slot = slotFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
-    terminateSlot(slot);
+    const h = handleFromThis(ctx, this_val) orelse return qjs.JS_UNDEFINED;
+    if (slot_gens[h.slot] != h.gen) return qjs.JS_UNDEFINED;
+    terminateSlot(h.slot);
     return qjs.JS_UNDEFINED;
 }
 
@@ -246,6 +280,7 @@ fn allocSlot() ?u16 {
 }
 
 fn freeSlot(slot: u16) void {
+    bumpSlotGen(slot);
     slots[slot] = .{};
 }
 
@@ -256,6 +291,7 @@ fn freeSlot(slot: u16) void {
 fn terminateSlot(slot: u16) void {
     if (slot >= MAX_WORKERS or slots[slot].state != .alive) return;
     slots[slot].state = .free;
+    bumpSlotGen(slot);
     if (slots[slot].port) |*port| {
         port.closeSend();
     }
@@ -339,12 +375,19 @@ pub fn deinit() void {
 }
 
 fn resolveWorkerPath(path: []const u8) ![:0]u8 {
-    // access() handles absolute and relative paths alike; the process
-    // never chdirs, so returning the path as-given is stable.
-    if (fileExists(path)) return gpa.dupeSentinel(u8, path, 0);
+    // Canonicalize to an absolute path immediately so a subsequent
+    // process.chdir() cannot redirect the worker thread to another file.
+    var abs_buf: [perm.max_path]u8 = undefined;
+    if (fileExists(path)) {
+        const abs = perm.canonicalizeInput(path, &abs_buf) catch return error.FileNotFound;
+        return gpa.dupeSentinel(u8, abs, 0);
+    }
     const with_js = try std.fmt.allocPrint(gpa, "{s}.js", .{path});
     defer gpa.free(with_js);
-    if (fileExists(with_js)) return gpa.dupeSentinel(u8, with_js, 0);
+    if (fileExists(with_js)) {
+        const abs = perm.canonicalizeInput(with_js, &abs_buf) catch return error.FileNotFound;
+        return gpa.dupeSentinel(u8, abs, 0);
+    }
     return error.FileNotFound;
 }
 
@@ -433,6 +476,7 @@ fn workerMain(data: *WorkerData) void {
 
     const ctx = qjs.newContext(rt) orelse return;
     defer qjs.freeContext(ctx);
+    defer pubsub_api.deinitThread(ctx);
 
     var loop = xev.Loop.init(.{}) catch return;
     defer loop.deinit();
@@ -510,6 +554,9 @@ fn setupWorkerGlobals(ctx: *qjs.Context, initial_payload: ?[]u8) void {
     _ = qjs.definePropertyValueStr(ctx, global, "postMessage", pm, qjs.PROP_C_W_E);
 
     _ = qjs.definePropertyValueStr(ctx, global, "self", qjs.dupValue(ctx, global), qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onerror", qjs.JS_NULL, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onunhandledrejection", qjs.JS_NULL, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "onrejectionhandled", qjs.JS_NULL, qjs.PROP_C_W_E);
 
     const wd = if (initial_payload) |j| serialize.parse(ctx, j) catch qjs.JS_UNDEFINED else qjs.JS_UNDEFINED;
     _ = qjs.definePropertyValueStr(ctx, global, "workerData", wd, qjs.PROP_C_W_E);
@@ -525,12 +572,41 @@ fn setupWorkerGlobals(ctx: *qjs.Context, initial_payload: ?[]u8) void {
     const qm = qjs.newCFunction(ctx, wQueueMicrotask, "queueMicrotask", 1);
     _ = qjs.definePropertyValueStr(ctx, global, "queueMicrotask", qm, qjs.PROP_C_W_E);
 
-    const perf = qjs.newObject(ctx);
+    const perf_proto = qjs.newObject(ctx);
     const now_fn = qjs.newCFunction(ctx, wPerformanceNow, "now", 0);
-    _ = qjs.definePropertyValueStr(ctx, perf, "now", now_fn, qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, perf_proto, "now", now_fn, qjs.PROP_C_W_E);
+    const to_json_fn = qjs.newCFunction(ctx, wPerformanceToJSON, "toJSON", 0);
+    _ = qjs.definePropertyValueStr(ctx, perf_proto, "toJSON", to_json_fn, qjs.PROP_C_W_E);
+    web_events.setToStringTag(ctx, perf_proto, "Performance");
+    const perf_ctor = qjs.newCFunction2(ctx, wIllegalCtor, "Performance", 0, qjs.JS_CFUNC_constructor, 0);
+    _ = qjs.setConstructor(ctx, perf_ctor, perf_proto);
+    const perf = qjs.newObjectProto(ctx, perf_proto);
+    qjs.freeValue(ctx, perf_proto);
+    var ts_now: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &ts_now);
+    const origin_ms = @as(f64, @floatFromInt(ts_now.sec)) * 1000.0 + @as(f64, @floatFromInt(ts_now.nsec)) / 1_000_000.0;
+    _ = qjs.definePropertyValueStr(ctx, perf, "timeOrigin", qjs.newFloat64(ctx, origin_ms), qjs.PROP_C_W_E);
+    _ = qjs.definePropertyValueStr(ctx, global, "Performance", perf_ctor, qjs.PROP_C_W_E);
     _ = qjs.definePropertyValueStr(ctx, global, "performance", perf, qjs.PROP_C_W_E);
     serialize.setup(ctx);
     crypto_api.setup(ctx);
+    pubsub_api.setupWorker(ctx);
+}
+
+fn wIllegalCtor(ctx: ?*qjs.Context, _: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+    return qjs.throwTypeError(ctx, "Illegal constructor");
+}
+
+fn wPerformanceToJSON(ctx: ?*qjs.Context, this_val: qjs.Value, _: c_int, _: [*c]qjs.Value) callconv(.c) qjs.Value {
+    const obj = qjs.newObject(ctx);
+    if (qjs.isException(obj) != 0) return obj;
+    const origin = qjs.getPropertyStr(ctx, this_val, "timeOrigin");
+    if (qjs.isException(origin) != 0) {
+        qjs.freeValue(ctx, obj);
+        return origin;
+    }
+    _ = qjs.definePropertyValueStr(ctx, obj, "timeOrigin", origin, qjs.PROP_C_W_E);
+    return obj;
 }
 
 fn jsWorkerPostMessage(ctx: ?*qjs.Context, this_val: qjs.Value, argc: c_int, argv: [*c]qjs.Value) callconv(.c) qjs.Value {
@@ -685,6 +761,7 @@ fn runWorkerLoop(ctx: *qjs.Context, loop: *xev.Loop, port: *const port_mod.Messa
             }
         }
         loop.run(.no_wait) catch {};
+        pubsub_api.drainWorker(ctx);
         microtasks.pumpMicrotasks(ctx);
     }
 }

@@ -34,11 +34,11 @@ const RBUF_INIT_CAP: usize = 16 * 1024;
 const ARENA_RETAIN_LIMIT: usize = 32 * 1024;
 const PARSE_ARENA_RETAIN: usize = 16 * 1024;
 
-const TLS_CLOSED: c_uint = if (tls_client.available) 0x0001 else 0;
-const BR_ERR_UNSUPPORTED_VERSION: c_int = 3;
-const BR_ERR_X509_EXPIRED: c_int = 54;
-const BR_ERR_X509_BAD_SERVER_NAME: c_int = 56;
-const BR_ERR_X509_NOT_TRUSTED: c_int = 62;
+const TLS_CLOSED: c_uint = tls_client.ST_CLOSED;
+const TLS_ERR_UNSUPPORTED_VERSION: c_int = tls_client.ERR_UNSUPPORTED_VERSION;
+const TLS_ERR_X509_EXPIRED: c_int = tls_client.ERR_X509_EXPIRED;
+const TLS_ERR_X509_BAD_SERVER_NAME: c_int = tls_client.ERR_X509_BAD_SERVER_NAME;
+const TLS_ERR_X509_NOT_TRUSTED: c_int = tls_client.ERR_X509_NOT_TRUSTED;
 
 pub var pending: std.atomic.Value(u32) = .{ .raw = 0 };
 pub var stat_submit: std.atomic.Value(u32) = .{ .raw = 0 };
@@ -145,6 +145,20 @@ pub const Job = struct {
         self.arena.deinit();
         gpa.destroy(self);
     }
+
+    /// Runtime-only teardown for GC finalizers: never invokes JS callbacks.
+    fn destroyRT(self: *Job, rt: ?*c.Runtime) void {
+        if (rt) |r| {
+            if (c.isUndefined(self.resolve) == 0) c.freeValueRT(r, self.resolve);
+            if (c.isUndefined(self.reject) == 0) c.freeValueRT(r, self.reject);
+            if (c.isUndefined(self.pipeline_arr) == 0) c.freeValueRT(r, self.pipeline_arr);
+        }
+        self.resolve = c.JS_UNDEFINED;
+        self.reject = c.JS_UNDEFINED;
+        self.pipeline_arr = c.JS_UNDEFINED;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
 };
 
 pub const Conn = struct {
@@ -206,6 +220,7 @@ pub const Conn = struct {
             self.flags.fd_open = false;
         }
         if (self.tls) |st| {
+            tls_client.deinitState(st);
             gpa.destroy(st);
             self.tls = null;
         }
@@ -223,14 +238,35 @@ pub const Pool = struct {
     wait_tail: ?*Job = null,
     freelist_head: ?*Job = null,
     freelist_len: usize = 0,
+    refs: u32 = 1,
     closed: bool = false,
     destroyed: bool = false,
 
     pub fn create(cfg: Config) !*Pool {
-        assert(cfg.max_conns >= 1 and cfg.max_conns <= MAX_POOL_CONNS);
+        assert(cfg.max_conns >= 1);
+        assert(cfg.max_conns <= MAX_POOL_CONNS);
         const p = try gpa.create(Pool);
         p.* = .{ .config = cfg };
         return p;
+    }
+
+    pub fn retain(self: *Pool) void {
+        assert(self.refs > 0);
+        self.refs += 1;
+    }
+
+    fn maybeFree(self: *Pool) void {
+        if (self.refs == 0 and self.conns.items.len == 0) {
+            self.conns.deinit(gpa);
+            self.config.deinit();
+            gpa.destroy(self);
+        }
+    }
+
+    pub fn release(self: *Pool) void {
+        assert(self.refs > 0);
+        self.refs -= 1;
+        self.maybeFree();
     }
 
     pub fn acquireJob(self: *Pool) !*Job {
@@ -337,6 +373,7 @@ pub const Pool = struct {
 
     fn startConn(self: *Pool) !void {
         const loop = g_loop orelse return error.NoLoop;
+        if (perm.global().checkNet(self.config.host, self.config.port) == .denied) return error.PermissionDenied;
         const addr = try resolveHost(self.config.host, self.config.port);
         if (perm.global().checkResolvedIp(addr) == .denied) return error.PermissionDenied;
         const tcp = try xev.TCP.init(addr);
@@ -383,11 +420,44 @@ pub const Pool = struct {
     pub fn destroy(self: *Pool) void {
         self.close();
         self.destroyed = true;
-        if (self.conns.items.len == 0) {
-            self.conns.deinit(gpa);
-            self.config.deinit();
-            gpa.destroy(self);
+        self.release();
+    }
+
+    /// GC-finalizer teardown: marks the pool closed and frees native state
+    /// without invoking any JS promise callbacks. Pipelines retain a ref so
+    /// the Pool stays valid (and closed) until every pipeline is collected.
+    pub fn destroyFromFinalizer(self: *Pool, rt: ?*c.Runtime) void {
+        self.closed = true;
+        self.destroyed = true;
+        while (self.popWait()) |job| {
+            _ = pending.fetchSub(1, .acq_rel);
+            job.destroyRT(rt);
         }
+        var i: usize = self.conns.items.len;
+        while (i > 0) {
+            i -= 1;
+            const conn = self.conns.items[i];
+            conn.state = .dead;
+            while (conn.popInflight()) |job| {
+                _ = pending.fetchSub(1, .acq_rel);
+                job.destroyRT(rt);
+            }
+            if (conn.flags.fd_open) {
+                _ = std.c.close(conn.tcp.fd);
+                conn.flags.fd_open = false;
+            }
+            if (conn.isSafeToFree()) {
+                _ = self.conns.swapRemove(i);
+                conn.deinitResources();
+                gpa.destroy(conn);
+            }
+        }
+        while (self.freelist_head) |j| {
+            self.freelist_head = j.next;
+            self.freelist_len -= 1;
+            j.destroyRT(rt);
+        }
+        self.release();
     }
 };
 
@@ -406,11 +476,7 @@ fn destroyConnIfSafe(conn: *Conn) void {
     removeConnFromPool(pool, conn);
     conn.deinitResources();
     gpa.destroy(conn);
-    if (pool.destroyed and pool.conns.items.len == 0) {
-        pool.conns.deinit(gpa);
-        pool.config.deinit();
-        gpa.destroy(pool);
-    }
+    pool.maybeFree();
 }
 
 fn dispatchToConn(conn: *Conn, job: *Job) void {
@@ -648,7 +714,7 @@ fn readCb(
     return .disarm;
 }
 
-// ── BearSSL TLS Pump ─────────────────────────────────────────────────────────
+// ── BoringSSL TLS Pump ───────────────────────────────────────────────────────
 
 fn startTls(conn: *Conn, l: *xev.Loop) void {
     const st = gpa.create(tls_client.TlsState) catch {
@@ -680,17 +746,17 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         const code = tls_client.lastError(st);
         var buf: [96]u8 = undefined;
         const msg: []const u8 = switch (code) {
-            BR_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted",
-            BR_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match hostname",
-            BR_ERR_X509_EXPIRED => "TLS: server certificate has expired",
-            BR_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common",
-            else => std.fmt.bufPrint(&buf, "TLS handshake failed (bearssl error {d})", .{code}) catch "TLS handshake failed",
+            TLS_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted",
+            TLS_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match hostname",
+            TLS_ERR_X509_EXPIRED => "TLS: server certificate has expired",
+            TLS_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common",
+            else => std.fmt.bufPrint(&buf, "TLS handshake failed (tls error {d})", .{code}) catch "TLS handshake failed",
         };
         failConn(conn, msg);
         return;
     }
 
-    while (true) {
+    for (0..4096) |_| {
         const app = tls_client.recvAppReady(st);
         if (app.len == 0) break;
         if (conn.rbuf.items.len + app.len > RBUF_CAP_MAX) {
@@ -704,6 +770,9 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         tls_client.recvAppAck(st, app.len);
         processBuffer(conn, l);
         if (conn.state == .dead) return;
+    } else {
+        failConn(conn, "tls drain limit");
+        return;
     }
 
     if (conn.state == .tls_handshake and tls_client.handshakeDone(st)) {

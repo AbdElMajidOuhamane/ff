@@ -3,6 +3,7 @@ const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
 const semver = @import("semver.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 // ff imprint [pkg[@ver] ...] — direct pins in ff.json, full transitive tree
 // in node_modules/, exact snapshot in ff.lock v2.
@@ -265,9 +266,22 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
     const stage: []const u8 = staged orelse blk: {
         const safe = try safeName(gpa, name, version);
         defer gpa.free(safe);
-        const tmp = try std.fmt.allocPrint(gpa, "/tmp/ff-{s}.tgz", .{safe});
+        var rand_bytes: [8]u8 = undefined;
+        io.random(&rand_bytes);
+        var rand_hex: [16]u8 = undefined;
+        const hex_chars = "0123456789abcdef";
+        for (rand_bytes, 0..) |b, idx| {
+            rand_hex[idx * 2] = hex_chars[b >> 4];
+            rand_hex[idx * 2 + 1] = hex_chars[b & 0x0f];
+        }
+        const work_root = try std.fmt.allocPrint(gpa, "/tmp/ff-imp-{s}-{s}", .{ safe, rand_hex });
+        defer gpa.free(work_root);
+        dir.createDirPath(io, work_root) catch |err| {
+            cli.failWithHint("cannot create '{s}': {s}", .{ work_root, cli.fileErrText(err) }, "check disk space and permissions", .{});
+        };
+        const tmp = try std.fmt.allocPrint(gpa, "{s}/pkg.tgz", .{work_root});
         defer gpa.free(tmp);
-        const stage_path = try std.fmt.allocPrint(gpa, "/tmp/ff-stage-{s}", .{safe});
+        const stage_path = try std.fmt.allocPrint(gpa, "{s}/stage", .{work_root});
         own_stage = stage_path;
 
         try runCmd(io, &.{ "curl", "-fsSL", "-o", tmp, tarball });
@@ -279,8 +293,6 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
         defer gpa.free(data);
         verifyIntegrity(data, integrity);
 
-        dir.deleteTree(io, stage_path) catch {};
-        dir.deleteFile(io, stage_path) catch {};
         dir.createDirPath(io, stage_path) catch |err| {
             cli.failWithHint("cannot create '{s}': {s}", .{ stage_path, cli.fileErrText(err) }, "check disk space and permissions", .{});
         };
@@ -465,7 +477,7 @@ fn isDirectSpec(spec: []const u8) bool {
         std.mem.startsWith(u8, spec, "git+https://");
 }
 
-fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
+pub fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
     if (std.mem.startsWith(u8, spec, "github:")) return parseOwnerRepo(spec[7..], .github);
     if (std.mem.startsWith(u8, spec, "codeberg:")) return parseOwnerRepo(spec[9..], .codeberg);
 
@@ -478,7 +490,7 @@ fn parseDirectSpec(spec: []const u8) error{InvalidSource}!DirectSource {
         return .{ .tarball = s };
     }
     if (std.mem.startsWith(u8, s, "https://github.com/")) return parseOwnerRepo(s[19..], .github);
-    if (std.mem.startsWith(u8, s, "https://codeberg.org/")) return parseOwnerRepo(s[22..], .codeberg);
+    if (std.mem.startsWith(u8, s, "https://codeberg.org/")) return parseOwnerRepo(s[21..], .codeberg);
     return error.InvalidSource;
 }
 
@@ -553,7 +565,7 @@ fn formatDirectSpec(gpa: Alloc, src: DirectSource) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}:{s}/{s}#{s}", .{ kind, src.owner, src.repo, src.ref });
 }
 
-fn validatePkgName(name: []const u8) error{InvalidPackageName}!void {
+pub fn validatePkgName(name: []const u8) error{InvalidPackageName}!void {
     if (name.len == 0 or name.len > 214) return error.InvalidPackageName;
     var rest = name;
     if (name[0] == '@') {
@@ -878,7 +890,7 @@ const Tree = struct {
             try self.visiting.append(gpa, try gpa.dupe(u8, name));
             // Re-fetch entry every iteration: inserts may realloc the map.
             var i: usize = 0;
-            while (true) {
+            for (0..4096) |_| {
                 const e = self.chosen.getPtr(name) orelse return error.MissingPackage;
                 if (i >= e.deps.items.len) break;
                 const dd = e.deps.items[i];
@@ -1118,25 +1130,40 @@ fn gateSource(path: []const u8, src: []const u8) !void {
     }
 }
 
+const MAX_COPY_DEPTH: usize = 64;
+
 fn gateAndCopyTree(io: Io, gpa: Alloc, stage_rel: []const u8, dest_rel: []const u8) !usize {
-    return gateAndCopyDir(io, gpa, Io.Dir.cwd(), stage_rel, dest_rel);
+    var root = Io.Dir.cwd().openDir(io, stage_rel, .{ .iterate = true }) catch return 0;
+    defer root.close(io);
+    return gateAndCopyDirFd(io, gpa, Io.Dir.cwd(), root.handle, stage_rel, dest_rel, 0);
 }
 
-fn gateAndCopyDir(io: Io, gpa: Alloc, base: Io.Dir, stage_rel: []const u8, dest_rel: []const u8) !usize {
+fn gateAndCopyDirFd(
+    io: Io,
+    gpa: Alloc,
+    base: Io.Dir,
+    dir_fd: std.posix.fd_t,
+    stage_rel: []const u8,
+    dest_rel: []const u8,
+    depth: usize,
+) !usize {
+    if (depth >= MAX_COPY_DEPTH) return error.PathTooDeep;
     var total: usize = 0;
-    var d = base.openDir(io, stage_rel, .{ .iterate = true }) catch return 0;
-    defer d.close(io);
+    const d = Io.Dir{ .handle = dir_fd };
     var iter = d.iterate();
     while (iter.next(io) catch null) |e| {
+        if (e.kind == .sym_link) continue;
         const s_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ stage_rel, e.name });
         defer gpa.free(s_path);
         const d_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dest_rel, e.name });
         defer gpa.free(d_path);
         if (e.kind == .directory) {
             if (isSkippedTreeDir(e.name)) continue;
-            total += try gateAndCopyDir(io, gpa, base, s_path, d_path);
-        } else if (isJsFile(e.name)) {
-            const src = base.readFileAlloc(io, s_path, gpa, .limited(4 * 1024 * 1024)) catch continue;
+            const child_fd = safe_open.openSubdirNoFollow(dir_fd, e.name) catch continue;
+            defer _ = std.c.close(child_fd);
+            total += try gateAndCopyDirFd(io, gpa, base, child_fd, s_path, d_path, depth + 1);
+        } else if ((e.kind == .file or e.kind == .unknown) and isJsFile(e.name)) {
+            const src = safe_open.readRegularFileRelNoFollow(dir_fd, e.name, gpa, 4 * 1024 * 1024) catch continue;
             defer gpa.free(src);
             try gateSource(s_path, src);
             if (std.fs.path.dirname(d_path)) |parent| {
@@ -1172,6 +1199,18 @@ fn isLoadableTarget(target: []const u8) bool {
     return std.mem.indexOfScalar(u8, base, '.') == null;
 }
 
+fn isSafeRelTarget(target: []const u8) bool {
+    if (target.len == 0) return false;
+    if (target[0] == '/' or target[0] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, target, 0) != null) return false;
+    if (std.mem.indexOfScalar(u8, target, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
 fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(Entry) {
     var out = std.ArrayList(Entry).empty;
     errdefer {
@@ -1190,13 +1229,13 @@ fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(En
     defer pj.deinit();
     if (pj.value != .object) return out;
     if (pj.value.object.get("module")) |m| {
-        if (m == .string and isLoadableTarget(m.string)) {
+        if (m == .string and isSafeRelTarget(m.string) and isLoadableTarget(m.string)) {
             try out.append(gpa, .{ .path = try gpa.dupe(u8, m.string), .sub = null });
         }
     }
     const ex = pj.value.object.get("exports") orelse return out;
     if (ex == .string) {
-        if (isLoadableTarget(ex.string)) try out.append(gpa, .{ .path = try gpa.dupe(u8, ex.string), .sub = null });
+        if (isSafeRelTarget(ex.string) and isLoadableTarget(ex.string)) try out.append(gpa, .{ .path = try gpa.dupe(u8, ex.string), .sub = null });
         return out;
     }
     if (ex != .object) return out;
@@ -1210,14 +1249,14 @@ fn collectImportEntries(io: Io, gpa: Alloc, stage: []const u8) !std.ArrayList(En
         const v = kv.value_ptr.*;
         const is_root = std.mem.eql(u8, kv.key_ptr.*, ".");
         if (v == .string) {
-            if (!isLoadableTarget(v.string)) continue;
+            if (!isSafeRelTarget(v.string) or !isLoadableTarget(v.string)) continue;
             try out.append(gpa, .{
                 .path = try gpa.dupe(u8, v.string),
                 .sub = if (is_root) null else try gpa.dupe(u8, kv.key_ptr.*),
             });
         } else if (v == .object) {
             if (v.object.get("import")) |imp| {
-                if (imp == .string and isLoadableTarget(imp.string)) {
+                if (imp == .string and isSafeRelTarget(imp.string) and isLoadableTarget(imp.string)) {
                     try out.append(gpa, .{
                         .path = try gpa.dupe(u8, imp.string),
                         .sub = if (is_root) null else try gpa.dupe(u8, kv.key_ptr.*),
@@ -1450,6 +1489,8 @@ fn copyClosure(
     written: ?*std.ArrayList([]u8),
 ) !usize {
     const dir = Io.Dir.cwd();
+    var stage_dir = try dir.openDir(io, stage, .{});
+    defer stage_dir.close(io);
     var total: usize = 0;
     var queue = std.ArrayList([]u8).empty;
     defer {
@@ -1469,6 +1510,7 @@ fn copyClosure(
         if (containsStr(seen.items, rel)) continue;
         try seen.append(gpa, try gpa.dupe(u8, rel));
         const clean = if (std.mem.startsWith(u8, rel, "./")) rel[2..] else rel;
+        if (!isSafeRelTarget(clean)) return error.InvalidImportTarget;
         const suffixes = [_][]const u8{ "", ".js", ".mjs", "/index.js", "/index.mjs" };
         const found: struct {
             logical: []u8,
@@ -1476,9 +1518,7 @@ fn copyClosure(
         } = blk: {
             for (suffixes) |sfx| {
                 const cand = try std.fmt.allocPrint(gpa, "{s}{s}", .{ clean, sfx });
-                const sp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ stage, cand });
-                defer gpa.free(sp);
-                if (dir.readFileAlloc(io, sp, gpa, .limited(4 * 1024 * 1024))) |bytes| {
+                if (safe_open.readRegularFileRelNoFollow(stage_dir.handle, cand, gpa, 4 * 1024 * 1024)) |bytes| {
                     break :blk .{ .logical = cand, .bytes = bytes };
                 } else |_| {
                     gpa.free(cand);
@@ -1672,4 +1712,43 @@ test "direct spec rejects unsafe input" {
     try std.testing.expectError(error.InvalidSource, parseDirectSpec("ftp://example.com/pkg"));
     const cb = try parseDirectSpec("https://codeberg.org/owner/repo");
     try std.testing.expectEqual(ForgeKind.codeberg, cb.kind.?);
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://example.com/a b.tar.gz"));
+    try std.testing.expectError(error.InvalidSource, parseDirectSpec("https://example.com/owner/repo"));
+    try std.testing.expect(!validRef("a//b"));
+    const formatted = try formatDirectSpec(std.testing.allocator, cb);
+    defer std.testing.allocator.free(formatted);
+    try std.testing.expectEqualStrings("codeberg:owner/repo", formatted);
+}
+
+test "isSafeRelTarget rejects path traversal and unsafe targets" {
+    try std.testing.expect(isSafeRelTarget("dist/index.js"));
+    try std.testing.expect(isSafeRelTarget("./lib/foo.mjs"));
+    try std.testing.expect(!isSafeRelTarget(""));
+    try std.testing.expect(!isSafeRelTarget("/etc/passwd"));
+    try std.testing.expect(!isSafeRelTarget("../secret.js"));
+    try std.testing.expect(!isSafeRelTarget("a/../../b.js"));
+    try std.testing.expect(!isSafeRelTarget("a\\b.js"));
+}
+
+test "gateAndCopyTree skips symlinks and symlinked directories" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base = "/tmp/ff_imprint_symlink_test";
+    const cwd = Io.Dir.cwd();
+    cwd.deleteTree(io, base) catch {};
+    try cwd.createDirPath(io, base ++ "/stage/sub");
+    try cwd.createDirPath(io, base ++ "/outside");
+    defer cwd.deleteTree(io, base) catch {};
+
+    try cwd.writeFile(io, .{ .sub_path = base ++ "/outside/secret.js", .data = "export const s = 1;\n" });
+    try cwd.writeFile(io, .{ .sub_path = base ++ "/stage/ok.js", .data = "export const ok = 1;\n" });
+    try cwd.symLink(io, base ++ "/outside/secret.js", base ++ "/stage/leak.js", .{});
+    try cwd.symLink(io, base ++ "/outside", base ++ "/stage/linked_dir", .{});
+
+    const copied = try gateAndCopyTree(io, std.testing.allocator, base ++ "/stage", base ++ "/dest");
+    try std.testing.expectEqual(@as(usize, 1), copied);
+    const ok_bytes = try cwd.readFileAlloc(io, base ++ "/dest/ok.js", std.testing.allocator, .limited(1024));
+    defer std.testing.allocator.free(ok_bytes);
+    try std.testing.expectEqualStrings("export const ok = 1;\n", ok_bytes);
+    try std.testing.expectError(error.FileNotFound, cwd.openFile(io, base ++ "/dest/leak.js", .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.openFile(io, base ++ "/dest/linked_dir/secret.js", .{}));
 }

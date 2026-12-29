@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("../c.zig").c;
 const headers_mod = @import("headers.zig");
+const web_events = @import("../api/web_events.zig");
 const pool_slice_mod = @import("pool_slice.zig");
 const blob_mod = @import("blob.zig");
 const formdata_mod = @import("formdata.zig");
@@ -862,6 +863,7 @@ pub fn setup(ctx: ?*c.Context) void {
         const fn_val = c.newCFunction(ctx, m.func, m.name, m.len);
         _ = c.definePropertyValueStr(ctx, proto, m.name, fn_val, c.PROP_WRITABLE | c.PROP_CONFIGURABLE);
     }
+    web_events.setToStringTag(ctx, proto, "Request");
     c.setClassProto(ctx, request_class_id, proto);
     const global = c.getGlobalObject(ctx);
     defer c.freeValue(ctx, global);

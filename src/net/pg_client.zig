@@ -55,18 +55,11 @@ const RBUF_CAP_MAX: usize = 64 * 1024;
 const SSL_REQUEST_CODE: u32 = 80877103;
 const SSL_REQUEST_LEN: u32 = 8;
 
-/// BR_SSL_CLOSED (bearssl_ssl.h): the one exclusive engine-state bit — set on
-/// handshake failure or peer close_notify. Spelled locally so this file still
-/// compiles with -Dbearssl=false (where TLS is unreachable anyway).
-const TLS_CLOSED: c_uint = if (tls_client.available) 0x0001 else 0;
-
-/// BearSSL error codes (bearssl_ssl.h / bearssl_x509.h) we translate into
-/// something actionable. Numeric because this file must compile with
-/// -Dbearssl=false, where the bssl namespace is empty.
-const BR_ERR_UNSUPPORTED_VERSION: c_int = 3;
-const BR_ERR_X509_EXPIRED: c_int = 54;
-const BR_ERR_X509_BAD_SERVER_NAME: c_int = 56;
-const BR_ERR_X509_NOT_TRUSTED: c_int = 62;
+const TLS_CLOSED: c_uint = tls_client.ST_CLOSED;
+const TLS_ERR_UNSUPPORTED_VERSION: c_int = tls_client.ERR_UNSUPPORTED_VERSION;
+const TLS_ERR_X509_EXPIRED: c_int = tls_client.ERR_X509_EXPIRED;
+const TLS_ERR_X509_BAD_SERVER_NAME: c_int = tls_client.ERR_X509_BAD_SERVER_NAME;
+const TLS_ERR_X509_NOT_TRUSTED: c_int = tls_client.ERR_X509_NOT_TRUSTED;
 
 pub var pending: std.atomic.Value(u32) = .{ .raw = 0 };
 pub var stat_submit: std.atomic.Value(u32) = .{ .raw = 0 };
@@ -167,24 +160,23 @@ pub fn txPool(tx: *Tx) *Pool {
     return tx.pool;
 }
 
-/// Finalizer path: Tx JS object collected. In-flight jobs root the object, so
-/// the pinned conn is idle here; destroy it (server aborts the open txn).
-pub fn destroyTx(tx: *Tx) void {
+/// Finalizer path: Tx JS object collected. Never invokes JS callbacks.
+pub fn destroyTx(tx: *Tx, rt: ?*c.Runtime) void {
+    const pool = tx.pool;
     if (tx.conn) |conn| {
         tx.conn = null;
         tx.active = false;
         if (conn.tx == tx) conn.tx = null;
         conn.flags.in_tx = false;
-        if (conn.job == null and !conn.flags.read_armed and !conn.flags.write_armed and conn.state != .dead) {
-            const pool = conn.pool;
+        if (conn.job == null and !conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed and conn.state != .dead) {
             removeConn(pool, conn);
             conn.deinit();
         } else {
-            // Practically unreachable (see above); fail safe, never strand.
-            failConn(conn, "transaction abandoned");
+            terminateAndDestroyFromFinalizer(conn, rt);
         }
     }
     gpa.destroy(tx);
+    pool.releaseRef();
 }
 
 pub const Job = struct {
@@ -283,6 +275,24 @@ pub const Job = struct {
         self.arena.deinit();
         gpa.destroy(self);
     }
+
+    /// Runtime-only teardown for GC finalizers: never invokes JS callbacks.
+    fn destroyRT(self: *Job, rt: ?*c.Runtime) void {
+        if (rt) |r| {
+            if (c.isUndefined(self.resolve) == 0) c.freeValueRT(r, self.resolve);
+            if (c.isUndefined(self.reject) == 0) c.freeValueRT(r, self.reject);
+            if (c.isUndefined(self.rows_val) == 0) c.freeValueRT(r, self.rows_val);
+            if (c.isUndefined(self.tx_obj) == 0) c.freeValueRT(r, self.tx_obj);
+            for (self.fields) |f| if (f.atom != 0) c.freeAtomRT(r, f.atom);
+        }
+        self.resolve = c.JS_UNDEFINED;
+        self.reject = c.JS_UNDEFINED;
+        self.rows_val = c.JS_UNDEFINED;
+        self.tx_obj = c.JS_UNDEFINED;
+        self.fields = &.{};
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
 };
 
 const ConnState = enum(u8) {
@@ -326,7 +336,8 @@ const ConnFlags = packed struct(u8) {
     in_tx: bool = false,
     /// Re-entrancy latch: processBuffer → armRead → tlsPump must not nest.
     tls_pumping: bool = false,
-    _pad: u2 = 0,
+    connect_armed: bool = false,
+    _pad: u1 = 0,
 };
 
 comptime {
@@ -383,8 +394,10 @@ const Conn = struct {
     close_comp: xev.Completion = .{},
 
     fn deinit(self: *Conn) void {
+        const pool = self.pool;
         detachTx(self);
         if (self.tls) |st| {
+            tls_client.deinitState(st);
             gpa.destroy(st);
             self.tls = null;
         }
@@ -399,6 +412,9 @@ const Conn = struct {
             self.flags.fd_open = false;
         }
         gpa.destroy(self);
+        std.debug.assert(pool.live_conns > 0);
+        pool.live_conns -= 1;
+        pool.maybeFree();
     }
 };
 
@@ -409,7 +425,10 @@ pub const Pool = struct {
     job_freelist: std.ArrayList(*Job) = .empty,
     wait_head: ?*Job = null,
     wait_tail: ?*Job = null,
+    refs: u32 = 1,
+    live_conns: u32 = 0,
     closed: bool = false,
+    destroyed: bool = false,
 
     pub fn create(config: Config) !*Pool {
         // Fail closed: verify-full without a sealed anchor store would silently
@@ -417,9 +436,6 @@ pub const Pool = struct {
         // supposed to prevent.
         if (config.sslmode == .verify_full) {
             if (!tls_client.ready()) return error.TlsNotConfigured;
-            // DNS SANs only: an IP literal would fail every handshake with
-            // "not trusted", so say what is actually wrong.
-            if (std.Io.net.IpAddress.parse(config.host, 0)) |_| return error.TlsNeedsHostname else |_| {}
         }
         const owned = try dupeConfig(config);
         errdefer freeConfig(owned);
@@ -442,13 +458,57 @@ pub const Pool = struct {
         return p;
     }
 
+    fn retainRef(self: *Pool) void {
+        std.debug.assert(self.refs > 0);
+        self.refs += 1;
+    }
+
+    fn maybeFree(self: *Pool) void {
+        if (self.refs == 0 and self.live_conns == 0) {
+            self.conns.deinit(gpa);
+            self.idle.deinit(gpa);
+            self.job_freelist.deinit(gpa);
+            freeConfig(self.config);
+            gpa.destroy(self);
+        }
+    }
+
+    fn releaseRef(self: *Pool) void {
+        std.debug.assert(self.refs > 0);
+        self.refs -= 1;
+        self.maybeFree();
+    }
+
     pub fn destroy(self: *Pool) void {
         self.closeNow();
+        self.destroyed = true;
         while (self.job_freelist.pop()) |j| {
             j.destroy();
         }
-        freeConfig(self.config);
-        gpa.destroy(self);
+        self.releaseRef();
+    }
+
+    /// GC-finalizer teardown: marks the pool closed and frees native state
+    /// without invoking any JS promise callbacks.
+    pub fn destroyFromFinalizer(self: *Pool, rt: ?*c.Runtime) void {
+        self.closed = true;
+        self.destroyed = true;
+        while (self.wait_head) |job| {
+            self.wait_head = job.wait_next;
+            if (self.wait_head == null) self.wait_tail = null;
+            job.wait_next = null;
+            _ = pending.fetchSub(1, .acq_rel);
+            job.destroyRT(rt);
+        }
+        self.idle.clearRetainingCapacity();
+        while (self.conns.items.len > 0) {
+            const conn = self.conns.pop().?;
+            terminateAndDestroyFromFinalizer(conn, rt);
+        }
+        while (self.job_freelist.pop()) |j| {
+            j.destroyRT(rt);
+        }
+        self.releaseRef();
     }
 
     /// Preallocated op state (TB §1): freelist hit = 0 gpa.
@@ -529,15 +589,23 @@ pub const Pool = struct {
 
     fn startConn(self: *Pool, job: *Job) !void {
         const loop = g_loop orelse return error.NoLoop;
+        if (perm.global().checkNet(self.config.host, self.config.port) == .denied) return error.PermissionDenied;
         const addr = try resolveHost(self.config.host, self.config.port);
         if (perm.global().checkResolvedIp(addr) == .denied) return error.PermissionDenied;
         const tcp = try xev.TCP.init(addr);
         const conn = try gpa.create(Conn);
         conn.* = .{ .pool = self, .tcp = tcp };
+        self.live_conns += 1;
         job.in_startup = true;
         job.wait_next = null;
         conn.job = job;
-        try self.conns.append(gpa, conn);
+        self.conns.append(gpa, conn) catch |err| {
+            _ = std.c.close(tcp.fd);
+            self.live_conns -= 1;
+            gpa.destroy(conn);
+            return err;
+        };
+        conn.flags.connect_armed = true;
         tcp.connect(loop, &conn.connect_comp, addr, Conn, conn, connectCb);
     }
 
@@ -644,8 +712,10 @@ fn detachTx(conn: *Conn) void {
 }
 
 fn destroyConn(conn: *Conn) void {
+    const pool = conn.pool;
     detachTx(conn);
     if (conn.tls) |st| {
+        tls_client.deinitState(st);
         gpa.destroy(st);
         conn.tls = null;
     }
@@ -657,6 +727,31 @@ fn destroyConn(conn: *Conn) void {
     conn.rbuf.deinit(gpa);
     conn.wqueue.deinit(gpa);
     gpa.destroy(conn);
+    std.debug.assert(pool.live_conns > 0);
+    pool.live_conns -= 1;
+    pool.maybeFree();
+}
+
+fn terminateAndDestroyFromFinalizer(conn: *Conn, rt: ?*c.Runtime) void {
+    detachTx(conn);
+    if (conn.flags.fd_open) {
+        if (conn.tls == null) {
+            const term = "X\x00\x00\x00\x04";
+            _ = std.c.write(conn.tcp.fd, term.ptr, term.len);
+        }
+        _ = std.c.close(conn.tcp.fd);
+        conn.flags.fd_open = false;
+    }
+    if (conn.job) |job| {
+        conn.job = null;
+        _ = pending.fetchSub(1, .acq_rel);
+        job.destroyRT(rt);
+    }
+    conn.state = .dead;
+    removeConn(conn.pool, conn);
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
+        destroyConn(conn);
+    }
 }
 
 fn terminateAndDestroy(conn: *Conn) void {
@@ -678,7 +773,7 @@ fn terminateAndDestroy(conn: *Conn) void {
     }
     conn.state = .dead;
     removeConn(conn.pool, conn);
-    if (!conn.flags.read_armed and !conn.flags.write_armed) {
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
         destroyConn(conn);
     }
 }
@@ -755,7 +850,7 @@ fn failConn(conn: *Conn, msg: []const u8) void {
         _ = std.c.close(conn.tcp.fd);
         conn.flags.fd_open = false;
     }
-    if (!conn.flags.read_armed and !conn.flags.write_armed) {
+    if (!conn.flags.connect_armed and !conn.flags.read_armed and !conn.flags.write_armed) {
         destroyConn(conn);
     }
 }
@@ -769,6 +864,11 @@ fn connectCb(
 ) xev.CallbackAction {
     _ = comp;
     const conn = ud orelse return .disarm;
+    conn.flags.connect_armed = false;
+    if (conn.state == .dead or conn.pool.closed) {
+        failConn(conn, "pool is closed");
+        return .disarm;
+    }
     r catch {
         failConn(conn, "connection failed");
         return .disarm;
@@ -985,7 +1085,7 @@ fn startTls(conn: *Conn, l: *xev.Loop) void {
     tlsPump(conn, l);
 }
 
-/// Single driver for the BearSSL engine. Invariants:
+/// Single driver for the BoringSSL engine. Invariants:
 ///   * wqueue holds plaintext; woff is the plaintext fed into the engine.
 ///   * The kernel only ever sees ciphertext from sendRecReady().
 ///   * Plaintext is fed only in .ready (never during the handshake).
@@ -1008,18 +1108,18 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         const code = tls_client.lastError(st);
         var buf: [96]u8 = undefined;
         const msg: []const u8 = switch (code) {
-            BR_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted (check sslrootcert)",
-            BR_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match the host name",
-            BR_ERR_X509_EXPIRED => "TLS: server certificate has expired",
-            BR_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common (TLS 1.2 required)",
-            else => std.fmt.bufPrint(&buf, "TLS handshake failed (bearssl error {d})", .{code}) catch "TLS handshake failed",
+            TLS_ERR_X509_NOT_TRUSTED => "TLS: server certificate is not trusted (check sslrootcert)",
+            TLS_ERR_X509_BAD_SERVER_NAME => "TLS: server certificate does not match the host name",
+            TLS_ERR_X509_EXPIRED => "TLS: server certificate has expired",
+            TLS_ERR_UNSUPPORTED_VERSION => "TLS: no protocol version in common (TLS 1.2+ required)",
+            else => std.fmt.bufPrint(&buf, "TLS handshake failed (tls error {d})", .{code}) catch "TLS handshake failed",
         };
         failConn(conn, msg);
         return;
     }
 
     // 1) Decrypted backend messages → rbuf → the ordinary PG parser.
-    while (true) {
+    for (0..4096) |_| {
         const app = tls_client.recvAppReady(st);
         if (app.len == 0) break;
         if (conn.rbuf.items.len + app.len > RBUF_CAP_MAX) {
@@ -1033,6 +1133,9 @@ fn tlsPump(conn: *Conn, l: *xev.Loop) void {
         tls_client.recvAppAck(st, app.len);
         processBuffer(conn, l);
         if (conn.state == .dead) return;
+    } else {
+        failConn(conn, "tls drain limit");
+        return;
     }
 
     // 2) Handshake finished: only now may the StartupMessage be queued, so no
@@ -1355,6 +1458,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         pool.release(conn);
         return;
     };
+    pool.retainRef();
     tx.* = .{ .pool = pool, .conn = conn };
     conn.tx = tx;
     conn.flags.in_tx = true;
@@ -1364,6 +1468,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         tx.conn = null;
         tx.active = false;
         gpa.destroy(tx);
+        pool.releaseRef();
         job.has_error = true;
         job.err = .{ .severity = "ERROR", .code = "XX000", .message = "tx factory missing" };
         settleJobDone(job);
@@ -1379,6 +1484,7 @@ fn settleBegin(job: *Job, conn: *Conn) void {
         tx.conn = null;
         tx.active = false;
         gpa.destroy(tx);
+        pool.releaseRef();
         job.has_error = true;
         job.err = .{ .severity = "ERROR", .code = "XX000", .message = "failed to create transaction" };
         settleJobDone(job);
@@ -1567,6 +1673,8 @@ fn beginScram(conn: *Conn, mechanisms: []const u8) !void {
     conn.auth_phase = .scram_wait_server_first;
 }
 
+const MAX_SCRAM_ITERATIONS: u32 = 600_000;
+
 fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     const scram = conn.scram orelse return error.NoScram;
     if (scram.server_first.len > 0) gpa.free(scram.server_first);
@@ -1583,6 +1691,12 @@ fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     const n = nonce orelse return error.BadScram;
     const sb = salt_b64 orelse return error.BadScram;
     const is = iter_s orelse return error.BadScram;
+    // RFC 5802 §5.1: server nonce must start with client nonce and add entropy.
+    const r_idx = std.mem.indexOf(u8, scram.client_first_bare, "r=") orelse return error.BadScram;
+    const client_nonce = scram.client_first_bare[r_idx + 2 ..];
+    if (client_nonce.len == 0) return error.BadScram;
+    if (!std.mem.startsWith(u8, n, client_nonce)) return error.BadScram;
+    if (n.len <= client_nonce.len) return error.BadScram;
     if (scram.combined_nonce.len > 0) gpa.free(scram.combined_nonce);
     scram.combined_nonce = try gpa.dupe(u8, n);
     var salt_dec: [64]u8 = undefined;
@@ -1592,6 +1706,7 @@ fn handleScramServerFirst(conn: *Conn, l: *xev.Loop, data: []const u8) !void {
     if (scram.salt.len > 0) gpa.free(scram.salt);
     scram.salt = try gpa.dupe(u8, salt_dec[0..salt_len]);
     scram.iterations = std.fmt.parseInt(u32, is, 10) catch return error.BadScram;
+    if (scram.iterations < 1 or scram.iterations > MAX_SCRAM_ITERATIONS) return error.BadScram;
 
     const cfg = &conn.pool.config;
     var salted: [32]u8 = undefined;
@@ -1922,7 +2037,7 @@ fn parseArrayInner(
     const arr = c.newArray(ctx);
     if (c.isException(arr) != 0) return arr;
     var idx: u32 = 0;
-    while (true) {
+    for (0..s.len + 1) |_| {
         while (pos.* < s.len and s[pos.*] == ' ') pos.* += 1;
         if (pos.* >= s.len) {
             c.freeValue(ctx, arr);
@@ -1984,6 +2099,9 @@ fn parseArrayInner(
             pos.* += 1;
             continue;
         }
+    } else {
+        c.freeValue(ctx, arr);
+        return c.newStringLen(ctx, s.ptr, s.len);
     }
     return arr;
 }

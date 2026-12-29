@@ -8,6 +8,10 @@ test {
 }
 
 test {
+    _ = @import("commands/upgrade.zig");
+}
+
+test {
     _ = @import("commands/imprint.zig");
 }
 
@@ -24,7 +28,27 @@ test {
 }
 
 test {
+    _ = @import("net/tls_engine.zig");
+}
+
+test {
+    _ = @import("net/tls_server.zig");
+}
+
+test {
+    _ = @import("net/tls_client.zig");
+}
+
+test {
     _ = @import("net/udp_native.zig");
+}
+
+test {
+    _ = @import("net/dns_wire.zig");
+}
+
+test {
+    _ = @import("net/dns_native.zig");
 }
 
 test {
@@ -56,6 +80,9 @@ test {
 
 test {
     _ = @import("security/permissions.zig");
+}
+test {
+    _ = @import("security/safe_open.zig");
 }
 test {
     _ = @import("modules/resolver.zig");
@@ -94,6 +121,14 @@ test {
 }
 
 test {
+    _ = @import("api/url_pattern.zig");
+}
+
+test {
+    _ = @import("api/metrics.zig");
+}
+
+test {
     _ = @import("util/env_file.zig");
 }
 
@@ -127,10 +162,14 @@ test {
 
 test {
     _ = @import("api/json_native.zig");
+    _ = @import("api/toml_native.zig");
+    _ = @import("api/csv_native.zig");
+    _ = @import("safety_tests.zig");
 }
 
 test {
     _ = @import("engine/lazy_api.zig");
+    _ = @import("testing/fuzz.zig");
 }
 
 test {
@@ -177,4 +216,20 @@ test {
     _ = @import("api/schema.zig");
     _ = @import("api/web_store.zig");
     _ = @import("api/logger.zig");
+    _ = @import("api/kv_store.zig");
+    _ = @import("api/kv.zig");
+    _ = @import("api/queue_store.zig");
+    _ = @import("api/queue.zig");
+    _ = @import("api/embed_bundle.zig");
+    _ = @import("api/embed.zig");
+    _ = @import("api/pubsub_broker.zig");
+    _ = @import("api/pubsub.zig");
+    _ = @import("api/resilience.zig");
+    _ = @import("api/sandbox_api.zig");
+    _ = @import("worker/serialize.zig");
+    _ = @import("security/deny.zig");
+    _ = @import("net/tls.zig");
+    _ = @import("util/counting_allocator.zig");
+    _ = @import("api/message_channel.zig");
+    _ = @import("api/webcrypto.zig");
 }

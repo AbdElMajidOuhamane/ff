@@ -23,7 +23,7 @@ fn assetName(allocator: std.mem.Allocator) ![]u8 {
 /// ("<64 hex>  <name>", or "<64 hex> *<name>" for binary mode).
 /// Returns null when the manifest has no entry for this asset — the caller
 /// treats that as fatal rather than installing unverified.
-fn expectedDigest(sums: []const u8, asset: []const u8) ?[]const u8 {
+pub fn expectedDigest(sums: []const u8, asset: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, sums, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -44,14 +44,58 @@ fn expectedDigest(sums: []const u8, asset: []const u8) ?[]const u8 {
     return null;
 }
 
+pub fn parseHexKey(hex: []const u8) error{InvalidPublicKey}![32]u8 {
+    const trimmed = std.mem.trim(u8, hex, " \t\r\n");
+    if (trimmed.len != 64) return error.InvalidPublicKey;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, trimmed) catch return error.InvalidPublicKey;
+    return out;
+}
+
+pub fn parseHexSig(hex: []const u8) error{InvalidSignature}![64]u8 {
+    const trimmed = std.mem.trim(u8, hex, " \t\r\n");
+    if (trimmed.len != 128) return error.InvalidSignature;
+    var out: [64]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, trimmed) catch return error.InvalidSignature;
+    return out;
+}
+
+/// Verify an Ed25519 signature (`sha256sums.txt.sig` as 128 hex chars) over
+/// the raw `sha256sums.txt` manifest bytes using a 32-byte hex public key.
+pub fn verifyManifestSignature(
+    manifest: []const u8,
+    sig_text: []const u8,
+    pubkey_hex: []const u8,
+) error{ InvalidPublicKey, InvalidSignature, SignatureVerificationFailed }!void {
+    const pk_bytes = try parseHexKey(pubkey_hex);
+    const sig_bytes = try parseHexSig(sig_text);
+    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(pk_bytes) catch
+        return error.InvalidPublicKey;
+    const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(manifest, pk) catch return error.SignatureVerificationFailed;
+}
+
 pub fn run(io: std.Io, init: std.process.Init) !void {
     const allocator = std.heap.page_allocator;
     var check_only = false;
+    var require_sig = false;
+    var pubkey_hex: ?[]const u8 = null;
+    if (std.c.getenv("FF_RELEASE_PUBKEY")) |env_pk| {
+        const s = std.mem.span(env_pk);
+        if (s.len > 0) pubkey_hex = s;
+    }
     var it = init.minimal.args.iterate();
     while (it.next()) |a| {
         if (std.mem.eql(u8, a, "--check")) {
             check_only = true;
+        } else if (std.mem.eql(u8, a, "--require-sig")) {
+            require_sig = true;
+        } else if (std.mem.startsWith(u8, a, "--pubkey=")) {
+            pubkey_hex = a["--pubkey=".len..];
         }
+    }
+    if (require_sig and pubkey_hex == null) {
+        fail("--require-sig requires --pubkey=<64-hex> or FF_RELEASE_PUBKEY", .{});
     }
 
     const url = try std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/releases/latest", .{REPO});
@@ -187,6 +231,41 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         fail("cannot read checksum manifest", .{});
     };
     defer allocator.free(sums_bytes);
+
+    if (pubkey_hex) |pk_hex| {
+        const sig_url = try std.fmt.allocPrint(allocator, "{s}.sig", .{sums_url});
+        defer allocator.free(sig_url);
+        const sig_path = try std.fmt.allocPrint(allocator, "{s}.sig", .{sums_path});
+        defer allocator.free(sig_path);
+
+        var sig_dl = std.process.spawn(io, .{
+            .argv = &.{ "curl", "-fSL", "-o", sig_path, sig_url },
+            .stdin = .ignore,
+            .stdout = .inherit,
+            .stderr = .inherit,
+        }) catch |err| {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            fail("cannot run curl for signature: {s}", .{@errorName(err)});
+        };
+        defer sig_dl.kill(io);
+        const sig_term = try sig_dl.wait(io);
+        defer std.Io.Dir.cwd().deleteFile(io, sig_path) catch {};
+        if (sig_term != .exited or sig_term.exited != 0) {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            fail("signature download failed ({s}) — refusing to install unverified", .{sig_url});
+        }
+        const sig_bytes = std.Io.Dir.cwd().readFileAlloc(io, sig_path, allocator, .limited(1024)) catch {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            fail("cannot read manifest signature", .{});
+        };
+        defer allocator.free(sig_bytes);
+        verifyManifestSignature(sums_bytes, sig_bytes, pk_hex) catch |err| {
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            fail("manifest signature verification failed: {s}", .{@errorName(err)});
+        };
+        cli.ok("verified Ed25519 manifest signature", .{});
+    }
+
     const want = expectedDigest(sums_bytes, asset) orelse {
         std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
         fail("release has no checksum for {s} — refusing to install unverified", .{asset});
@@ -223,4 +302,31 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         }
     }
     cli.ok("upgraded to {s} ({s}) at {s}", .{ latest, asset, exe });
+}
+
+test "upgrade expectedDigest and Ed25519 manifest signature verification" {
+    const sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ff-linux-x86_64\n" ++
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *ff-macos-aarch64\n";
+    try std.testing.expectEqualStrings(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        expectedDigest(sums, "ff-linux-x86_64").?,
+    );
+    try std.testing.expectEqualStrings(
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        expectedDigest(sums, "ff-macos-aarch64").?,
+    );
+    try std.testing.expect(expectedDigest(sums, "ff-windows-x86_64") == null);
+
+    const seed: [32]u8 = @splat(0x42);
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const pk_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
+    const sig = try kp.sign(sums, null);
+    const sig_hex = std.fmt.bytesToHex(sig.toBytes(), .lower);
+
+    try verifyManifestSignature(sums, &sig_hex, &pk_hex);
+
+    const tampered = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  ff-linux-x86_64\n";
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyManifestSignature(tampered, &sig_hex, &pk_hex));
+    try std.testing.expectError(error.InvalidPublicKey, verifyManifestSignature(sums, &sig_hex, "abcd"));
+    try std.testing.expectError(error.InvalidSignature, verifyManifestSignature(sums, "1234", &pk_hex));
 }

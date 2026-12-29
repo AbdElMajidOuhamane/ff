@@ -61,3 +61,33 @@ pub fn throwBare(ctx: ?*c.Context, api: []const u8, kind: perm.Kind) c.Value {
     if (c.isException(err) != 0) return err;
     return c.throw(ctx, err);
 }
+
+test "deny formats and throws PermissionDenied errors for all kinds" {
+    try std.testing.expectEqualStrings("--allow-read", flag(.read));
+    try std.testing.expectEqualStrings("--allow-write", flag(.write));
+    try std.testing.expectEqualStrings("--allow-net", flag(.net));
+    try std.testing.expectEqualStrings("--allow-env", flag(.env));
+    try std.testing.expectEqualStrings("--allow-run", flag(.run));
+    try std.testing.expectEqualStrings("--allow-ffi", flag(.ffi));
+
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+
+    const e1 = make(ctx, "fs.readFile", .read, "/etc/hosts");
+    try std.testing.expect(c.isError(ctx, e1) != 0);
+    c.freeValue(ctx, e1);
+
+    const e2 = makeBare(ctx, "ffi.dlopen", .ffi);
+    try std.testing.expect(c.isError(ctx, e2) != 0);
+    c.freeValue(ctx, e2);
+
+    const r1 = throw(ctx, "fetch", .net, "example.com:443");
+    try std.testing.expect(c.isException(r1) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+
+    const r2 = throwBare(ctx, "ffi.read", .ffi);
+    try std.testing.expect(c.isException(r2) != 0);
+    c.freeValue(ctx, c.getException(ctx));
+}

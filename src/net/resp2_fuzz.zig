@@ -91,7 +91,8 @@ pub fn main(gpa: std.mem.Allocator, args: fuzz.FuzzArgs) !void {
                     pos = fuzz.appendTrunc(&buf, pos, fuzz.pick(rand, []const u8, &url_parts));
                 }
                 if (resp2.parseUrl(buf[0..pos])) |u| {
-                    assert(u.host.len > 0 and u.host.len <= resp2.MAX_HOST_LEN);
+                    assert(u.host.len > 0);
+                    assert(u.host.len <= resp2.MAX_HOST_LEN);
                     assert(u.port >= 1);
                     assert(u.db <= resp2.MAX_DB);
                 } else |_| {}

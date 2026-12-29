@@ -22,7 +22,8 @@ fn isIdentChar(b: u8) bool {
 }
 
 fn blankRange(buf: []u8, start: usize, end: usize) void {
-    assert(start <= end and end <= buf.len);
+    assert(start <= end);
+    assert(end <= buf.len);
     for (buf[start..end]) |*ch| {
         if (ch.* != '\n' and ch.* != '\r') ch.* = ' ';
     }
@@ -118,7 +119,8 @@ const Scanner = struct {
     }
 
     fn skipString(self: *Scanner, quote: u8) void {
-        assert(self.pos < self.buf.len and self.buf[self.pos] == quote);
+        assert(self.pos < self.buf.len);
+        assert(self.buf[self.pos] == quote);
         self.pos += 1;
         while (self.pos < self.buf.len) {
             const b = self.buf[self.pos];
@@ -147,7 +149,8 @@ const Scanner = struct {
     }
 
     fn skipTemplate(self: *Scanner) void {
-        assert(self.pos < self.buf.len and self.buf[self.pos] == '`');
+        assert(self.pos < self.buf.len);
+        assert(self.buf[self.pos] == '`');
         self.pos += 1;
         while (self.pos < self.buf.len) {
             const b = self.buf[self.pos];
@@ -170,7 +173,8 @@ const Scanner = struct {
     }
 
     fn skipBalanced(self: *Scanner, open: u8, close: u8) void {
-        assert(self.pos < self.buf.len and self.buf[self.pos] == open);
+        assert(self.pos < self.buf.len);
+        assert(self.buf[self.pos] == open);
         var nest: usize = 0;
         while (self.pos < self.buf.len) {
             const b = self.buf[self.pos];
@@ -198,7 +202,8 @@ const Scanner = struct {
     }
 
     fn skipGenericAngles(self: *Scanner) bool {
-        assert(self.pos < self.buf.len and self.buf[self.pos] == '<');
+        assert(self.pos < self.buf.len);
+        assert(self.buf[self.pos] == '<');
         var nest: usize = 0;
         while (self.pos < self.buf.len) {
             const b = self.buf[self.pos];
@@ -494,7 +499,8 @@ const Scanner = struct {
     }
 
     fn stepColon(self: *Scanner, start: usize) void {
-        std.debug.assert(start < self.pos and self.pos <= self.buf.len);
+        std.debug.assert(start < self.pos);
+        std.debug.assert(self.pos <= self.buf.len);
         if (self.curCtx() == .object_lit) {
             self.prev_tok = .colon;
             return;
@@ -805,4 +811,20 @@ test "stripTypesInPlace handles templates in types, arrow type return, newline t
     try std.testing.expect(std.mem.indexOf(u8, &src, "interface") == null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "implements") == null);
     try std.testing.expect(std.mem.indexOf(u8, &src, "class C") != null);
+}
+
+test "stripTypesInPlace skips strings, comments, and templates inside annotations and generics" {
+    var src = (
+        \\type S = "a" | /* c */ `t` // eol
+        \\function g<T extends "x" /* c1 */ // c2
+        \\  | `y`>(a: Map<string /* k */, number>): (x: number) => void {
+        \\  return () => {};
+        \\}
+        \\interface J { a: "v"; /* inner */ // line
+        \\  b: `w`; }
+    ).*;
+    stripTypesInPlace(&src);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "function g") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "return () => {};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &src, "interface") == null);
 }

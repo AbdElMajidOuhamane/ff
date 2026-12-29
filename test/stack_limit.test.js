@@ -47,6 +47,7 @@ check("child with --max-stack=2MB outputs RangeError", childOutput(c2MB).trim() 
 // 4. Worker thread with --max-stack=2MB (hitting the 8MB floor) raises catchable RangeError
 const cWorker2MB = child_process.spawn(process.argv[0], [
   "--max-stack=2MB",
+  "--allow-read=./test/fixtures",
   "-e",
   "const w = new Worker('./test/fixtures/stack_probe_worker.js'); w.onmessage = (e) => { console.log(JSON.stringify(e.data)); w.terminate(); };",
 ]);
@@ -106,6 +107,7 @@ if (safeMaxMB >= 1) {
   // Worker thread at detected host ceiling (exercises 16MB native stack growth when safeMaxMB == 8)
   const cWorkerMax = child_process.spawn(process.argv[0], [
     "--max-stack=" + safeMaxMB + "MB",
+    "--allow-read=./test/fixtures",
     "-e",
     "const w = new Worker('./test/fixtures/stack_probe_worker.js'); w.onmessage = (e) => { console.log(JSON.stringify(e.data)); w.terminate(); };",
   ]);
@@ -143,7 +145,7 @@ if (safeMaxMB >= 1) {
 
       const cWork8 = child_process.spawn("/bin/sh", [
         "-c",
-        'ulimit -s 16384 && exec "$1" --max-stack=8MB -e "$2"',
+        'ulimit -s 16384 && exec "$1" --max-stack=8MB --allow-read=./test/fixtures -e "$2"',
         "sh",
         process.argv[0],
         "const w = new Worker('./test/fixtures/stack_probe_worker.js'); w.onmessage = (e) => { console.log(JSON.stringify(e.data)); w.terminate(); };",

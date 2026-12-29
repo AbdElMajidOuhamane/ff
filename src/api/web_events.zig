@@ -12,6 +12,15 @@ pub const MAX_LISTENERS_PER_TARGET: usize = 256;
 
 var event_target_class_id: c.ClassID = 0;
 
+pub fn isClassNamed(ctx: ?*c.Context, rt: ?*c.Runtime, id: c.ClassID, expected: []const u8) bool {
+    if (id == 0 or !c.isRegisteredClass(rt, id)) return false;
+    const atom = c.getClassName(rt, id);
+    defer c.freeAtom(ctx, atom);
+    const name = c.atomToCString(ctx, atom) orelse return false;
+    defer c.freeCString(ctx, name);
+    return std.mem.eql(u8, std.mem.span(name), expected);
+}
+
 const CodeEntry = struct {
     name: [:0]const u8,
     const_name: ?[:0]const u8,
@@ -851,13 +860,17 @@ pub fn setup(ctx: ?*c.Context) void {
 
     // 3. EventTarget
     {
-        var def = c.ClassDef{
-            .class_name = "EventTarget",
-            .finalizer = eventTargetFinalizer,
-            .gc_mark = eventTargetGcMark,
-        };
-        _ = c.newClassID(c.getRuntime(ctx), &event_target_class_id);
-        _ = c.newClass(c.getRuntime(ctx), event_target_class_id, &def);
+        const rt = c.getRuntime(ctx);
+        if (event_target_class_id == 0 or !c.isRegisteredClass(rt, event_target_class_id)) {
+            event_target_class_id = 0;
+            var def = c.ClassDef{
+                .class_name = "EventTarget",
+                .finalizer = eventTargetFinalizer,
+                .gc_mark = eventTargetGcMark,
+            };
+            _ = c.newClassID(rt, &event_target_class_id);
+            _ = c.newClass(rt, event_target_class_id, &def);
+        }
 
         const proto = c.newObject(ctx);
         _ = c.definePropertyValueStr(ctx, proto, "addEventListener", c.newCFunction(ctx, addEventListener, "addEventListener", 3), c.PROP_C_W_E);

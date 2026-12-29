@@ -19,10 +19,9 @@ const SocketHandle = struct {
 };
 
 fn socketFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
-    _ = rt;
     if (c.getOpaque(val, udp_class_id)) |ptr| {
         const h: *SocketHandle = @ptrCast(@alignCast(ptr));
-        if (udp_native.isOwned(h.slot, h.gen)) udp_native.closeSock(h.slot, h.gen);
+        if (udp_native.isOwned(h.slot, h.gen)) udp_native.closeSockFromFinalizer(rt, h.slot, h.gen);
         gpa.destroy(h);
     }
 }
@@ -80,6 +79,7 @@ fn handleOf(ctx: ?*c.Context, this_val: c.Value) ?*SocketHandle {
 
 fn getPort(ctx: ?*c.Context, opts: c.Value, comptime required: bool, comptime dflt: u16) ?u16 {
     const v = c.getPropertyStr(ctx, opts, "port");
+    if (c.isException(v) != 0) return null;
     defer c.freeValue(ctx, v);
     if (c.isNumber(v) == 0) {
         if (required) return null;
@@ -97,6 +97,7 @@ fn getAddressCopy(
     out: *[256]u8,
 ) ?[]const u8 {
     const v = c.getPropertyStr(ctx, opts, "address");
+    if (c.isException(v) != 0) return null;
     defer c.freeValue(ctx, v);
     if (c.isString(v) == 0) return dflt;
     const cs = c.toCString(ctx, v) orelse return null;
@@ -137,16 +138,22 @@ fn sockBind(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
     }
     var abuf: [256]u8 = undefined;
     const dflt: ?[]const u8 = if (h.inet6) "::" else "0.0.0.0";
-    const addr_s = getAddressCopy(ctx, argv[0], dflt, &abuf) orelse
+    const addr_s = getAddressCopy(ctx, argv[0], dflt, &abuf) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "bind: invalid address", .{});
-    const port = getPort(ctx, argv[0], false, 0) orelse
+    };
+    const port = getPort(ctx, argv[0], false, 0) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "bind: invalid port", .{});
+    };
     const addr = std.Io.net.IpAddress.parse(addr_s, port) catch
         return throwErr(ctx, "bind: invalid address", .{});
 
+    // Re-validate handle after option getters in case JS closed/recycled it.
+    const h2 = handleOf(ctx, this_val) orelse return throwErr(ctx, "bind: socket is closed", .{});
     if (!allowNet(ctx, "udp.bind", addr_s, port)) return c.JS_EXCEPTION;
 
-    udp_native.bindSock(h.slot, addr) catch {
+    udp_native.bindSock(h2.slot, addr) catch {
         return throwErr(ctx, "bind: failed (address in use?)", .{});
     };
     return c.JS_UNDEFINED;
@@ -155,23 +162,28 @@ fn sockBind(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 // ── connect(2) ──────────────────────────────────────────────────
 
 fn sockConnect(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const h = handleOf(ctx, this_val) orelse return throwErr(ctx, "connect: socket is closed", .{});
+    _ = handleOf(ctx, this_val) orelse return throwErr(ctx, "connect: socket is closed", .{});
     if (argc < 1 or c.isObject(argv[0]) == 0) {
         _ = c.throwTypeError(ctx, "connect: options object required ({ address, port })");
         return c.JS_EXCEPTION;
     }
     var abuf: [256]u8 = undefined;
-    const addr_s = getAddressCopy(ctx, argv[0], null, &abuf) orelse
+    const addr_s = getAddressCopy(ctx, argv[0], null, &abuf) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "connect: address required", .{});
-    const port = getPort(ctx, argv[0], true, 0) orelse
+    };
+    const port = getPort(ctx, argv[0], true, 0) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "connect: port required", .{});
+    };
     const addr = std.Io.net.IpAddress.parse(addr_s, port) catch
         return throwErr(ctx, "connect: invalid address", .{});
 
+    const h2 = handleOf(ctx, this_val) orelse return throwErr(ctx, "connect: socket is closed", .{});
     if (!allowNet(ctx, "udp.connect", addr_s, port)) return c.JS_EXCEPTION;
     if (!allowOutboundIp(ctx, "udp.connect", addr_s, port, addr)) return c.JS_EXCEPTION;
 
-    udp_native.connectSock(h.slot, addr) catch |err| {
+    udp_native.connectSock(h2.slot, addr) catch |err| {
         return throwErr(ctx, "connect: {s}", .{@errorName(err)});
     };
     return c.JS_UNDEFINED;
@@ -180,23 +192,28 @@ fn sockConnect(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Val
 // ── sendto(2) ───────────────────────────────────────────────────
 
 fn sockSendto(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const h = handleOf(ctx, this_val) orelse return throwErr(ctx, "sendto: socket is closed", .{});
+    _ = handleOf(ctx, this_val) orelse return throwErr(ctx, "sendto: socket is closed", .{});
     if (argc < 2 or c.isObject(argv[1]) == 0) {
         _ = c.throwTypeError(ctx, "sendto: requires (data, { address, port })");
         return c.JS_EXCEPTION;
     }
     var abuf: [256]u8 = undefined;
-    const addr_s = getAddressCopy(ctx, argv[1], null, &abuf) orelse
+    const addr_s = getAddressCopy(ctx, argv[1], null, &abuf) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "sendto: address required", .{});
-    const port = getPort(ctx, argv[1], true, 0) orelse
+    };
+    const port = getPort(ctx, argv[1], true, 0) orelse {
+        if (c.hasException(ctx)) return c.JS_EXCEPTION;
         return throwErr(ctx, "sendto: port required", .{});
+    };
     const addr = std.Io.net.IpAddress.parse(addr_s, port) catch
         return throwErr(ctx, "sendto: invalid address", .{});
 
+    const h2 = handleOf(ctx, this_val) orelse return throwErr(ctx, "sendto: socket is closed", .{});
     if (!allowNet(ctx, "udp.sendto", addr_s, port)) return c.JS_EXCEPTION;
     if (!allowOutboundIp(ctx, "udp.sendto", addr_s, port, addr)) return c.JS_EXCEPTION;
 
-    return submitSendPromise(ctx, h.slot, argv[0], addr);
+    return submitSendPromise(ctx, h2.slot, argv[0], addr);
 }
 
 // ── send(2) — connected ─────────────────────────────────────────
