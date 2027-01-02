@@ -1397,4 +1397,135 @@ r.ping().then(
   check("permissions.revoke(net) blocks lazy Redis connect", revOut.includes('"redisBlocked":true'));
 }
 
+// ── v0.6.1 security regressions ──────────────────────────────────────────
+{
+  const dec = new TextDecoder();
+
+  // 1. CLI flag scanner must scan past `start` and `--ca <path>`
+  const s1 = child_process.spawn(process.argv[0], ["start", "--allow-bogus=1"]);
+  const st1 = await s1.wait();
+  const o1 = dec.decode(s1.stdout || new Uint8Array(0)) + dec.decode(s1.stderr || new Uint8Array(0));
+  check("ff start parses trailing permission flags", st1.code !== 0 && o1.includes("invalid permission flag"));
+
+  const s2 = child_process.spawn(process.argv[0], ["--allow-net", "--ca", "/nonexistent-ca.pem", "--deny-bogus=1", "-e", "1"]);
+  const st2 = await s2.wait();
+  const o2 = dec.decode(s2.stdout || new Uint8Array(0)) + dec.decode(s2.stderr || new Uint8Array(0));
+  check("CLI scanner skips --ca operand before later deny flags", st2.code !== 0 && o2.includes("invalid permission flag"));
+
+  // 2. ff sever rejects path traversal package names
+  const s3 = child_process.spawn(process.argv[0], ["sever", "../../__ff_should_not_exist__"]);
+  const st3 = await s3.wait();
+  const o3 = dec.decode(s3.stdout || new Uint8Array(0)) + dec.decode(s3.stderr || new Uint8Array(0));
+  check("ff sever rejects traversal package names", st3.code !== 0 && o3.includes("invalid package name"));
+
+  // 3. http.serve re-checks net permission after Proxy handler.length coercion
+  const s4 = child_process.spawn(process.argv[0], [
+    "--allow-net=127.0.0.1",
+    "-e",
+    `
+const h = new Proxy(function() { return new Response("ok"); }, {
+  get(t, p) {
+    if (p === "length") permissions.revoke({ name: "net" });
+    return Reflect.get(t, p);
+  }
+});
+try {
+  const srv = http.serve({ port: 0, hostname: "127.0.0.1" }, h);
+  srv.close();
+  console.log("LISTENED");
+} catch (e) {
+  console.log("DENIED:" + e.message);
+}
+`,
+  ]);
+  await s4.wait();
+  const o4 = dec.decode(s4.stdout || new Uint8Array(0)) + dec.decode(s4.stderr || new Uint8Array(0));
+  check("http.serve blocks listen after Proxy length revokes net", o4.includes("DENIED:"));
+
+  // 4. Connected TCP socket denies read/write after permissions.revoke(net)
+  let tcpSrv = null;
+  let tcpPort = 0;
+  for (const p of [39951, 39952, 39953]) {
+    try {
+      tcpSrv = http.serve({ port: p, hostname: "127.0.0.1" }, () => new Response("OK"));
+      tcpPort = p;
+      break;
+    } catch (_) {}
+  }
+  const s5 = child_process.spawn(process.argv[0], [
+    "--allow-net=127.0.0.1",
+    "-e",
+    `
+(async () => {
+  const sock = await tcp.connect("127.0.0.1", ${tcpPort});
+  permissions.revoke({ name: "net" });
+  let wBlocked = false, rBlocked = false;
+  try { await sock.write("GET / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n"); } catch (_) { wBlocked = true; }
+  try { await sock.read(); } catch (_) { rBlocked = true; }
+  sock.close();
+  console.log(JSON.stringify({ wBlocked, rBlocked }));
+})();
+`,
+  ]);
+  await s5.wait();
+  const o5 = dec.decode(s5.stdout || new Uint8Array(0)) + dec.decode(s5.stderr || new Uint8Array(0));
+  if (tcpSrv) tcpSrv.close();
+  check("connected TCP socket blocks I/O after net revoke", tcpPort !== 0 && o5.includes('"wBlocked":true') && o5.includes('"rBlocked":true'));
+
+  // 5. ffi.dlopen re-checks ffi permission after argv[0].toString() coercion
+  const s6 = child_process.spawn(process.argv[0], [
+    "--allow-ffi",
+    "-e",
+    `
+try {
+  ffi.dlopen({ toString() { permissions.revoke({ name: "ffi" }); return "libSystem.B.dylib"; } }, {});
+  console.log("LOADED");
+} catch (e) {
+  console.log("BLOCKED:" + e.message);
+}
+`,
+  ]);
+  await s6.wait();
+  const o6 = dec.decode(s6.stdout || new Uint8Array(0)) + dec.decode(s6.stderr || new Uint8Array(0));
+  check("ffi.dlopen blocks load after toString() revokes ffi", o6.includes("BLOCKED:"));
+
+  // 6. UDP recvfrom blocks after permissions.revoke(net)
+  const s7 = child_process.spawn(process.argv[0], [
+    "--allow-net=127.0.0.1",
+    "-e",
+    `
+(async () => {
+  const rx = udp.socket("inet");
+  const tx = udp.socket("inet");
+  rx.bind({ address: "127.0.0.1", port: 0 });
+  const port = rx.getsockname().port;
+  await tx.sendto(new Uint8Array([1, 2, 3]), { address: "127.0.0.1", port });
+  permissions.revoke({ name: "net" });
+  let recvBlocked = false;
+  try { await rx.recvfrom(new Uint8Array(16)); } catch (_) { recvBlocked = true; }
+  rx.close();
+  tx.close();
+  console.log("UDP_RECV_BLOCKED=" + recvBlocked);
+})();
+`,
+  ]);
+  await s7.wait();
+  const o7 = dec.decode(s7.stdout || new Uint8Array(0)) + dec.decode(s7.stderr || new Uint8Array(0));
+  check("UDP recvfrom blocks after permissions.revoke(net)", o7.includes("UDP_RECV_BLOCKED=true"));
+
+  // 7. Unbound UDP recvfrom enforces net scope against implicit 0.0.0.0/:: bind
+  const s8 = child_process.spawn(process.argv[0], [
+    "--allow-net=example.com",
+    "-e",
+    `
+const u = udp.socket("inet");
+try { u.recvfrom(new Uint8Array(8)); console.log("ALLOWED"); } catch (e) { console.log("DENIED:" + e.message); }
+u.close();
+`,
+  ]);
+  await s8.wait();
+  const o8 = dec.decode(s8.stdout || new Uint8Array(0)) + dec.decode(s8.stderr || new Uint8Array(0));
+  check("unbound UDP recvfrom rejected under unrelated --allow-net scope", o8.includes("DENIED:"));
+}
+
 done();
