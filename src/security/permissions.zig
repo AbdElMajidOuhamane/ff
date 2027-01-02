@@ -642,6 +642,9 @@ pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
         std.mem.eql(u8, arg, "--max-connections") or
         std.mem.eql(u8, arg, "--port") or
         std.mem.eql(u8, arg, "--embed") or
+        std.mem.eql(u8, arg, "--ca") or
+        std.mem.eql(u8, arg, "--cert") or
+        std.mem.eql(u8, arg, "--key") or
         std.mem.eql(u8, arg, "-o") or
         std.mem.eql(u8, arg, "--output") or
         std.mem.eql(u8, arg, "-e") or
@@ -650,6 +653,8 @@ pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
 
 fn isSubcommandToken(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "run") or
+        std.mem.eql(u8, arg, "start") or
+        std.mem.eql(u8, arg, "sever") or
         std.mem.eql(u8, arg, "compile") or
         std.mem.eql(u8, arg, "test") or
         std.mem.eql(u8, arg, "imprint") or
@@ -1638,4 +1643,10 @@ test "Config.isAllowed and Config.revoke across all categories" {
     const eval_cfg = try Config.parse(arena.allocator(), &.{ "-e", "--allow-all" });
     try std.testing.expectEqual(Decision.denied, eval_cfg.checkNet("example.com", 80));
     try std.testing.expect(!eval_cfg.isAllowed(.read));
+
+    // start, sever, --ca, --cert, --key must not terminate flag scanning early
+    try std.testing.expectEqual(@as(usize, 5), runtimeArgsEnd(&.{ "ff", "--allow-all", "start", "--deny-read=/etc", "--deny-private-net" }));
+    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "sever", "--deny-write=/tmp", "pkg" }));
+    try std.testing.expectEqual(@as(usize, 5), runtimeArgsEnd(&.{ "ff", "--allow-net", "--ca", "/tmp/ca.pem", "--deny-net=127.0.0.1", "app.js" }));
+    try std.testing.expectEqual(@as(usize, 7), runtimeArgsEnd(&.{ "ff", "--cert", "c.pem", "--key", "k.pem", "start", "--deny-read=/etc" }));
 }

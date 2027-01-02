@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cli = @import("../util/cli.zig");
+const permissions = @import("../security/permissions.zig");
 
 // ff --watch <file|start> — supervisor process.
 //
@@ -63,6 +64,49 @@ pub fn run(io: std.Io, exe: []const u8, mode: Mode, target: []const u8, forward:
     }
 }
 
+/// Split `forward` into runtime flags (placed before `disp`) and script args
+/// (placed after `disp`), keeping flag+value pairs together and everything
+/// after `--` as script args.
+pub fn buildChildArgv(
+    allocator: std.mem.Allocator,
+    exe: []const u8,
+    disp: []const u8,
+    forward: []const []const u8,
+) !std.ArrayList([]const u8) {
+    var rt_flags: std.ArrayList([]const u8) = .empty;
+    defer rt_flags.deinit(allocator);
+    var script_args: std.ArrayList([]const u8) = .empty;
+    defer script_args.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < forward.len) : (i += 1) {
+        const a = forward[i];
+        if (std.mem.eql(u8, a, "--")) {
+            try script_args.appendSlice(allocator, forward[i..]);
+            break;
+        }
+        if (permissions.isPermissionFlag(a)) {
+            try rt_flags.append(allocator, a);
+        } else if (std.mem.eql(u8, a, "--ca")) {
+            try rt_flags.append(allocator, a);
+            if (i + 1 < forward.len) {
+                i += 1;
+                try rt_flags.append(allocator, forward[i]);
+            }
+        } else {
+            try script_args.append(allocator, a);
+        }
+    }
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+    try argv.append(allocator, exe);
+    try argv.appendSlice(allocator, rt_flags.items);
+    try argv.append(allocator, disp);
+    try argv.appendSlice(allocator, script_args.items);
+    return argv;
+}
+
 fn supervise(io: std.Io, exe: []const u8, mode: Mode, target: []const u8, forward: []const []const u8) !void {
     const allocator = std.heap.page_allocator;
 
@@ -80,12 +124,9 @@ fn supervise(io: std.Io, exe: []const u8, mode: Mode, target: []const u8, forwar
     };
     const disp: []const u8 = if (mode == .start) "start" else entry;
 
-    // Child argv, built once: [exe, entry, ...forward]
-    var argv: std.ArrayList([]const u8) = .empty;
+    // Child argv, built once: [exe, ...rt_flags, disp, ...script_args].
+    var argv = try buildChildArgv(allocator, exe, disp, forward);
     defer argv.deinit(allocator);
-    try argv.append(allocator, exe);
-    try argv.append(allocator, disp);
-    try argv.appendSlice(allocator, forward);
 
     var prev = try snapshot(io, dir, allocator);
     defer freeList(allocator, &prev);
@@ -251,4 +292,41 @@ fn resolveMain(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
 fn freeList(allocator: std.mem.Allocator, list: *std.ArrayList(Snap)) void {
     for (list.items) |s| allocator.free(s.path);
     list.deinit(allocator);
+}
+
+test "buildChildArgv separates runtime flags from script args" {
+    const a = std.testing.allocator;
+    {
+        var argv = try buildChildArgv(a, "ff", "main.js", &.{"foo"});
+        defer argv.deinit(a);
+        try std.testing.expectEqual(@as(usize, 3), argv.items.len);
+        try std.testing.expectEqualStrings("main.js", argv.items[1]);
+        try std.testing.expectEqualStrings("foo", argv.items[2]);
+    }
+    {
+        var argv = try buildChildArgv(a, "ff", "main.js", &.{ "--ca", "ca.pem", "--allow-net", "foo" });
+        defer argv.deinit(a);
+        try std.testing.expectEqual(@as(usize, 6), argv.items.len);
+        try std.testing.expectEqualStrings("--ca", argv.items[1]);
+        try std.testing.expectEqualStrings("ca.pem", argv.items[2]);
+        try std.testing.expectEqualStrings("--allow-net", argv.items[3]);
+        try std.testing.expectEqualStrings("main.js", argv.items[4]);
+        try std.testing.expectEqualStrings("foo", argv.items[5]);
+    }
+    {
+        var argv = try buildChildArgv(a, "ff", "main.js", &.{ "--", "--allow-all" });
+        defer argv.deinit(a);
+        try std.testing.expectEqual(@as(usize, 4), argv.items.len);
+        try std.testing.expectEqualStrings("main.js", argv.items[1]);
+        try std.testing.expectEqualStrings("--", argv.items[2]);
+        try std.testing.expectEqualStrings("--allow-all", argv.items[3]);
+    }
+    {
+        var argv = try buildChildArgv(a, "ff", "main.js", &.{ "-e", "console.log(1)" });
+        defer argv.deinit(a);
+        try std.testing.expectEqual(@as(usize, 4), argv.items.len);
+        try std.testing.expectEqualStrings("main.js", argv.items[1]);
+        try std.testing.expectEqualStrings("-e", argv.items[2]);
+        try std.testing.expectEqualStrings("console.log(1)", argv.items[3]);
+    }
 }
