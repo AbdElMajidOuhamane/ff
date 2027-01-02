@@ -22,7 +22,7 @@ Scopes come in two forms:
 
 | Scope | Matches |
 |---|---|
-| `--allow-run=git` (bare name) | Any invocation whose **basename** is `git` — `git`, `/usr/bin/git`, `/tmp/x/git` |
+| `--allow-run=git` (bare name) | Invocations with basename `git` resolved via `PATH` or inside trusted system bin directories (`/bin`, `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`) |
 | `--allow-run=/usr/bin/git` (contains `/`) | Only that canonical path, or paths beneath it when it names a directory |
 | `--allow-run=/bin` | Any executable under `/bin` |
 
@@ -32,9 +32,11 @@ ff tool.js --allow-run=/usr/bin/git,/opt/tools
 ```
 
 - Matching is exact and case-sensitive. There are no globs.
-- A bare-name scope ignores the path entirely: `--allow-run=git` also permits
-  `/tmp/evil/git`. If you need path confinement, use an absolute scope **and**
-  invoke the program by path.
+- A bare-name scope matches only bare commands resolved via `PATH` or explicit
+  paths inside trusted system bin directories (`/bin`, `/usr/bin`,
+  `/usr/local/bin`, `/opt/homebrew/bin`); `./git` and `/tmp/evil/git` are
+  denied. Use an absolute scope if you need to allow a specific binary outside
+  those directories.
 - An absolute scope only matches an explicit path. `spawn("git", ...)` never
   matches `--allow-run=/usr/bin/git`; use `spawn("/usr/bin/git", ...)` (or a
   bare-name scope).
