@@ -1832,6 +1832,9 @@ fn dlopenCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
     const path_c = strOf(ctx, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, path_c);
 
+    // Re-check FFI permission after argv[0].toString() coercion in case it revoked ffi.
+    if (!requireFfi(ctx, "ffi.dlopen")) return c.JS_EXCEPTION;
+
     const handle = dlopen(std.mem.span(path_c).ptr, RTLD_NOW) orelse {
         const err = dlerror();
         const msg: [*:0]const u8 = err orelse "unknown error";

@@ -277,6 +277,10 @@ fn serveCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) c
         return c.JS_EXCEPTION;
     }
 
+    // Re-check listen permission after all JS getters/coercions (handler.length,
+    // handler.toString(), tls option getters) in case permissions were revoked.
+    if (!allowListen(ctx, hostname, port) and !allowListen(ctx, canon_host, port)) return c.JS_EXCEPTION;
+
     const loop_ptr = engine.getEventLoop() orelse {
         throwTypeError(ctx, "no event loop");
         return c.JS_EXCEPTION;

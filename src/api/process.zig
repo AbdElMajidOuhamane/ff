@@ -272,11 +272,6 @@ fn processKillCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
         return c.JS_EXCEPTION;
     }
     const target_pid: std.posix.pid_t = @intCast(pid_i64);
-    if (target_pid != std.c.getpid()) {
-        if (perm.global().checkRun("kill") == .denied) {
-            return deny.throw(ctx, "process.kill", .run, "kill");
-        }
-    }
     var sig: std.posix.SIG = .TERM;
     if (argc >= 2 and c.isUndefined(argv[1]) == 0) {
         if (c.isString(argv[1]) != 0) {
@@ -290,8 +285,17 @@ fn processKillCallback(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Va
             sig = sig_codes[idx];
         } else {
             var sig_num: i32 = 15;
-            _ = c.toInt32(ctx, &sig_num, argv[1]);
+            if (c.toInt32(ctx, &sig_num, argv[1]) != 0) return c.JS_EXCEPTION;
+            if (sig_num < 0 or sig_num > 64) {
+                _ = c.throwRangeError(ctx, "process.kill: invalid signal number");
+                return c.JS_EXCEPTION;
+            }
             sig = @fromBackingInt(@intCast(sig_num));
+        }
+    }
+    if (target_pid != std.c.getpid()) {
+        if (perm.global().checkRun("kill") == .denied) {
+            return deny.throw(ctx, "process.kill", .run, "kill");
         }
     }
     std.posix.kill(target_pid, sig) catch {
