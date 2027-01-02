@@ -522,10 +522,13 @@ fn portPostMessage(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
     defer {
         for (ab_list[0..ab_count]) |ab| c.freeValue(ctx, ab);
     }
-    var port_slots: [MAX_TRANSFERS]u16 = undefined;
+    var port_refs: [MAX_TRANSFERS]struct { slot: u16, gen: u32 } = undefined;
     var port_count: usize = 0;
     var seen_vals: [MAX_TRANSFERS]c.Value = undefined;
     var seen_count: usize = 0;
+    defer {
+        for (seen_vals[0..seen_count]) |sv| c.freeValue(ctx, sv);
+    }
 
     if (c.isUndefined(transfer_arr) == 0) {
         const len_v = c.getPropertyStr(ctx, transfer_arr, "length");
@@ -548,7 +551,9 @@ fn portPostMessage(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
                     return throwDataCloneError(ctx, "Duplicate value in transfer list");
                 }
             }
-            seen_vals[seen_count] = item;
+            // Retain each seen object so GC cannot finalize/recycle pointers or port slots
+            // while subsequent transfer-list getters run.
+            seen_vals[seen_count] = c.dupValue(ctx, item);
             seen_count += 1;
 
             if (c.getOpaque2(ctx, item, port_class_id)) |pptr| {
@@ -562,7 +567,7 @@ fn portPostMessage(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
                 if (port_has_peer[idx] and h.slot == port_peer_slot[idx] and h.gen == port_peer_gen[idx]) {
                     return throwDataCloneError(ctx, "Cannot transfer entangled target MessagePort");
                 }
-                port_slots[port_count] = h.slot;
+                port_refs[port_count] = .{ .slot = h.slot, .gen = h.gen };
                 port_count += 1;
             } else {
                 var ab_len: usize = 0;
@@ -582,30 +587,54 @@ fn portPostMessage(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
     };
     defer view.deinit();
 
+    // Re-validate sender and every transferred port after all JS getters/serialization.
+    const cur_idx = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "Illegal invocation");
+    for (port_refs[0..port_count]) |pref| {
+        if (!isLivePort(pref.slot, pref.gen) or port_state[pref.slot] != .open) {
+            return throwDataCloneError(ctx, "Cannot transfer closed or detached MessagePort");
+        }
+        if (pref.slot == cur_idx) {
+            return throwDataCloneError(ctx, "Cannot transfer a MessagePort to itself");
+        }
+        if (port_has_peer[cur_idx] and pref.slot == port_peer_slot[cur_idx] and pref.gen == port_peer_gen[cur_idx]) {
+            return throwDataCloneError(ctx, "Cannot transfer entangled target MessagePort");
+        }
+    }
+
     // Detach transferred ArrayBuffers on sender side.
     for (ab_list[0..ab_count]) |ab| {
         c.detachArrayBuffer(ctx, ab);
     }
 
     // If sender is closed or disentangled, drop message cleanly.
-    if (port_state[idx] != .open or !port_has_peer[idx]) return c.JS_UNDEFINED;
-    const dst = port_peer_slot[idx];
-    const dst_gen = port_peer_gen[idx];
+    if (port_state[cur_idx] != .open or !port_has_peer[cur_idx]) return c.JS_UNDEFINED;
+    const dst = port_peer_slot[cur_idx];
+    const dst_gen = port_peer_gen[cur_idx];
     if (!isLivePort(dst, dst_gen) or port_state[dst] != .open) return c.JS_UNDEFINED;
     if (port_q_len[dst] >= MAX_PORT_QUEUE) return c.JS_UNDEFINED;
 
-    const payload_copy = gpa.dupe(u8, view.slice()) catch return c.throwOutOfMemory(ctx);
-    errdefer gpa.free(payload_copy);
+    if (port_count > port_free_count) {
+        return c.throwRangeError(ctx, "MessagePort pool exhausted");
+    }
 
+    const payload_copy = gpa.dupe(u8, view.slice()) catch return c.throwOutOfMemory(ctx);
+    var committed = false;
     var new_ports: []u16 = &.{};
     var new_gens: []u32 = &.{};
+    defer if (!committed) {
+        gpa.free(payload_copy);
+        if (new_ports.len > 0) gpa.free(new_ports);
+        if (new_gens.len > 0) gpa.free(new_gens);
+    };
+
     if (port_count > 0) {
         new_ports = gpa.alloc(u16, port_count) catch return c.throwOutOfMemory(ctx);
-        errdefer gpa.free(new_ports);
         new_gens = gpa.alloc(u32, port_count) catch return c.throwOutOfMemory(ctx);
-        errdefer gpa.free(new_gens);
 
-        for (port_slots[0..port_count], 0..) |orig, pi| {
+        for (port_refs[0..port_count], 0..) |pref, pi| {
+            const orig = pref.slot;
+            assert(isLivePort(orig, pref.gen));
+            assert(port_state[orig] == .open);
             const np = allocPortSlot() orelse return c.throwRangeError(ctx, "MessagePort pool exhausted");
             // Move peer link and queued messages from orig -> np.
             if (port_has_peer[orig]) {
@@ -647,9 +676,10 @@ fn portPostMessage(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c
         .port_gens = new_gens,
     };
     port_q_len[dst] += 1;
+    committed = true;
 
-    if (port_started[dst] and c.isUndefined(port_peer_js[idx]) == 0) {
-        scheduleDrain(ctx, dst, port_peer_js[idx]);
+    if (port_started[dst] and c.isUndefined(port_peer_js[cur_idx]) == 0) {
+        scheduleDrain(ctx, dst, port_peer_js[cur_idx]);
     }
     return c.JS_UNDEFINED;
 }
@@ -970,6 +1000,84 @@ test "message_channel: error paths, event listeners, handlers, and queue limits"
         const g = c.getGlobalObject(ctx);
         defer c.freeValue(ctx, g);
         const rv = c.getPropertyStr(ctx, g, "__mc_edge");
+        defer c.freeValue(ctx, rv);
+        const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
+        defer c.freeCString(ctx, cs);
+        try std.testing.expectEqualStrings("ok", std.mem.span(cs));
+        c.runGC(rt);
+    }
+    try std.testing.expectEqual(MAX_PORTS, port_free_count);
+}
+
+test "message_channel: reentrant transfer-list getter cannot hijack or close stale slot" {
+    {
+        const rt = c.newRuntime() orelse return error.OutOfMemory;
+        defer c.freeRuntime(rt);
+        const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+        defer c.freeContext(ctx);
+        web_events.setup(ctx);
+        setup(ctx);
+
+        const js =
+            \\globalThis.__mc_reent = "pending";
+            \\(async () => {
+            \\  // Reentrant getter closing an already-listed port must fail with DataCloneError
+            \\  const c = new MessageChannel();
+            \\  const p = new MessageChannel();
+            \\  let victim = p.port1;
+            \\  const list = [victim];
+            \\  Object.defineProperty(list, 1, {
+            \\    get() {
+            \\      victim.close();
+            \\      return new ArrayBuffer(4);
+            \\    }
+            \\  });
+            \\  let closedErr = false;
+            \\  try { c.port1.postMessage("x", list); } catch (e) { closedErr = e.name === "DataCloneError"; }
+            \\  if (!closedErr) return "closed-not-rejected";
+            \\
+            \\  // Transfer-list getter creating a new MessageChannel must keep new channel isolated
+            \\  const p2 = new MessageChannel();
+            \\  let z = null;
+            \\  let got = null;
+            \\  const list2 = [p2.port1];
+            \\  Object.defineProperty(list2, 1, {
+            \\    get() {
+            \\      z = new MessageChannel();
+            \\      return new ArrayBuffer(4);
+            \\    }
+            \\  });
+            \\  const d1 = new Promise(r => { z_res = r; });
+            \\  const d2 = new Promise(r => { c.port2.onmessage = (ev) => { got = ev.ports[0]; r(); }; });
+            \\  c.port1.postMessage("ok", list2);
+            \\  await d2;
+            \\  let zGot = null;
+            \\  const dz = new Promise(r => { z.port2.onmessage = (ev) => { zGot = ev.data; r(); }; });
+            \\  z.port1.postMessage("z-ok");
+            \\  await dz;
+            \\  if (zGot !== "z-ok") return "z-hijacked:" + zGot;
+            \\  let p2Got = null;
+            \\  const dp2 = new Promise(r => { p2.port2.onmessage = (ev) => { p2Got = ev.data; r(); }; });
+            \\  got.postMessage("p2-ok");
+            \\  await dp2;
+            \\  if (p2Got !== "p2-ok") return "p2-broken:" + p2Got;
+            \\  delete globalThis.z_res;
+            \\
+            \\  c.port1.close(); c.port2.close();
+            \\  p.port2.close();
+            \\  p2.port2.close(); got.close();
+            \\  z.port1.close(); z.port2.close();
+            \\  return "ok";
+            \\})().then(v => { globalThis.__mc_reent = v; }, e => { globalThis.__mc_reent = "ERR:" + e; });
+        ;
+        const res = c.eval(ctx, js.ptr, js.len, "<mc_reent>", c.EVAL_TYPE_GLOBAL);
+        defer c.freeValue(ctx, res);
+        var pctx: ?*c.Context = null;
+        while (c.executePendingJob(rt, &pctx) > 0) {}
+
+        const g = c.getGlobalObject(ctx);
+        defer c.freeValue(ctx, g);
+        const rv = c.getPropertyStr(ctx, g, "__mc_reent");
         defer c.freeValue(ctx, rv);
         const cs = c.toCString(ctx, rv) orelse return error.TestUnexpectedResult;
         defer c.freeCString(ctx, cs);
