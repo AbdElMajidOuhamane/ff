@@ -218,6 +218,27 @@ fn sockSendto(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
 
 // ── send(2) — connected ─────────────────────────────────────────
 
+fn checkPeerNet(ctx: ?*c.Context, op: []const u8, dest: std.Io.net.IpAddress) bool {
+    var addr_buf: [64]u8 = undefined;
+    const addr_s = switch (dest) {
+        .ip4 => |a| std.fmt.bufPrint(&addr_buf, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }) catch "",
+        .ip6 => |a| std.fmt.bufPrint(&addr_buf, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
+            @as(u16, a.bytes[0]) << 8 | a.bytes[1],
+            @as(u16, a.bytes[2]) << 8 | a.bytes[3],
+            @as(u16, a.bytes[4]) << 8 | a.bytes[5],
+            @as(u16, a.bytes[6]) << 8 | a.bytes[7],
+            @as(u16, a.bytes[8]) << 8 | a.bytes[9],
+            @as(u16, a.bytes[10]) << 8 | a.bytes[11],
+            @as(u16, a.bytes[12]) << 8 | a.bytes[13],
+            @as(u16, a.bytes[14]) << 8 | a.bytes[15],
+        }) catch "",
+    };
+    const port = dest.getPort();
+    if (!allowNet(ctx, op, addr_s, port)) return false;
+    if (!allowOutboundIp(ctx, op, addr_s, port, dest)) return false;
+    return true;
+}
+
 fn sockSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const h = handleOf(ctx, this_val) orelse return throwErr(ctx, "send: socket is closed", .{});
     if (argc < 1) {
@@ -226,7 +247,7 @@ fn sockSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
     }
     const dest = udp_native.peerOf(h.slot) orelse
         return throwErr(ctx, "send: socket is not connected", .{});
-    // The destination was authorized at connect() time; send() inherits it.
+    if (!checkPeerNet(ctx, "udp.send", dest)) return c.JS_EXCEPTION;
     return submitSendPromise(ctx, h.slot, argv[0], dest);
 }
 
@@ -251,6 +272,15 @@ fn submitSendPromise(
 
 fn sockRecvfrom(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const h = handleOf(ctx, this_val) orelse return throwErr(ctx, "recvfrom: socket is closed", .{});
+    if (!perm.global().isAllowed(.net)) {
+        return deny.throw(ctx, "udp.recvfrom", .net, "recvfrom");
+    }
+    const sa = udp_native.localAddr(h.slot) catch {
+        return deny.throw(ctx, "udp.recvfrom", .net, "recvfrom");
+    };
+    if (!allowNet(ctx, "udp.recvfrom", sa.text(), sa.port)) {
+        return c.JS_EXCEPTION;
+    }
     if (argc < 1) {
         _ = c.throwTypeError(ctx, "recvfrom: requires a buffer (Uint8Array or ArrayBuffer)");
         return c.JS_EXCEPTION;
@@ -260,8 +290,9 @@ fn sockRecvfrom(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
 
 fn sockRecv(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const h = handleOf(ctx, this_val) orelse return throwErr(ctx, "recv: socket is closed", .{});
-    if (udp_native.peerOf(h.slot) == null)
+    const dest = udp_native.peerOf(h.slot) orelse
         return throwErr(ctx, "recv: socket is not connected", .{});
+    if (!checkPeerNet(ctx, "udp.recv", dest)) return c.JS_EXCEPTION;
     if (argc < 1) {
         _ = c.throwTypeError(ctx, "recv: requires a buffer (Uint8Array or ArrayBuffer)");
         return c.JS_EXCEPTION;

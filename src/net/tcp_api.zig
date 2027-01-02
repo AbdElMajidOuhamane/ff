@@ -50,6 +50,7 @@ var tls_sock_objs: [MAX_TCP]?c.Value = @splat(null);
 var tls_pending_write_len: [MAX_TCP]usize = @splat(0);
 var tls_host_bufs: [MAX_TCP][256]u8 = undefined;
 var tls_host_lens: [MAX_TCP]usize = @splat(0);
+var peer_ports: [MAX_TCP]u16 = @splat(0);
 var tls_read_armed: [MAX_TCP]bool = @splat(false);
 var tls_write_armed: [MAX_TCP]bool = @splat(false);
 
@@ -509,6 +510,10 @@ fn socketReadCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     _ = argv;
     const slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
     if (states[slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
+    const peer_host = tls_host_bufs[slot][0..tls_host_lens[slot]];
+    if (perm.global().checkNet(peer_host, peer_ports[slot]) == .denied) {
+        return deny.throw(ctx, "tcp.read", .net, peer_host);
+    }
 
     // Fix 3: Reject concurrent read to avoid dropping previous promises
     if (read_resolves[slot] != null or tls_handshaking[slot]) {
@@ -558,9 +563,13 @@ fn socketWriteCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
     }
 
     // Re-validate handle and state after argument coercion in case toString()
-    // closed or recycled this socket slot.
+    // closed or recycled this socket slot or revoked net permission.
     const slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
     if (states[slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
+    const peer_host = tls_host_bufs[slot][0..tls_host_lens[slot]];
+    if (perm.global().checkNet(peer_host, peer_ports[slot]) == .denied) {
+        return deny.throw(ctx, "tcp.write", .net, peer_host);
+    }
     if (write_resolves[slot] != null or tls_handshaking[slot]) return c.throwTypeError(ctx, "concurrent write or TLS handshake already in progress");
     const loop_ptr = engine.getEventLoop() orelse return c.throwTypeError(ctx, "no event loop");
 
@@ -839,6 +848,10 @@ fn socketStartTlsCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv
 
     const slot = liveSlot(ctx, this_val) orelse return c.throwTypeError(ctx, "socket not connected or invalid");
     if (states[slot] != .connected) return c.throwTypeError(ctx, "socket not connected");
+    const peer_host = tls_host_bufs[slot][0..tls_host_lens[slot]];
+    if (perm.global().checkNet(peer_host, peer_ports[slot]) == .denied) {
+        return deny.throw(ctx, "socket.startTls", .net, peer_host);
+    }
     if (tls_states[slot] != null or tls_handshaking[slot]) return c.throwTypeError(ctx, "TLS already enabled on socket");
     if (read_resolves[slot] != null or write_resolves[slot] != null) {
         return c.throwTypeError(ctx, "cannot startTls while read/write is pending");
@@ -962,6 +975,7 @@ fn tcpConnectCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
     const copy_len = @min(host.len, tls_host_bufs[slot].len);
     @memcpy(tls_host_bufs[slot][0..copy_len], host[0..copy_len]);
     tls_host_lens[slot] = copy_len;
+    peer_ports[slot] = port;
     slot_ctx[slot] = ctx;
     slot_ud[slot] = .{ .slot = @intCast(slot), .gen = gens[slot] };
 
