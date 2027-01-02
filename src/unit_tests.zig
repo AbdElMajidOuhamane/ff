@@ -16,6 +16,14 @@ test {
 }
 
 test {
+    _ = @import("commands/sever.zig");
+}
+
+test {
+    _ = @import("commands/watch.zig");
+}
+
+test {
     _ = @import("net/http_native.zig");
 }
 

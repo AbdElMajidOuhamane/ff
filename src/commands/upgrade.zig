@@ -101,7 +101,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     const url = try std.fmt.allocPrint(allocator, "https://api.github.com/repos/{s}/releases/latest", .{REPO});
     defer allocator.free(url);
     const out = std.process.run(allocator, io, .{
-        .argv = &.{ "curl", "-fsSL", url },
+        .argv = &.{ "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--", url },
     }) catch fail("curl failed (is curl installed?)", .{});
     defer allocator.free(out.stdout);
     defer allocator.free(out.stderr);
@@ -189,7 +189,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     defer allocator.free(sums_path);
 
     var dl = std.process.spawn(io, .{
-        .argv = &.{ "curl", "-fSL", "-o", tmp_path, dl_url },
+        .argv = &.{ "curl", "-fSL", "--proto", "=https", "--proto-redir", "=https", "-o", tmp_path, "--", dl_url },
         .stdin = .ignore,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -208,7 +208,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     // transit, not publisher identity — signatures would be the next step.
     {
         var sums_dl = std.process.spawn(io, .{
-            .argv = &.{ "curl", "-fSL", "-o", sums_path, sums_url },
+            .argv = &.{ "curl", "-fSL", "--proto", "=https", "--proto-redir", "=https", "-o", sums_path, "--", sums_url },
             .stdin = .ignore,
             .stdout = .inherit,
             .stderr = .inherit,
@@ -239,7 +239,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         defer allocator.free(sig_path);
 
         var sig_dl = std.process.spawn(io, .{
-            .argv = &.{ "curl", "-fSL", "-o", sig_path, sig_url },
+            .argv = &.{ "curl", "-fSL", "--proto", "=https", "--proto-redir", "=https", "-o", sig_path, "--", sig_url },
             .stdin = .ignore,
             .stdout = .inherit,
             .stderr = .inherit,
