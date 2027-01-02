@@ -4,6 +4,167 @@ const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
 const semver = @import("semver.zig");
 const safe_open = @import("../security/safe_open.zig");
+const compression = @import("../api/compression.zig");
+
+const MAX_TAR_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn isSafeCurlUrl(url: []const u8) bool {
+    if (!std.mem.startsWith(u8, url, "https://")) return false;
+    if (url.len <= "https://".len) return false;
+    for (url) |ch| {
+        if (ch == 0 or ch <= 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+fn isSafeTarPath(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    if (raw[0] == '/' or raw[0] == '\\') return false;
+    for (raw) |ch| {
+        if (ch == 0 or ch == '\\') return false;
+    }
+    var it = std.mem.splitScalar(u8, raw, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn parseTarOctal(field: []const u8) ?u64 {
+    const s = std.mem.trim(u8, field, " \x00");
+    if (s.len == 0) return 0;
+    var val: u64 = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '7') return null;
+        val = std.math.mul(u64, val, 8) catch return null;
+        val = std.math.add(u64, val, ch - '0') catch return null;
+    }
+    return val;
+}
+
+fn tarFieldStr(field: []const u8) []const u8 {
+    const nul = std.mem.indexOfScalar(u8, field, 0) orelse field.len;
+    return field[0..nul];
+}
+
+fn validatePaxPayload(payload: []const u8, override_size: *?u64) bool {
+    var off: usize = 0;
+    while (off < payload.len) {
+        const sp = std.mem.indexOfScalarPos(u8, payload, off, ' ') orelse return false;
+        const len_str = payload[off..sp];
+        if (len_str.len == 0) return false;
+        var rec_len: usize = 0;
+        for (len_str) |ch| {
+            if (ch < '0' or ch > '9') return false;
+            rec_len = std.math.mul(usize, rec_len, 10) catch return false;
+            rec_len = std.math.add(usize, rec_len, ch - '0') catch return false;
+        }
+        if (rec_len < 5) return false;
+        const end = std.math.add(usize, off, rec_len) catch return false;
+        if (end > payload.len) return false;
+        const rec = payload[off..end];
+        if (rec[rec.len - 1] != '\n') return false;
+        const body = payload[sp + 1 .. end - 1];
+        const eq = std.mem.indexOfScalar(u8, body, '=') orelse return false;
+        const key = body[0..eq];
+        const val = body[eq + 1 ..];
+        if (std.mem.eql(u8, key, "path") or std.mem.eql(u8, key, "GNU.sparse.name")) {
+            if (!isSafeTarPath(val)) return false;
+        } else if (std.mem.eql(u8, key, "linkpath")) {
+            return false;
+        } else if (std.mem.eql(u8, key, "size")) {
+            if (val.len == 0) return false;
+            var sz: u64 = 0;
+            for (val) |ch| {
+                if (ch < '0' or ch > '9') return false;
+                sz = std.math.mul(u64, sz, 10) catch return false;
+                sz = std.math.add(u64, sz, ch - '0') catch return false;
+            }
+            override_size.* = sz;
+        }
+        off = end;
+    }
+    return true;
+}
+
+/// Validate every POSIX ustar header in an uncompressed tar stream: reject
+/// symlinks, hardlinks, device nodes, FIFOs, absolute paths, backslashes, `..`,
+/// and unsafe PAX/GNU extended header overrides.
+pub fn validateTarBytes(tar_bytes: []const u8) bool {
+    var off: usize = 0;
+    var entries: usize = 0;
+    var pax_size_override: ?u64 = null;
+    const MAX_ENTRIES: usize = 100_000;
+    while (off + 512 <= tar_bytes.len) {
+        const hdr = tar_bytes[off .. off + 512];
+        var all_zero = true;
+        for (hdr) |b| {
+            if (b != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) return true;
+        entries += 1;
+        if (entries > MAX_ENTRIES) return false;
+
+        const name = tarFieldStr(hdr[0..100]);
+        const prefix = tarFieldStr(hdr[345..500]);
+        const typeflag = hdr[156];
+        const size = parseTarOctal(hdr[124..136]) orelse return false;
+
+        // Reject symlinks ('2'), hardlinks ('1'), char/block devs ('3','4'), FIFOs ('6').
+        if (typeflag == '1' or typeflag == '2' or typeflag == '3' or typeflag == '4' or typeflag == '6') {
+            return false;
+        }
+        if (typeflag != 0 and typeflag != '0' and typeflag != '5' and typeflag != 'g' and typeflag != 'x' and typeflag != 'L' and typeflag != 'K') {
+            return false;
+        }
+        if (prefix.len > 0 and !isSafeTarPath(prefix)) return false;
+        if (name.len > 0 and !isSafeTarPath(name)) return false;
+
+        const effective_size: u64 = if (typeflag == 'x' or typeflag == 'g' or typeflag == 'L' or typeflag == 'K')
+            size
+        else blk: {
+            const es = pax_size_override orelse size;
+            pax_size_override = null;
+            break :blk es;
+        };
+
+        if (typeflag == 'x' or typeflag == 'g') {
+            if (off + 512 + effective_size > tar_bytes.len) return false;
+            var rec_size: ?u64 = null;
+            const payload = tar_bytes[off + 512 .. off + 512 + @as(usize, @intCast(effective_size))];
+            if (!validatePaxPayload(payload, &rec_size)) return false;
+            if (typeflag == 'g' and rec_size != null) return false;
+            if (typeflag == 'x' and rec_size != null) pax_size_override = rec_size;
+        } else if (typeflag == 'L' or typeflag == 'K') {
+            if (typeflag == 'K') return false;
+            if (effective_size == 0 or effective_size > 4096) return false;
+            if (off + 512 + effective_size > tar_bytes.len) return false;
+            const long_name = tarFieldStr(tar_bytes[off + 512 .. off + 512 + @as(usize, @intCast(effective_size))]);
+            if (!isSafeTarPath(long_name)) return false;
+        }
+
+        const rem: u64 = @intCast(tar_bytes.len - (off + 512));
+        if (effective_size > rem) return false;
+        const padded = std.math.add(u64, effective_size, 511) catch return false;
+        const blocks = padded / 512;
+        const advance = std.math.mul(u64, blocks, 512) catch return false;
+        const next = std.math.add(u64, @as(u64, off) + 512, advance) catch return false;
+        if (next > tar_bytes.len) return false;
+        off = @intCast(next);
+    }
+    return true;
+}
+
+pub fn validateTarGzBytes(alloc: Alloc, gz_bytes: []const u8) !void {
+    const tar_bytes = compression.decompressBytesLimited(alloc, .gzip, gz_bytes, MAX_TAR_DECOMPRESSED_BYTES) catch {
+        return error.InvalidArchive;
+    };
+    defer alloc.free(tar_bytes);
+    if (!validateTarBytes(tar_bytes)) return error.UnsafeArchive;
+}
 
 // ff imprint [pkg[@ver] ...] — direct pins in ff.json, full transitive tree
 // in node_modules/, exact snapshot in ff.lock v2.
@@ -284,7 +445,10 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
         const stage_path = try std.fmt.allocPrint(gpa, "{s}/stage", .{work_root});
         own_stage = stage_path;
 
-        try runCmd(io, &.{ "curl", "-fsSL", "-o", tmp, tarball });
+        if (!isSafeCurlUrl(tarball)) {
+            cli.failWithHint("refusing unsafe tarball URL '{s}'", .{tarball}, "only https:// URLs without control characters are allowed", .{});
+        }
+        try runCmd(io, &.{ "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", tmp, "--", tarball });
         defer dir.deleteFile(io, tmp) catch {};
 
         const data = dir.readFileAlloc(io, tmp, gpa, .limited(128 * 1024 * 1024)) catch |err| {
@@ -292,6 +456,9 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
         };
         defer gpa.free(data);
         verifyIntegrity(data, integrity);
+        validateTarGzBytes(gpa, data) catch |err| {
+            cli.failWithHint("refusing unsafe tarball ({s})", .{@errorName(err)}, "archive must contain only safe relative regular files and directories", .{});
+        };
 
         dir.createDirPath(io, stage_path) catch |err| {
             cli.failWithHint("cannot create '{s}': {s}", .{ stage_path, cli.fileErrText(err) }, "check disk space and permissions", .{});
@@ -609,13 +776,19 @@ fn prepareDirect(io: Io, gpa: Alloc, spec: []const u8) !DirectPkg {
     defer gpa.free(stage);
     const dir = Io.Dir.cwd();
 
-    try runCmd(io, &.{ "curl", "-fsSL", "-o", tmp, tarball });
+    if (!isSafeCurlUrl(tarball)) {
+        cli.failWithHint("refusing unsafe archive URL '{s}'", .{tarball}, "only https:// URLs without control characters are allowed", .{});
+    }
+    try runCmd(io, &.{ "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", tmp, "--", tarball });
     defer dir.deleteFile(io, tmp) catch {};
 
     const data = dir.readFileAlloc(io, tmp, gpa, .limited(128 * 1024 * 1024)) catch |err| {
         cli.failWithHint("cannot read the downloaded archive: {s}", .{cli.fileErrText(err)}, "check network/proxy and retry", .{});
     };
     defer gpa.free(data);
+    validateTarGzBytes(gpa, data) catch |err| {
+        cli.failWithHint("refusing unsafe archive ({s})", .{@errorName(err)}, "archive must contain only safe relative regular files and directories", .{});
+    };
 
     const integrity = try computeIntegrity(gpa, data);
     defer gpa.free(integrity);
@@ -1579,10 +1752,14 @@ fn curlToAlloc(gpa: Alloc, io: Io, url: []const u8) ![]u8 {
 }
 
 fn curlToAllocH(gpa: Alloc, io: Io, url: []const u8, extra: []const []const u8) ![]u8 {
+    if (!isSafeCurlUrl(url)) {
+        cli.failWithHint("refusing unsafe URL '{s}'", .{url}, "only https:// URLs without control characters are allowed", .{});
+    }
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "curl", "-fsSL" });
+    try argv.appendSlice(gpa, &.{ "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https" });
     try argv.appendSlice(gpa, extra);
+    try argv.append(gpa, "--");
     try argv.append(gpa, url);
     const res = std.process.run(gpa, io, .{ .argv = argv.items }) catch |err| {
         cli.failWithHint("cannot run 'curl': {s}", .{cli.fileErrText(err)}, "install curl or check your PATH", .{});
@@ -1751,4 +1928,85 @@ test "gateAndCopyTree skips symlinks and symlinked directories" {
     try std.testing.expectEqualStrings("export const ok = 1;\n", ok_bytes);
     try std.testing.expectError(error.FileNotFound, cwd.openFile(io, base ++ "/dest/leak.js", .{}));
     try std.testing.expectError(error.FileNotFound, cwd.openFile(io, base ++ "/dest/linked_dir/secret.js", .{}));
+}
+
+test "isSafeCurlUrl and validateTarBytes enforce https and safe archive entries" {
+    try std.testing.expect(isSafeCurlUrl("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"));
+    try std.testing.expect(!isSafeCurlUrl("http://example.com/pkg.tgz"));
+    try std.testing.expect(!isSafeCurlUrl("file:///etc/passwd"));
+    try std.testing.expect(!isSafeCurlUrl("-o/tmp/pwn"));
+    try std.testing.expect(!isSafeCurlUrl("https://example.com/a b.tgz"));
+
+    var buf: [1536]u8 = @splat(0);
+    // Valid regular file entry
+    @memcpy(buf[0..10], "pkg/ok.js\x00");
+    @memcpy(buf[124..136], "00000000000\x00");
+    buf[156] = '0';
+    try std.testing.expect(validateTarBytes(&buf));
+
+    // Reject path traversal
+    @memset(&buf, 0);
+    @memcpy(buf[0..13], "pkg/../x.js\x00\x00");
+    buf[156] = '0';
+    try std.testing.expect(!validateTarBytes(&buf));
+
+    // Reject absolute path
+    @memset(&buf, 0);
+    @memcpy(buf[0..10], "/etc/evil\x00");
+    buf[156] = '0';
+    try std.testing.expect(!validateTarBytes(&buf));
+
+    // Reject symlink ('2') and hardlink ('1')
+    @memset(&buf, 0);
+    @memcpy(buf[0..9], "pkg/link\x00");
+    buf[156] = '2';
+    try std.testing.expect(!validateTarBytes(&buf));
+    buf[156] = '1';
+    try std.testing.expect(!validateTarBytes(&buf));
+
+    // PAX global header with comment=<sha> followed by regular file is valid
+    var pax_buf: [2560]u8 = @splat(0);
+    const pax_comment = "20 comment=abcdef12\n";
+    @memcpy(pax_buf[0..14], "pax_global_h\x00\x00");
+    const c_len = try std.fmt.bufPrint(pax_buf[124..135], "{o:0>11}", .{pax_comment.len});
+    _ = c_len;
+    pax_buf[156] = 'g';
+    @memcpy(pax_buf[512 .. 512 + pax_comment.len], pax_comment);
+    @memcpy(pax_buf[1024..1034], "pkg/ok.js\x00");
+    pax_buf[1024 + 156] = '0';
+    try std.testing.expect(validateTarBytes(&pax_buf));
+
+    // PAX 'x' header with path=../../evil.js must be rejected
+    @memset(&pax_buf, 0);
+    const pax_bad_path = "22 path=../../evil.js\n";
+    _ = try std.fmt.bufPrint(pax_buf[124..135], "{o:0>11}", .{pax_bad_path.len});
+    pax_buf[156] = 'x';
+    @memcpy(pax_buf[512 .. 512 + pax_bad_path.len], pax_bad_path);
+    try std.testing.expect(!validateTarBytes(&pax_buf));
+
+    // PAX 'x' header with size=u64 max must not overflow
+    @memset(&pax_buf, 0);
+    const pax_huge = "29 size=18446744073709551615\n";
+    _ = try std.fmt.bufPrint(pax_buf[124..135], "{o:0>11}", .{pax_huge.len});
+    pax_buf[156] = 'x';
+    @memcpy(pax_buf[512 .. 512 + pax_huge.len], pax_huge);
+    @memcpy(pax_buf[1024..1034], "pkg/ok.js\x00");
+    pax_buf[1024 + 156] = '0';
+    try std.testing.expect(!validateTarBytes(&pax_buf));
+
+    // PAX 'x' header with linkpath must be rejected
+    @memset(&pax_buf, 0);
+    const pax_link = "24 linkpath=/etc/passwd\n";
+    _ = try std.fmt.bufPrint(pax_buf[124..135], "{o:0>11}", .{pax_link.len});
+    pax_buf[156] = 'x';
+    @memcpy(pax_buf[512 .. 512 + pax_link.len], pax_link);
+    try std.testing.expect(!validateTarBytes(&pax_buf));
+
+    // Malformed PAX record must be rejected
+    @memset(&pax_buf, 0);
+    const pax_mal = "not-a-pax-record";
+    _ = try std.fmt.bufPrint(pax_buf[124..135], "{o:0>11}", .{pax_mal.len});
+    pax_buf[156] = 'x';
+    @memcpy(pax_buf[512 .. 512 + pax_mal.len], pax_mal);
+    try std.testing.expect(!validateTarBytes(&pax_buf));
 }

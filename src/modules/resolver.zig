@@ -1,9 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const SEEK_SET: c_int = 0;
-const SEEK_END: c_int = 2;
-extern "c" fn fseek(stream: *std.c.FILE, offset: c_long, whence: c_int) c_int;
-extern "c" fn ftell(stream: *std.c.FILE) c_long;
+const perm = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
+const MAX_MODULE_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn resolveSpec(allocator: Allocator, importer_dir: []const u8, specifier: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, specifier, "./") or std.mem.startsWith(u8, specifier, "../")) {
@@ -15,19 +14,11 @@ pub fn resolveSpec(allocator: Allocator, importer_dir: []const u8, specifier: []
 }
 
 pub fn pathExists(gpa: Allocator, path: []const u8) bool {
-    // FIX (DOD §7): stack-first probe — zero heap per existence check.
-    // Heap only when the path exceeds max_path_bytes (never in practice).
-    if (path.len < std.fs.max_path_bytes) {
-        var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_z = std.mem.printSentinel(&stack_buf, "{s}", .{path}, 0) catch return false;
-        const file = std.c.fopen(path_z.ptr, "rb") orelse return false;
-        _ = std.c.fclose(file);
-        return true;
-    }
-    const path_z = gpa.dupeSentinel(u8, path, 0) catch return false;
-    defer gpa.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return false;
-    _ = std.c.fclose(file);
+    _ = gpa;
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch return false;
+    const fd = safe_open.openPinnedReadNonBlocking(canon) catch return false;
+    safe_open.closeFd(fd);
     return true;
 }
 
@@ -233,16 +224,11 @@ fn manifestHit(allocator: Allocator, pkgdir: []const u8, rest: []const u8, doc: 
 }
 
 pub fn readFile(allocator: Allocator, path: []const u8) ![]const u8 {
-    const path_z = try allocator.dupeSentinel(u8, path, 0);
-    defer allocator.free(path_z);
-    const file = std.c.fopen(path_z.ptr, "rb") orelse return error.FileNotFound;
-    defer _ = std.c.fclose(file);
-    _ = fseek(file, 0, SEEK_END);
-    const size: usize = @intCast(ftell(file));
-    _ = fseek(file, 0, SEEK_SET);
-    const buf = try allocator.alloc(u8, size);
-    _ = std.c.fread(buf.ptr, 1, size, file);
-    return buf;
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon = perm.canonicalizeInput(path, &canon_buf) catch return error.FileNotFound;
+    const fd = safe_open.openPinnedReadNonBlocking(canon) catch return error.FileNotFound;
+    defer safe_open.closeFd(fd);
+    return safe_open.readAllFromFd(allocator, fd, MAX_MODULE_BYTES);
 }
 
 test "manifest targets cannot escape the package directory" {
@@ -252,4 +238,22 @@ test "manifest targets cannot escape the package directory" {
     try std.testing.expect(!escapesPackage("dist/index.js"));
     try std.testing.expect(!escapesPackage("./dist/index.js"));
     try std.testing.expect(!escapesPackage("index.js"));
+}
+
+test "pathExists refuses FIFOs without blocking and accepts regular files" {
+    const base = "/tmp/ff_resolver_fifo_test";
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = base ++ "/ok.js", .data = "export default 1;\n" });
+    try std.testing.expect(pathExists(std.testing.allocator, base ++ "/ok.js"));
+
+    const fifo_z: [:0]const u8 = base ++ "/pipe.js";
+    const c_mkfifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.posix.mode_t) c_int;
+    };
+    if (c_mkfifo.mkfifo(fifo_z.ptr, 0o600) != 0) return error.TestUnexpectedResult;
+    try std.testing.expect(!pathExists(std.testing.allocator, fifo_z));
 }
