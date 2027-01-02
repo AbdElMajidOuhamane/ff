@@ -68,7 +68,7 @@ fn openRootDir() !std.posix.fd_t {
     );
 }
 
-fn closeFd(fd: std.posix.fd_t) void {
+pub fn closeFd(fd: std.posix.fd_t) void {
     _ = std.c.close(fd);
 }
 
@@ -150,15 +150,35 @@ pub fn openPinnedReadNonBlocking(canon_path: []const u8) !std.posix.fd_t {
     return fd;
 }
 
-/// Open `canon_path` (must already be canonicalized) read-only via pinned walk.
+/// Open `canon_path` (must already be canonicalized) read-only via pinned walk,
+/// without blocking on FIFOs and rejecting non-regular files.
 pub fn openPinnedRead(canon_path: []const u8) !std.posix.fd_t {
-    return openPinnedImpl(canon_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    const fd = try openPinnedImpl(
+        canon_path,
+        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+        0,
+    );
+    errdefer closeFd(fd);
+    const kind = fdFileKind(fd);
+    if (kind == .dir) return error.IsDir;
+    if (kind != .regular) return error.NotRegularFile;
+    return fd;
 }
 
 /// Walk `canon_path` component-by-component with `O_NOFOLLOW` at every hop,
-/// opening the leaf for writing (`CREAT | TRUNC | NOFOLLOW`).
+/// opening the leaf for writing (`CREAT | TRUNC | NOFOLLOW | NONBLOCK`) and
+/// refusing FIFOs/sockets/directories.
 pub fn openPinnedWrite(canon_path: []const u8) !std.posix.fd_t {
-    return openPinnedImpl(canon_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o666);
+    const fd = try openPinnedImpl(
+        canon_path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+        0o666,
+    );
+    errdefer closeFd(fd);
+    const kind = fdFileKind(fd);
+    if (kind == .dir) return error.IsDir;
+    if (kind == .fifo_or_sock) return error.NotRegularFile;
+    return fd;
 }
 
 /// Open the parent directory of `canon_path` using `O_NOFOLLOW` at every hop,
@@ -521,7 +541,7 @@ pub fn globCanon(
     return out.toOwnedSlice(alloc);
 }
 
-fn readAllFromFd(alloc: std.mem.Allocator, fd: std.posix.fd_t, max_bytes: usize) ![]u8 {
+pub fn readAllFromFd(alloc: std.mem.Allocator, fd: std.posix.fd_t, max_bytes: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var buf: [8192]u8 = undefined;
@@ -560,17 +580,37 @@ pub fn writeFileCanon(canon_path: []const u8, data: []const u8) !void {
     }
 }
 
-fn isFdRegularFile(fd: std.posix.fd_t) bool {
+const FdKind = enum {
+    regular,
+    dir,
+    fifo_or_sock,
+    other,
+};
+
+fn fdFileKind(fd: std.posix.fd_t) FdKind {
     if (comptime builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var stx = std.mem.zeroes(linux.Statx);
         const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
-        return linux.errno(rc) == .SUCCESS and (stx.mode & linux.S.IFMT) == linux.S.IFREG;
+        if (linux.errno(rc) != .SUCCESS) return .other;
+        const fmt = stx.mode & linux.S.IFMT;
+        if (fmt == linux.S.IFREG) return .regular;
+        if (fmt == linux.S.IFDIR) return .dir;
+        if (fmt == linux.S.IFIFO or fmt == linux.S.IFSOCK) return .fifo_or_sock;
+        return .other;
     } else {
         var st: std.c.Stat = undefined;
-        const rc = std.c.fstat(fd, &st);
-        return rc == 0 and (st.mode & std.c.S.IFMT) == std.c.S.IFREG;
+        if (std.c.fstat(fd, &st) != 0) return .other;
+        const fmt = st.mode & std.c.S.IFMT;
+        if (fmt == std.c.S.IFREG) return .regular;
+        if (fmt == std.c.S.IFDIR) return .dir;
+        if (fmt == std.c.S.IFIFO or fmt == std.c.S.IFSOCK) return .fifo_or_sock;
+        return .other;
     }
+}
+
+fn isFdRegularFile(fd: std.posix.fd_t) bool {
+    return fdFileKind(fd) == .regular;
 }
 
 fn validateSingleComponent(name: []const u8) !void {
@@ -757,4 +797,25 @@ test "safe_open round-trip and O_NOFOLLOW symlink rejection" {
     try std.Io.Dir.cwd().symLink(io2, base ++ "/sub", base ++ "/rel_dir_link", .{});
     const dir_link_res = readRegularFileRelNoFollow(base_dir.handle, "rel_dir_link/data.txt", std.testing.allocator, 1024);
     try std.testing.expect(if (dir_link_res) |_| false else |err| (err == error.SymLinkLoop or err == error.NotDir));
+}
+
+test "safe_open: readFileCanon and writeFileCanon refuse FIFOs without blocking" {
+    const base = "/tmp/ff_safe_open_fifo_test";
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    const fifo_z: [:0]const u8 = base ++ "/pipe";
+    const c_mkfifo = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.posix.mode_t) c_int;
+    };
+    const rc = c_mkfifo.mkfifo(fifo_z.ptr, 0o600);
+    if (rc != 0) return error.TestUnexpectedResult;
+
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const fifo_canon = try perm.canonicalizeInput(fifo_z, &canon_buf);
+    try std.testing.expectError(error.NotRegularFile, readFileCanon(std.testing.allocator, fifo_canon, 1024));
+    const wr_res = writeFileCanon(fifo_canon, "hi");
+    try std.testing.expect(if (wr_res) |_| false else |_| true);
 }

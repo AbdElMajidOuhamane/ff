@@ -23,7 +23,11 @@ pub fn run(io: Io, args: []const []const u8) !void {
             force = true;
             continue;
         }
-        try names.append(gpa, bareName(a));
+        const name = bareName(a);
+        if (!isValidPkgName(name)) {
+            cli.failWithHint("invalid package name '{s}'", .{a}, "use a package name like 'lodash' or '@scope/pkg'", .{});
+        }
+        try names.append(gpa, name);
     }
     if (names.items.len == 0) return severAll(io, gpa, force);
     return severMany(io, gpa, names.items);
@@ -235,9 +239,35 @@ fn isExplicit(name: []const u8, removed: []const []const u8) bool {
     return isNamed(name, removed);
 }
 
+fn isValidPkgName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 214) return false;
+    if (name[0] == '.' or name[0] == '/') return false;
+    if (name[name.len - 1] == '/') return false;
+    for (name) |ch| {
+        if (ch == 0 or ch == '\\' or ch <= 0x20 or ch == 0x7f) return false;
+    }
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (name[0] == '@') {
+        const slash = std.mem.indexOfScalar(u8, name, '/') orelse return false;
+        const scope = name[1..slash];
+        const pkg = name[slash + 1 ..];
+        if (scope.len == 0 or pkg.len == 0) return false;
+        if (std.mem.indexOfScalar(u8, pkg, '/') != null) return false;
+        if (scope[0] == '.' or pkg[0] == '.') return false;
+        if (std.mem.eql(u8, scope, "..") or std.mem.eql(u8, pkg, "..")) return false;
+        return true;
+    }
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return false;
+    return true;
+}
+
 // removeEntry deletes node_modules/<name>; explicit ones print "severed",
 // orphans print "pruned". Failures warn and continue — removal proceeds.
 fn removeEntry(io: Io, name: []const u8, explicit: bool) void {
+    if (!isValidPkgName(name)) {
+        cli.warn("invalid package name, skipped {s}", .{name});
+        return;
+    }
     const dir = Io.Dir.cwd();
     var buf: [4096]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "node_modules/{s}", .{name}) catch {
@@ -466,4 +496,24 @@ fn dupeValue(gpa: Alloc, v: std.json.Value) !std.json.Value {
             return .{ .object = out };
         },
     }
+}
+
+test "isValidPkgName rejects traversal and accepts standard npm names" {
+    try std.testing.expect(isValidPkgName("lodash"));
+    try std.testing.expect(isValidPkgName("a.b-c_1"));
+    try std.testing.expect(isValidPkgName("@scope/pkg"));
+    try std.testing.expect(!isValidPkgName(""));
+    try std.testing.expect(!isValidPkgName("."));
+    try std.testing.expect(!isValidPkgName(".."));
+    try std.testing.expect(!isValidPkgName("../evil"));
+    try std.testing.expect(!isValidPkgName("../../victim"));
+    try std.testing.expect(!isValidPkgName("@scope/../evil"));
+    try std.testing.expect(!isValidPkgName("@scope/"));
+    try std.testing.expect(!isValidPkgName("@/pkg"));
+    try std.testing.expect(!isValidPkgName("/etc/passwd"));
+    try std.testing.expect(!isValidPkgName("a/b"));
+    try std.testing.expect(!isValidPkgName("a\\b"));
+    try std.testing.expect(!isValidPkgName("a b"));
+    try std.testing.expect(!isValidPkgName(".hidden"));
+    try std.testing.expect(!isValidPkgName("@scope/a/b"));
 }
