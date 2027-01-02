@@ -85,9 +85,9 @@ pub fn buildChildArgv(
             try script_args.appendSlice(allocator, forward[i..]);
             break;
         }
-        if (permissions.isPermissionFlag(a)) {
+        if (permissions.isWatchStandaloneFlag(a)) {
             try rt_flags.append(allocator, a);
-        } else if (std.mem.eql(u8, a, "--ca")) {
+        } else if (permissions.isWatchFlagWithValue(a)) {
             try rt_flags.append(allocator, a);
             if (i + 1 < forward.len) {
                 i += 1;
@@ -328,5 +328,16 @@ test "buildChildArgv separates runtime flags from script args" {
         try std.testing.expectEqualStrings("main.js", argv.items[1]);
         try std.testing.expectEqualStrings("-e", argv.items[2]);
         try std.testing.expectEqualStrings("console.log(1)", argv.items[3]);
+    }
+    {
+        var argv = try buildChildArgv(a, "ff", "app.js", &.{ "--max-heap=16MB", "--simple-sandbox", "--wall-timeout", "5000", "foo" });
+        defer argv.deinit(a);
+        try std.testing.expectEqual(@as(usize, 7), argv.items.len);
+        try std.testing.expectEqualStrings("--max-heap=16MB", argv.items[1]);
+        try std.testing.expectEqualStrings("--simple-sandbox", argv.items[2]);
+        try std.testing.expectEqualStrings("--wall-timeout", argv.items[3]);
+        try std.testing.expectEqualStrings("5000", argv.items[4]);
+        try std.testing.expectEqualStrings("app.js", argv.items[5]);
+        try std.testing.expectEqualStrings("foo", argv.items[6]);
     }
 }

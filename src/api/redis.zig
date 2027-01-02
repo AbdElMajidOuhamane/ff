@@ -383,6 +383,17 @@ fn dispatchSlices(
             const promise = c.newPromiseCapability(ctx, &cap);
             if (c.isException(promise) != 0) return promise;
 
+            if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+                const msg = "PermissionDenied: redis requires --allow-net";
+                var err_arg = [_]c.Value{c.newStringLen(ctx, msg.ptr, msg.len)};
+                const ret = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &err_arg);
+                c.freeValue(ctx, ret);
+                c.freeValue(ctx, err_arg[0]);
+                c.freeValue(ctx, cap[0]);
+                c.freeValue(ctx, cap[1]);
+                return promise;
+            }
+
             const job = pool.acquireJob() catch {
                 c.freeValue(ctx, cap[0]);
                 c.freeValue(ctx, cap[1]);
@@ -440,6 +451,9 @@ fn jsConnect(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) call
     const target = resolveTarget(ctx, this_val) orelse return c.JS_EXCEPTION;
     switch (target) {
         .pool => |pool| {
+            if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+                return deny.throw(ctx, "redis.connect", .net, pool.config.host);
+            }
             pool.warmConnect() catch return c.throwTypeError(ctx, "failed to connect");
             return c.JS_UNDEFINED;
         },
@@ -499,6 +513,16 @@ fn jsPipelineExec(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value)
     }
 
     const pool = pipe.pool;
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        const msg = "PermissionDenied: redis.pipeline requires --allow-net";
+        var err_arg = [_]c.Value{c.newStringLen(ctx, msg.ptr, msg.len)};
+        const ret = c.call(ctx, cap[1], c.JS_UNDEFINED, 1, &err_arg);
+        c.freeValue(ctx, ret);
+        c.freeValue(ctx, err_arg[0]);
+        c.freeValue(ctx, cap[0]);
+        c.freeValue(ctx, cap[1]);
+        return promise;
+    }
     const job = pool.acquireJob() catch {
         c.freeValue(ctx, cap[0]);
         c.freeValue(ctx, cap[1]);

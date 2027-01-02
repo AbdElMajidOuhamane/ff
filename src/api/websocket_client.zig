@@ -254,7 +254,13 @@ fn extractBinaryViewBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
 }
 
 fn wsSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    const h0 = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (ws_client.peerHost(h0)) |host| {
+        if (perm.global().checkNet(host, ws_client.peerPort(h0)) == .denied) {
+            ws_client.closeWs(h0, 1008, "permission revoked");
+            return deny.throw(ctx, "WebSocket.send", .net, host);
+        }
+    }
     if (argc < 1) return c.JS_UNDEFINED;
     const arg = argv[0];
 
@@ -264,6 +270,12 @@ fn wsSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         defer c.freeCString(ctx, cstr);
         if (len == 0) return c.JS_UNDEFINED;
         const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+        if (ws_client.peerHost(h)) |host| {
+            if (perm.global().checkNet(host, ws_client.peerPort(h)) == .denied) {
+                ws_client.closeWs(h, 1008, "permission revoked");
+                return deny.throw(ctx, "WebSocket.send", .net, host);
+            }
+        }
         const cap = @min(len, ws.WS_MSG_SIZE);
         if (!ws_client.sendBytes(h, cstr[0..cap], false))
             return c.throwTypeError(ctx, "WebSocket: send buffer full");
@@ -276,6 +288,12 @@ fn wsSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
     };
     if (payload.len == 0) return c.JS_UNDEFINED;
     const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (ws_client.peerHost(h)) |host| {
+        if (perm.global().checkNet(host, ws_client.peerPort(h)) == .denied) {
+            ws_client.closeWs(h, 1008, "permission revoked");
+            return deny.throw(ctx, "WebSocket.send", .net, host);
+        }
+    }
     const cap = @min(payload.len, ws.WS_MSG_SIZE);
     if (!ws_client.sendBytes(h, payload[0..cap], true))
         return c.throwTypeError(ctx, "WebSocket: send buffer full");
@@ -283,7 +301,13 @@ fn wsSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
 }
 
 fn wsSendBinary(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    _ = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    const h0 = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (ws_client.peerHost(h0)) |host| {
+        if (perm.global().checkNet(host, ws_client.peerPort(h0)) == .denied) {
+            ws_client.closeWs(h0, 1008, "permission revoked");
+            return deny.throw(ctx, "WebSocket.send", .net, host);
+        }
+    }
     if (argc < 1) return c.JS_UNDEFINED;
     const payload = extractBinaryViewBytes(ctx, argv[0]) orelse {
         if (c.hasException(ctx)) return c.JS_EXCEPTION;
@@ -291,6 +315,12 @@ fn wsSendBinary(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
     };
     if (payload.len == 0) return c.JS_UNDEFINED;
     const h = liveHandle(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (ws_client.peerHost(h)) |host| {
+        if (perm.global().checkNet(host, ws_client.peerPort(h)) == .denied) {
+            ws_client.closeWs(h, 1008, "permission revoked");
+            return deny.throw(ctx, "WebSocket.send", .net, host);
+        }
+    }
     const cap = @min(payload.len, ws.WS_MSG_SIZE);
     if (!ws_client.sendBytes(h, payload[0..cap], true))
         return c.throwTypeError(ctx, "WebSocket: send buffer full");

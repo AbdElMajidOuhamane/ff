@@ -17,13 +17,15 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     _ = it.next(); // ff
     _ = it.next(); // test
     while (it.next()) |a| {
+        if (std.mem.eql(u8, a, "--")) break;
         // Runtime flags (and their operand values) are consumed by main.zig, not filters.
         if (std.mem.startsWith(u8, a, "-")) {
             if (permissions.isRuntimeFlagWithValue(a)) _ = it.next();
             continue;
         }
-        filter = a;
-        break;
+        if (filter == null) {
+            filter = a;
+        }
     }
 
     var test_dir = dir.openDir(io, "test", .{ .iterate = true }) catch {

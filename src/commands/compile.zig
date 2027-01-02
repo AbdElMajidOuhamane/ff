@@ -4,6 +4,7 @@ const engine = @import("../engine/engine.zig");
 const qjs = @import("../engine/quickjs_shim.zig");
 const ts_strip = @import("../util/ts_strip.zig");
 const permissions = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
 const embed_bundle = @import("../api/embed_bundle.zig");
 
 const CollectedAssets = struct {
@@ -221,12 +222,9 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
             std.mem.writeInt(u64, out_bin[trailer_start + 16 ..][0..8], @intCast(bb.len), .little);
             std.mem.writeInt(u64, out_bin[trailer_start + 24 ..][0..8], build_hash, .little);
 
-            dir.writeFile(io, .{ .sub_path = out_path, .data = out_bin }) catch |err| {
+            safe_open.writeFileNoFollow(out_path, out_bin, 0o755) catch |err| {
                 cli.failWithHint("cannot write '{s}': {s}", .{ out_path, cli.fileErrText(err) }, "check the output path", .{});
             };
-            const out_z = try allocator.dupeSentinel(u8, out_path, 0);
-            defer allocator.free(out_z);
-            _ = std.c.chmod(out_z.ptr, 0o755);
             cli.ok("Compiled standalone binary {s} → {s} ({d} bytes, {d} embedded assets)", .{ in_path, out_path, total_len, collected.items.items.len });
             return;
         }
@@ -243,17 +241,14 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
         std.mem.writeInt(u64, out_bin[trailer_start + trailer_magic.len ..][0..8], @intCast(size), .little);
         std.mem.writeInt(u64, out_bin[trailer_start + trailer_magic.len + 8 ..][0..8], build_hash, .little);
 
-        dir.writeFile(io, .{ .sub_path = out_path, .data = out_bin }) catch |err| {
+        safe_open.writeFileNoFollow(out_path, out_bin, 0o755) catch |err| {
             cli.failWithHint("cannot write '{s}': {s}", .{ out_path, cli.fileErrText(err) }, "check the output path", .{});
         };
-        const out_z = try allocator.dupeSentinel(u8, out_path, 0);
-        defer allocator.free(out_z);
-        _ = std.c.chmod(out_z.ptr, 0o755);
         cli.ok("Compiled standalone binary {s} → {s} ({d} bytes)", .{ in_path, out_path, total_len });
         return;
     }
 
-    dir.writeFile(io, .{ .sub_path = out_path, .data = buf[0..size] }) catch |err| {
+    safe_open.writeFileNoFollow(out_path, buf[0..size], 0o644) catch |err| {
         cli.failWithHint("cannot write '{s}': {s}", .{ out_path, cli.fileErrText(err) }, "check the output path", .{});
     };
     cli.ok("Compiled {s} → {s} ({d} bytes)", .{ in_path, out_path, size });

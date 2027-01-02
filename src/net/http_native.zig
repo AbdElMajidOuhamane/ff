@@ -15,6 +15,7 @@ const readable_stream = @import("../types/readable_stream.zig");
 const headers_mod = @import("../types/headers.zig");
 const interrupt = @import("../engine/interrupt.zig");
 const limits = @import("../util/limits.zig");
+const perm = @import("../security/permissions.zig");
 const gpa = std.heap.smp_allocator;
 
 // F3: the Debug req_counter (CountingAllocator) that used to wrap this
@@ -462,6 +463,31 @@ var shutdown_timer_started = false;
 
 pub var server_running = std.atomic.Value(bool).init(false);
 pub var bound_port: u16 = 0;
+var listen_req_port: u16 = 0;
+var listen_host_buf: [64]u8 = undefined;
+var listen_host_len: usize = 0;
+
+fn listenHost() []const u8 {
+    return listen_host_buf[0..listen_host_len];
+}
+
+pub fn listenHostSlice() []const u8 {
+    return listenHost();
+}
+
+pub fn isListenAllowed() bool {
+    if (!initialized) return true;
+    if (listen_host_len == 0) return perm.global().isAllowed(.net);
+    const host = listenHost();
+    if (perm.global().checkNet(host, bound_port) == .allowed) return true;
+    if (listen_req_port == 0 and perm.global().checkNet(host, 0) == .allowed) return true;
+    return false;
+}
+
+pub fn wsRevokeClose(id: usize) void {
+    if (id >= max_conn) return;
+    closeConn(id);
+}
 pub var handler_fn: ?c.Value = null;
 pub var handler_ctx: ?*c.Context = null;
 pub var handler_arity: u8 = 4;
@@ -2031,6 +2057,10 @@ fn formatStreamChunk(id: usize, stream_idx: u16, ctx: ?*c.Context) bool {
 pub fn notifyStreamReady(conn_id: u16) void {
     const id: usize = @intCast(conn_id);
     if (id >= max_conn) return;
+    if (!isListenAllowed()) {
+        closeConn(id);
+        return;
+    }
     const l = g_loop orelse return;
     if (cflags[id].h2_active) {
         http2_mod.notifyStreamReady(id, l);
@@ -2234,6 +2264,13 @@ fn claimParkedSlot(ctx: ?*c.Context, func_data: [*c]c.Value) ?usize {
 
 fn completeParked(ctx: ?*c.Context, func_data: [*c]c.Value, argc: c_int, argv: [*c]c.Value, rejected: bool) c.Value {
     const id = claimParkedSlot(ctx, func_data) orelse return c.JS_UNDEFINED;
+    if (!isListenAllowed()) {
+        cflags[id].handler_parked = false;
+        park_token[id] = 0;
+        parked_since_ms[id] = 0;
+        closeConn(id);
+        return c.JS_UNDEFINED;
+    }
     cflags[id].handler_parked = false;
     park_token[id] = 0;
     parked_since_ms[id] = 0;
@@ -2452,6 +2489,11 @@ pub fn callHandler(id: usize, parsed: *const ParsedRequest, body: []const u8) vo
 
 // callHandlerWithHeaders — shared by H1 and H2.
 pub fn callHandlerWithHeaders(id: usize, parsed: *const ParsedRequest, body: []const u8, hdrs: ?*headers_mod.HeadersData) void {
+    if (!isListenAllowed()) {
+        if (hdrs) |h| h.release();
+        closeConn(id);
+        return;
+    }
     recordRequest();
     const ctx = handler_ctx orelse {
         if (hdrs) |h| h.release();
@@ -2779,6 +2821,10 @@ pub fn wsSendTextUtf8(id: usize, str_val: c.Value, ctx: ?*c.Context) void {
 pub fn wsSendTextSlice(id: usize, text: []const u8) void {
     if (id >= max_conn) return;
     if (!cflags[id].ws_open or states[id] == .closing) return;
+    if (!isListenAllowed()) {
+        closeConn(id);
+        return;
+    }
     const ulen = text.len;
     if (ulen == 0) return;
     if (ulen > wsMaxTxPayload()) {
@@ -2799,7 +2845,12 @@ pub fn wsSendTextSlice(id: usize, text: []const u8) void {
 }
 
 pub fn wsSendBinary(id: usize, bytes: []const u8) void {
+    if (id >= max_conn) return;
     if (!cflags[id].ws_open or states[id] == .closing) return;
+    if (!isListenAllowed()) {
+        closeConn(id);
+        return;
+    }
     if (bytes.len > wsMaxTxPayload()) {
         wsSendClose(id, 1009);
         return;
@@ -2898,6 +2949,10 @@ fn wsSendPong(id: usize, payload: []const u8) void {
 fn wsHandleData(id: usize, hdr: ws.FrameHdr, payload: []const u8) bool {
     assert(id < max_conn);
     assert(ws_partial_len[id] <= ws.WS_MSG_SIZE);
+    if (!isListenAllowed()) {
+        closeConn(id);
+        return false;
+    }
     if (ws.isData(hdr.opcode)) {
         // A new data frame while a fragmented message is open is a protocol
         // error. "Open" is a bit, not `ws_partial_len != 0`: RFC 6455
@@ -2966,6 +3021,10 @@ fn wsHandleData(id: usize, hdr: ws.FrameHdr, payload: []const u8) bool {
 fn wsConsume(id: usize, l: *xev.Loop) void {
     assert(id < max_conn);
     assert(buf_lens[id] <= READ_BUF_SIZE);
+    if (!isListenAllowed()) {
+        closeConn(id);
+        return;
+    }
     var leftover = read_bufs[id][0..buf_lens[id]];
     while (leftover.len > 0) {
         const prev_len = leftover.len;
@@ -3353,6 +3412,10 @@ fn watchdogCb(
 // also clears handler_parked and body_from_heap; park_token and the fragment
 // bit are separate columns and are invalidated explicitly).
 fn setupSlot(l: *xev.Loop, tcp: xev.TCP) bool {
+    if (!isListenAllowed()) {
+        _ = std.c.close(tcp.fd);
+        return false;
+    }
     const id = freePop() orelse {
         _ = std.c.close(tcp.fd);
         return false;
@@ -4203,6 +4266,10 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
     try listener_tcp.bind(addr);
     const backlog: u31 = @intCast(@min(@as(usize, 4096), @max(@as(usize, 128), max_conn)));
     try listener_tcp.listen(backlog);
+    listen_req_port = switch (addr) {
+        .ip4 => |a| a.port,
+        .ip6 => |a| a.port,
+    };
     var sin: std.posix.sockaddr.in = undefined;
     var slen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
     if (std.c.getsockname(listener_tcp.fd, @ptrCast(&sin), &slen) == 0) {
@@ -4213,6 +4280,20 @@ pub fn init(loop: *xev.Loop, addr: std.Io.net.IpAddress, reuse_port: bool) !void
             .ip6 => |a| a.port,
         };
     }
+    const lh = switch (addr) {
+        .ip4 => |a| std.fmt.bufPrint(&listen_host_buf, "{d}.{d}.{d}.{d}", .{ a.bytes[0], a.bytes[1], a.bytes[2], a.bytes[3] }) catch "0.0.0.0",
+        .ip6 => |a| std.fmt.bufPrint(&listen_host_buf, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
+            @as(u16, a.bytes[0]) << 8 | a.bytes[1],
+            @as(u16, a.bytes[2]) << 8 | a.bytes[3],
+            @as(u16, a.bytes[4]) << 8 | a.bytes[5],
+            @as(u16, a.bytes[6]) << 8 | a.bytes[7],
+            @as(u16, a.bytes[8]) << 8 | a.bytes[9],
+            @as(u16, a.bytes[10]) << 8 | a.bytes[11],
+            @as(u16, a.bytes[12]) << 8 | a.bytes[13],
+            @as(u16, a.bytes[14]) << 8 | a.bytes[15],
+        }) catch "::",
+    };
+    listen_host_len = lh.len;
     listener_tcp.accept(loop, &accept_comp, void, null, acceptCb);
     if (!watchdog_started) { // NEW
         watchdog_timer = try xev.Timer.init();

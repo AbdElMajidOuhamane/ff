@@ -185,6 +185,11 @@ fn ensureTimeoutClass(ctx: ?*qjs.Context) void {
     timeout_class_registered = true;
 }
 
+fn candidateExistsAllowed(entry_dir: ?[]const u8, path: []const u8) bool {
+    if (perm.global().checkModuleRead(entry_dir, path) == .denied) return false;
+    return mod.pathExists(gpa, path);
+}
+
 fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const u8, opaque_: ?*anyopaque) callconv(.c) [*c]u8 {
     _ = opaque_;
     const base = std.mem.span(base_name);
@@ -192,13 +197,17 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
     const dir = std.fs.path.dirname(base) orelse ".";
     const resolved = mod.resolveSpec(gpa, dir, spec) catch return null;
     defer gpa.free(resolved);
+    const entry_dir = perm.getEntryDir();
     const has_ext = std.mem.lastIndexOfScalar(u8, std.fs.path.basename(resolved), '.') != null;
     var path_z: [:0]u8 = undefined;
     if (has_ext) {
-        if (std.mem.endsWith(u8, resolved, ".js") and !mod.pathExists(gpa, resolved)) {
+        if (perm.global().checkModuleRead(entry_dir, resolved) == .denied) {
+            path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
+            @memcpy(path_z[0..resolved.len], resolved);
+        } else if (std.mem.endsWith(u8, resolved, ".js") and !mod.pathExists(gpa, resolved)) {
             const ts_alt = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved[0 .. resolved.len - 3]}) catch return null;
             defer gpa.free(ts_alt);
-            const chosen = if (mod.pathExists(gpa, ts_alt)) ts_alt else resolved;
+            const chosen = if (candidateExistsAllowed(entry_dir, ts_alt)) ts_alt else resolved;
             path_z = gpa.allocSentinel(u8, chosen.len, 0) catch return null;
             @memcpy(path_z[0..chosen.len], chosen);
         } else {
@@ -206,26 +215,31 @@ fn moduleNormalize(ctx: ?*qjs.Context, base_name: [*c]const u8, name: [*c]const 
             @memcpy(path_z[0..resolved.len], resolved);
         }
     } else {
-        const ts_path = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved}) catch return null;
-        defer gpa.free(ts_path);
-        const js_path = std.fmt.allocPrint(gpa, "{s}.js", .{resolved}) catch return null;
-        defer gpa.free(js_path);
-        const idx_ts = std.fmt.allocPrint(gpa, "{s}/index.ts", .{resolved}) catch return null;
-        defer gpa.free(idx_ts);
-        const idx_path = std.fmt.allocPrint(gpa, "{s}/index.js", .{resolved}) catch return null;
-        defer gpa.free(idx_path);
-        const chosen: []const u8 = if (mod.pathExists(gpa, ts_path))
-            ts_path
-        else if (mod.pathExists(gpa, js_path))
-            js_path
-        else if (mod.pathExists(gpa, idx_ts))
-            idx_ts
-        else if (mod.pathExists(gpa, idx_path))
-            idx_path
-        else
-            js_path;
-        path_z = gpa.allocSentinel(u8, chosen.len, 0) catch return null;
-        @memcpy(path_z[0..chosen.len], chosen);
+        if (perm.global().checkModuleRead(entry_dir, resolved) == .denied) {
+            path_z = gpa.allocSentinel(u8, resolved.len, 0) catch return null;
+            @memcpy(path_z[0..resolved.len], resolved);
+        } else {
+            const ts_path = std.fmt.allocPrint(gpa, "{s}.ts", .{resolved}) catch return null;
+            defer gpa.free(ts_path);
+            const js_path = std.fmt.allocPrint(gpa, "{s}.js", .{resolved}) catch return null;
+            defer gpa.free(js_path);
+            const idx_ts = std.fmt.allocPrint(gpa, "{s}/index.ts", .{resolved}) catch return null;
+            defer gpa.free(idx_ts);
+            const idx_path = std.fmt.allocPrint(gpa, "{s}/index.js", .{resolved}) catch return null;
+            defer gpa.free(idx_path);
+            const chosen: []const u8 = if (candidateExistsAllowed(entry_dir, ts_path))
+                ts_path
+            else if (candidateExistsAllowed(entry_dir, js_path))
+                js_path
+            else if (candidateExistsAllowed(entry_dir, idx_ts))
+                idx_ts
+            else if (candidateExistsAllowed(entry_dir, idx_path))
+                idx_path
+            else
+                js_path;
+            path_z = gpa.allocSentinel(u8, chosen.len, 0) catch return null;
+            @memcpy(path_z[0..chosen.len], chosen);
+        }
     }
     defer gpa.free(path_z);
     return qjs.js_strdup(ctx, path_z.ptr);

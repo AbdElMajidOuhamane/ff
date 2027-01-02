@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const xev = @import("xev");
 const c = @import("../c.zig").c;
 const perm = @import("../security/permissions.zig");
+const deny_mod = @import("../security/deny.zig");
 const safe_open = @import("../security/safe_open.zig");
 const limits = @import("../util/limits.zig");
 const child_process = @import("child_process.zig");
@@ -563,6 +564,8 @@ pub fn buildChildArgv(
     try list.append(alloc, try alloc.dupe(u8, exe_path));
     try list.append(alloc, try alloc.dupe(u8, "--sandbox-child"));
     try list.append(alloc, try std.fmt.allocPrint(alloc, "--max-heap={d}MB", .{policy.max_heap_mb}));
+    const wt_ms: u32 = @max(@as(u32, 1), policy.timeout_ms);
+    try list.append(alloc, try std.fmt.allocPrint(alloc, "--wall-timeout={d}", .{wt_ms}));
 
     if (policy.use_kernel_sandbox) {
         try list.append(alloc, try alloc.dupe(u8, "--simple-sandbox"));
@@ -624,6 +627,12 @@ pub fn buildChildEnv(
 ) !std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
+
+    if (builtin.os.tag != .windows) {
+        var pid_buf: [24]u8 = undefined;
+        const pid_str = try std.fmt.bufPrint(&pid_buf, "{d}", .{std.c.getpid()});
+        try map.put("FF_WATCH_PARENT", pid_str);
+    }
 
     if (policy.allow_env.len == 0) return map;
 
@@ -1312,6 +1321,17 @@ fn freeRawOptions(alloc: std.mem.Allocator, raw: *RawOptions) void {
 
 // ── QuickJS class methods ───────────────────────────────────────────────────
 
+pub fn killAllActive() void {
+    for (0..MAX_SANDBOXES) |i| {
+        if (states[i] == .running and runs[i].pid > 0 and !runs[i].flags.reaped) {
+            _ = std.c.kill(runs[i].pid, SIG.KILL);
+            var st: c_int = 0;
+            _ = std.c.waitpid(runs[i].pid, &st, std.c.W.NOHANG);
+            runs[i].flags.reaped = true;
+        }
+    }
+}
+
 fn sandboxCtor(
     ctx: ?*c.Context,
     new_target: c.Value,
@@ -1323,6 +1343,13 @@ fn sandboxCtor(
     }
     if (limits.get().sandbox_child) {
         return throwMsg(ctx, "nested ff.Sandbox is not allowed inside a sandbox");
+    }
+
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(child_process.getIo(), &exe_buf) catch 0;
+    const exe_path: []const u8 = if (exe_len > 0) exe_buf[0..exe_len] else "ff";
+    if (perm.global().checkRun(exe_path) == .denied) {
+        return deny_mod.throw(ctx, "ff.Sandbox", .run, exe_path);
     }
 
     const opts = if (argc > 0) argv[0] else c.JS_UNDEFINED;
@@ -1379,6 +1406,9 @@ fn spawnTarget(
         return rejectedPromise(ctx, "failed to locate ff executable");
     };
     const exe_path = exe_buf[0..exe_len];
+    if (perm.global().checkRun(exe_path) == .denied) {
+        return rejectedPromise(ctx, "PermissionDenied: ff.Sandbox requires --allow-run");
+    }
 
     const argv_owned = buildChildArgv(gpa, exe_path, &policies[slot], parent, target) catch |err| {
         return rejectedPromise(ctx, policyErrorMessage(err));
@@ -1803,6 +1833,7 @@ test "buildChildArgv propagates deny rules and never grants run/ffi/all" {
     defer freeChildArgv(alloc, argv);
 
     var saw_child_flag = false;
+    var saw_wall_timeout = false;
     var saw_sandbox = false;
     var saw_deny_priv = false;
     var saw_deny_read = false;
@@ -1812,12 +1843,14 @@ test "buildChildArgv propagates deny rules and never grants run/ffi/all" {
         try std.testing.expect(!std.mem.startsWith(u8, a, "--allow-ffi"));
         try std.testing.expect(!std.mem.startsWith(u8, a, "--allow-all"));
         if (std.mem.eql(u8, a, "--sandbox-child")) saw_child_flag = true;
+        if (std.mem.startsWith(u8, a, "--wall-timeout=")) saw_wall_timeout = true;
         if (std.mem.eql(u8, a, "--simple-sandbox")) saw_sandbox = true;
         if (std.mem.eql(u8, a, "--deny-private-net")) saw_deny_priv = true;
         if (std.mem.eql(u8, a, "--deny-read=/etc/shadow")) saw_deny_read = true;
         if (std.mem.eql(u8, a, "--deny-net=metadata.internal:80")) saw_deny_net = true;
     }
     try std.testing.expect(saw_child_flag);
+    try std.testing.expect(saw_wall_timeout);
     try std.testing.expect(saw_sandbox);
     try std.testing.expect(saw_deny_priv);
     try std.testing.expect(saw_deny_read);

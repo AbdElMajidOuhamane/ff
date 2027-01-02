@@ -47,6 +47,13 @@ const Consumer = struct {
 const QueueWrap = struct {
     store: QueueStore,
     consumers: [queue_store.MAX_CONSUMERS_PER_QUEUE]Consumer = @splat(.{}),
+    is_memory: bool = true,
+    canon_buf: [perm.max_path]u8 = undefined,
+    canon_len: usize = 0,
+
+    fn canonPath(self: *const QueueWrap) []const u8 {
+        return self.canon_buf[0..self.canon_len];
+    }
 
     fn stopConsumerChecked(self: *QueueWrap, ctx: ?*c.Context, rt: ?*c.Runtime, idx: usize, expected_gen: u32) void {
         if (idx >= self.consumers.len) return;
@@ -87,6 +94,23 @@ const QueueWrap = struct {
         }
     }
 };
+
+fn checkQueuePerm(ctx: ?*c.Context, wrap: *const QueueWrap, need_write: bool) bool {
+    if (wrap.is_memory) return true;
+    const p = wrap.canonPath();
+    if (need_write) {
+        if (perm.global().checkPathCanon(.write, p) == .denied) {
+            _ = deny.throw(ctx, "Queue", .write, p);
+            return false;
+        }
+    } else {
+        if (perm.global().checkPathCanon(.read, p) == .denied) {
+            _ = deny.throw(ctx, "Queue", .read, p);
+            return false;
+        }
+    }
+    return true;
+}
 
 fn throwQueueErr(ctx: ?*c.Context, err: anyerror) c.Value {
     return switch (err) {
@@ -253,6 +277,7 @@ fn onJobReject(
 fn drainConsumer(ctx: *c.Context, queue_obj: c.Value, wrap: *QueueWrap, con_idx: usize) void {
     const con = &wrap.consumers[con_idx];
     while (con.active and !wrap.store.closed and con.in_flight < con.concurrency) {
+        if (!wrap.is_memory and perm.global().checkPathCanon(.write, wrap.canonPath()) == .denied) break;
         const job_opt = wrap.store.claimNextAt(gpa, con.nameSlice(), nowMs()) catch |err| {
             std.debug.print("queue '{s}': claimNextAt failed: {s}\n", .{ con.nameSlice(), @errorName(err) });
             break;
@@ -453,7 +478,13 @@ fn jsQueueOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
             gpa.destroy(wrap);
             return throwQueueErr(ctx, err);
         },
+        .is_memory = is_memory,
     };
+    if (!is_memory) {
+        const n = @min(open_path.len, wrap.canon_buf.len);
+        @memcpy(wrap.canon_buf[0..n], open_path[0..n]);
+        wrap.canon_len = n;
+    }
 
     const obj = c.newObjectClass(ctx, queue_class_id);
     if (c.isException(obj) != 0) {
@@ -469,6 +500,7 @@ fn jsQueueOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) cal
 
 fn jsQueueEnqueue(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, true)) return c.JS_EXCEPTION;
     if (argc < 2 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "Queue.enqueue(name, payload, options?) requires name and payload");
 
     var nlen: usize = 0;
@@ -556,6 +588,7 @@ fn jsConsumerStop(
 
 fn jsQueueConsume(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, true)) return c.JS_EXCEPTION;
     if (wrap.store.closed) return c.throwTypeError(ctx, "Queue is closed");
     if (argc < 2 or c.isString(argv[0]) == 0 or c.isFunction(ctx, argv[1]) == 0) {
         return c.throwTypeError(ctx, "Queue.consume(name, handler, options?) requires name and handler function");
@@ -640,6 +673,7 @@ fn jsQueueConsume(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.
 
 fn jsQueueGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, false)) return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "Queue.get(jobId) requires jobId");
     var id: i64 = 0;
     if (c.toInt64(ctx, &id, argv[0]) != 0) return c.throwTypeError(ctx, "Queue.get: jobId must be an integer");
@@ -651,6 +685,7 @@ fn jsQueueGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
 
 fn jsQueueStats(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, false)) return c.JS_EXCEPTION;
     var name_owned: ?[]u8 = null;
     defer if (name_owned) |n| gpa.free(n);
 
@@ -675,6 +710,7 @@ fn jsQueueStats(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
 
 fn jsQueueDeadLetters(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, false)) return c.JS_EXCEPTION;
     var name_owned: ?[]u8 = null;
     defer if (name_owned) |n| gpa.free(n);
 
@@ -711,6 +747,7 @@ fn jsQueueDeadLetters(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*
 
 fn jsQueueRetryDead(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, true)) return c.JS_EXCEPTION;
     if (argc < 1) return c.throwTypeError(ctx, "Queue.retryDead(jobId) requires jobId");
     var id: i64 = 0;
     if (c.toInt64(ctx, &id, argv[0]) != 0) return c.throwTypeError(ctx, "Queue.retryDead: jobId must be an integer");
@@ -720,6 +757,7 @@ fn jsQueueRetryDead(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]
 
 fn jsQueuePurge(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkQueuePerm(ctx, wrap, true)) return c.JS_EXCEPTION;
 
     var status: JobStatus = .completed;
     if (argc >= 1 and c.isUndefined(argv[0]) == 0 and c.isNull(argv[0]) == 0) {

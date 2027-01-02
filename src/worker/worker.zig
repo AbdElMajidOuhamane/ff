@@ -10,6 +10,7 @@ const crypto_api = @import("../api/crypto.zig");
 const thread_marker = @import("thread_marker.zig");
 const pubsub_api = @import("../api/pubsub.zig");
 const perm = @import("../security/permissions.zig");
+const safe_open = @import("../security/safe_open.zig");
 const deny = @import("../security/deny.zig");
 const web_events = @import("../api/web_events.zig");
 
@@ -489,9 +490,24 @@ fn workerMain(data: *WorkerData) void {
     }
 
     console_api.setup(ctx);
+    defer console_api.deinitThread();
     setupWorkerGlobals(ctx, data.initial_payload);
 
-    const src = std.Io.Dir.cwd().readFileAlloc(workerIo(), data.module_path, gpa, .limited(10 * 1024 * 1024)) catch {
+    var canon_buf: [perm.max_path]u8 = undefined;
+    const canon_path = perm.canonicalizeInput(data.module_path, &canon_buf) catch {
+        sendErrorToParent("could not read worker module");
+        return;
+    };
+    if (perm.global().checkModuleRead(perm.getEntryDir(), canon_path) == .denied) {
+        sendErrorToParent("PermissionDenied: Worker module read denied");
+        return;
+    }
+    const fd = safe_open.openPinnedReadNonBlocking(canon_path) catch {
+        sendErrorToParent("could not read worker module");
+        return;
+    };
+    defer safe_open.closeFd(fd);
+    const src = safe_open.readAllFromFd(gpa, fd, 10 * 1024 * 1024) catch {
         sendErrorToParent("could not read worker module");
         return;
     };

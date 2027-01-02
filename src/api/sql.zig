@@ -401,6 +401,9 @@ const EncodedParam = struct {
 };
 
 fn runTag(ctx: ?*c.Context, pool: *pg.Pool, tx: ?*pg.Tx, tx_obj: c.Value, argc: c_int, argv: [*c]c.Value) c.Value {
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        return deny.throw(ctx, "sql", .net, pool.config.host);
+    }
     if (argc < 1) {
         _ = c.throwTypeError(ctx, "sql must be used as a template tag");
         return c.JS_EXCEPTION;
@@ -858,6 +861,9 @@ fn txUnsafe(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 }
 
 fn runUnsafe(ctx: ?*c.Context, pool: *pg.Pool, tx: ?*pg.Tx, tx_obj: c.Value, argc: c_int, argv: [*c]c.Value) c.Value {
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        return deny.throw(ctx, "sql.unsafe", .net, pool.config.host);
+    }
     if (argc < 1) {
         _ = c.throwTypeError(ctx, "sql.unsafe requires a string");
         return c.JS_EXCEPTION;
@@ -960,6 +966,9 @@ fn jsBegin(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) 
         _ = c.throwTypeError(ctx, "no database pool");
         return c.JS_EXCEPTION;
     };
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        return deny.throw(ctx, "sql.begin", .net, pool.config.host);
+    }
     var cap: [2]c.Value = undefined;
     const promise = c.newPromiseCapability(ctx, &cap);
     if (c.isException(promise) != 0) return promise;
@@ -1005,6 +1014,9 @@ fn txEnd(ctx: ?*c.Context, this_val: c.Value, commit: bool) c.Value {
         return c.JS_EXCEPTION;
     }
     const pool = pg.txPool(tx);
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        return deny.throw(ctx, "sql.tx", .net, pool.config.host);
+    }
     var cap: [2]c.Value = undefined;
     const promise = c.newPromiseCapability(ctx, &cap);
     if (c.isException(promise) != 0) return promise;
@@ -1057,6 +1069,9 @@ fn jsConnect(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
         _ = c.throwTypeError(ctx, "no database pool");
         return c.JS_EXCEPTION;
     };
+    if (perm.global().checkNet(pool.config.host, pool.config.port) == .denied) {
+        return deny.throw(ctx, "sql.connect", .net, pool.config.host);
+    }
     var cap: [2]c.Value = undefined;
     const promise = c.newPromiseCapability(ctx, &cap);
     if (c.isException(promise) != 0) return promise;

@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 // ff init [-y|--yes] [<dir>] — npm-style interactive scaffolding.
 // Prompts: name, version, description, entry point, author, license.
@@ -79,21 +80,20 @@ pub fn run(io: Io, args: []const []const u8) !void {
     const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
     defer gpa.free(out);
 
-    // ── Write files (always overwrite) ──
-    const dir = Io.Dir.cwd();
+    // ── Write files (always overwrite, symlink-safe) ──
     const main_content =
         \\console.log("Hello from fairyfly!");
         \\
     ;
     const main_path = try std.fmt.allocPrint(gpa, "{s}{s}", .{ prefix, final_main });
     defer gpa.free(main_path);
-    dir.writeFile(io, .{ .sub_path = main_path, .data = main_content }) catch |err| {
+    safe_open.writeFileNoFollow(main_path, main_content, 0o644) catch |err| {
         cli.failWithHint("cannot write '{s}': {s}", .{ main_path, cli.fileErrText(err) }, "check permissions in this directory", .{});
     };
 
     const ff_path = try std.fmt.allocPrint(gpa, "{s}ff.json", .{prefix});
     defer gpa.free(ff_path);
-    dir.writeFile(io, .{ .sub_path = ff_path, .data = out }) catch |err| {
+    safe_open.writeFileNoFollow(ff_path, out, 0o644) catch |err| {
         cli.failWithHint("cannot write '{s}': {s}", .{ ff_path, cli.fileErrText(err) }, "check permissions in this directory", .{});
     };
 

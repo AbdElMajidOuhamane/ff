@@ -239,6 +239,10 @@ Details:
 - `ff --watch` forwards permission flags (placed after `--watch`) to the child it restarts.
 - `ff start` accepts permission flags anywhere in argv; `--cert` / `--key` are CLI
   configuration reads and are not gated by `--allow-read`.
+- Permission, deny, limit, and `--simple-sandbox` flags are parsed anywhere
+  before `--`. Wrapper scripts that forward untrusted trailing arguments should
+  place `--` before script arguments so user input cannot be parsed as runtime
+  flags.
 
 ## Programmatic sandbox (`ff.Sandbox`)
 
@@ -266,6 +270,13 @@ await sbx.close();
 
 Key security invariants:
 
+- **Requires `--allow-run`**: constructing or running `ff.Sandbox` spawns a
+  child `ff` process and therefore requires `--allow-run` (bare `--allow-run`,
+  `--allow-all`, or an explicit absolute path to the `ff` binary when it is
+  outside trusted system bin directories).
+- **Parent-death and timeout enforcement**: each child receives
+  `--wall-timeout=<timeoutMs>` and `FF_WATCH_PARENT=<parent_pid>`, and active
+  sandbox children are killed on `process.exit()` and runtime shutdown.
 - **Stateless per run**: every `run()` / `runFile()` spawns a fresh child `ff`
   process (self-exec only) and reaps it on exit, timeout (`SIGKILL`), or
   `close()`. No JS state or heap persists between runs.

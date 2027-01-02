@@ -180,9 +180,22 @@ const Db = struct {
     cache: std.StringArrayHashMapUnmanaged(CachedStmt),
     active_ops: u32 = 0,
     closed: bool = false,
+    is_memory: bool = true,
+    canon_buf: [perm.max_path]u8 = undefined,
+    canon_len: usize = 0,
 
-    fn init(handle: *sqlite_c.sqlite3) Db {
-        return .{ .handle = handle, .cache = .{} };
+    fn init(handle: *sqlite_c.sqlite3, canon_path: ?[]const u8) Db {
+        var d: Db = .{ .handle = handle, .cache = .{}, .is_memory = canon_path == null };
+        if (canon_path) |p| {
+            const n = @min(p.len, d.canon_buf.len);
+            @memcpy(d.canon_buf[0..n], p[0..n]);
+            d.canon_len = n;
+        }
+        return d;
+    }
+
+    fn canonPath(self: *const Db) []const u8 {
+        return self.canon_buf[0..self.canon_len];
     }
 
     fn enter(self: *Db) void {
@@ -630,6 +643,20 @@ fn buildRowObject(
     return obj;
 }
 
+fn checkDbPerm(ctx: ?*c.Context, db: *const Db, need_write: bool) bool {
+    if (db.is_memory) return true;
+    const p = db.canonPath();
+    if (perm.global().checkPathCanon(.read, p) == .denied) {
+        _ = deny.throw(ctx, "Database", .read, p);
+        return false;
+    }
+    if (need_write and perm.global().checkPathCanon(.write, p) == .denied) {
+        _ = deny.throw(ctx, "Database", .write, p);
+        return false;
+    }
+    return true;
+}
+
 // ── JS callback: db.exec(sql, params?) ───────────────────────────
 
 fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
@@ -666,6 +693,7 @@ fn jsExec(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         return c.JS_EXCEPTION;
     };
     defer db.finish(stmt);
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
 
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
@@ -725,6 +753,7 @@ fn jsRow(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) ca
         return c.JS_EXCEPTION;
     };
     defer db.finish(stmt);
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
 
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
@@ -788,6 +817,7 @@ fn jsRows(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         return c.JS_EXCEPTION;
     };
     defer db.finish(stmt);
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
 
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
@@ -940,6 +970,7 @@ fn jsStmtRun(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = s.stmt.?;
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
@@ -989,6 +1020,7 @@ fn jsStmtGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = s.stmt.?;
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
@@ -1039,6 +1071,7 @@ fn jsStmtAll(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
 
     const stmt = s.stmt.?;
+    if (!checkDbPerm(ctx, db, sqlite_c.sqlite3_stmt_readonly(stmt) == 0)) return c.JS_EXCEPTION;
     if (params.vals.len > 0) {
         bindCollectedParams(ctx, stmt, &params) catch {
             throwSqliteErr(ctx, db.handle);
@@ -1240,6 +1273,7 @@ fn jsExecNoArgs(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
     const sql_ptr = c.toCStringLen(ctx, &sql_len, argv[0]) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, sql_ptr);
     if (db.closed) return c.throwTypeError(ctx, "database is closed");
+    if (!checkDbPerm(ctx, db, true)) return c.JS_EXCEPTION;
 
     // B2c FIX: toCStringLen's buffer is already NUL-terminated — the old
     // allocSentinel copy existed only to terminate. Pass through directly.
@@ -1378,7 +1412,7 @@ fn jsOpen(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) c
         _ = sqlite_c.sqlite3_close_v2(db);
         return c.throwOutOfMemory(ctx);
     };
-    wrap.* = Db.init(db.?);
+    wrap.* = Db.init(db.?, if (is_memory) null else open_path);
     const obj = c.newObjectClass(ctx, db_class_id);
     c.setOpaque(obj, @ptrCast(wrap));
 
@@ -1476,7 +1510,7 @@ test "sqlite blocks ATTACH DATABASE and VACUUM INTO on :memory:" {
     _ = sqlite_c.sqlite3_limit(db, sqlite_c.SQLITE_LIMIT_ATTACHED, 0);
     _ = sqlite_c.sqlite3_set_authorizer(db, sqliteAuthorizer, null);
 
-    var wrap = Db.init(db.?);
+    var wrap = Db.init(db.?, null);
     defer {
         for (wrap.cache.keys(), wrap.cache.values()) |k, entry| {
             gpa.free(k);

@@ -11,10 +11,15 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     var it = init.minimal.args.iterate();
     _ = it.next();
     _ = it.next();
+    var after_dd = false;
     while (it.next()) |a| {
-        if (std.mem.eql(u8, a, "--write") or std.mem.eql(u8, a, "-w")) {
+        if (!after_dd and std.mem.eql(u8, a, "--")) {
+            after_dd = true;
+            continue;
+        }
+        if (!after_dd and (std.mem.eql(u8, a, "--write") or std.mem.eql(u8, a, "-w"))) {
             write = true;
-        } else if (std.mem.eql(u8, a, "--check")) {
+        } else if (!after_dd and std.mem.eql(u8, a, "--check")) {
             write = false;
         } else {
             try files.append(allocator, a);
@@ -25,7 +30,7 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     }
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    try argv.appendSlice(allocator, &.{ "npx", "--yes", "prettier", if (write) "--write" else "--check" });
+    try argv.appendSlice(allocator, &.{ "npx", "--yes", "prettier", if (write) "--write" else "--check", "--" });
     try argv.appendSlice(allocator, files.items);
 
     var child = std.process.spawn(io, .{

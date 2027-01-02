@@ -332,6 +332,18 @@ pub fn genOf(s: usize) u16 {
     return gens[s];
 }
 
+pub fn peerHost(h: Handle) ?[]const u8 {
+    if (!isValid(h)) return null;
+    const s: usize = h.slot;
+    return hosts[s];
+}
+
+pub fn peerPort(h: Handle) u16 {
+    if (!isValid(h)) return 0;
+    const s: usize = h.slot;
+    return ports[s];
+}
+
 fn nextMaskLocked(s: usize) [4]u8 {
     if (entropy_off[s] + 4 > ENTROPY_POOL_SIZE) {
         getRandomBytes(entropy_pool[s][0..]);
@@ -922,6 +934,10 @@ fn handleData(s: usize, cn: *http.Client.Connection, hdr: ws.FrameHdr, payload: 
 }
 
 fn handleFrame(s: usize, cn: *http.Client.Connection, hdr: ws.FrameHdr, payload: []const u8) bool {
+    if (perm.global().checkNet(hosts[s], ports[s]) == .denied) {
+        _ = initiateClose(s, cn, 1008, "permission revoked");
+        return false;
+    }
     // The predicates in ws_native existed but were only wired into the server
     // path, so reserved opcodes reached JS as text and oversized/fragmented
     // PINGs were echoed (an amplification primitive). Enforce them here.

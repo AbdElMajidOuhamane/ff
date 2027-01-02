@@ -325,10 +325,9 @@ fn upsertFfJson(gpa: Alloc, io: Io, name: []const u8, ver: []const u8) !void {
     }
     const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
     defer gpa.free(out);
-    dir.writeFile(io, .{ .sub_path = "ff.json.tmp", .data = out }) catch |err| {
+    safe_open.atomicWriteNoFollow("ff.json.tmp", "ff.json", out) catch |err| {
         cli.failWithHint("cannot write ff.json: {s}", .{cli.fileErrText(err)}, "check disk space and permissions", .{});
     };
-    try Io.Dir.cwd().rename("ff.json.tmp", Io.Dir.cwd(), "ff.json", io);
 }
 
 fn installAll(io: Io) !void {
@@ -469,9 +468,14 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
 
     const dest = try std.fmt.allocPrint(gpa, "node_modules/{s}", .{name});
     defer gpa.free(dest);
-    dir.deleteTree(io, dest) catch {};
-    dir.deleteFile(io, dest) catch {};
-    dir.createDirPath(io, dest) catch |err| {
+    safe_open.mkdirsRelNoFollow("node_modules") catch |err| {
+        cli.failWithHint("refusing to use node_modules: {s}", .{cli.fileErrText(err)}, "ensure node_modules is a real directory, not a symlink", .{});
+    };
+    safe_open.removeNodeModuleNoFollow(name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => cli.failWithHint("refusing to replace '{s}': {s}", .{ dest, cli.fileErrText(err) }, "ensure node_modules contains no symlinks", .{}),
+    };
+    safe_open.mkdirsRelNoFollow(dest) catch |err| {
         cli.failWithHint("cannot create '{s}': {s}", .{ dest, cli.fileErrText(err) }, "check disk space and permissions", .{});
     };
 
@@ -484,7 +488,7 @@ fn installDist(io: Io, gpa: Alloc, name: []const u8, version: []const u8, tarbal
 
     const pj_dst = try std.fmt.allocPrint(gpa, "{s}/package.json", .{dest});
     defer gpa.free(pj_dst);
-    dir.writeFile(io, .{ .sub_path = pj_dst, .data = pj_bytes }) catch |err| {
+    safe_open.writeFileNoFollow(pj_dst, pj_bytes, 0o644) catch |err| {
         cli.failWithHint("cannot write '{s}': {s}", .{ pj_dst, cli.fileErrText(err) }, "check disk space and permissions", .{});
     };
 
@@ -1228,10 +1232,9 @@ const Tree = struct {
         }
         const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
         defer gpa.free(out);
-        dir.writeFile(io, .{ .sub_path = "ff.lock.tmp", .data = out }) catch |err| {
+        safe_open.atomicWriteNoFollow("ff.lock.tmp", "ff.lock", out) catch |err| {
             cli.failWithHint("cannot write ff.lock: {s}", .{cli.fileErrText(err)}, "check disk space and permissions", .{});
         };
-        try Io.Dir.cwd().rename("ff.lock.tmp", Io.Dir.cwd(), "ff.lock", io);
         if (migrated) cli.bullet("migrated ff.lock to v2 format", .{});
     }
 };
@@ -1340,9 +1343,9 @@ fn gateAndCopyDirFd(
             defer gpa.free(src);
             try gateSource(s_path, src);
             if (std.fs.path.dirname(d_path)) |parent| {
-                base.createDirPath(io, parent) catch {};
+                try safe_open.mkdirsNoFollow(parent);
             }
-            try base.writeFile(io, .{ .sub_path = d_path, .data = src });
+            try safe_open.writeFileNoFollow(d_path, src, 0o644);
             total += 1;
         }
     }
@@ -1720,9 +1723,11 @@ fn copyClosure(
             return err;
         };
         if (std.fs.path.dirname(dp)) |parent| {
-            dir.createDirPath(io, parent) catch {};
+            safe_open.mkdirsRelNoFollow(parent) catch |err| {
+                cli.failWithHint("cannot create '{s}': {s}", .{ parent, cli.fileErrText(err) }, "ensure node_modules contains no symlinks", .{});
+            };
         }
-        dir.writeFile(io, .{ .sub_path = dp, .data = found.bytes }) catch |err| {
+        safe_open.writeFileNoFollow(dp, found.bytes, 0o644) catch |err| {
             cli.failWithHint("cannot write '{s}': {s}", .{ dp, cli.fileErrText(err) }, "check disk space and permissions", .{});
         };
         if (written) |w| try w.append(gpa, try gpa.dupe(u8, dp));

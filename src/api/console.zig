@@ -103,11 +103,38 @@ fn consoleDetailCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv:
     return c.JS_UNDEFINED;
 }
 
-// ── console.time / timeLog / timeEnd (CHANGED) ──
-// One map entry per label — developer-cold path (skill anti-pattern #7:
-// deliberately not denser than this).
+// ── console.time / timeLog / timeEnd ──
 const TimerMap = std.StringHashMap(i64);
-var timers: TimerMap = TimerMap.init(std.heap.smp_allocator);
+threadlocal var timers: ?TimerMap = null;
+
+fn timerMap() *TimerMap {
+    if (timers == null) {
+        timers = TimerMap.init(std.heap.smp_allocator);
+    }
+    return &timers.?;
+}
+
+pub fn deinitThread() void {
+    if (timers) |*map| {
+        var it = map.keyIterator();
+        while (it.next()) |k| {
+            std.heap.smp_allocator.free(k.*);
+        }
+        map.deinit();
+        timers = null;
+    }
+}
+
+fn writeLogLine(line: []const u8) void {
+    const requested = line.len;
+    const allowed = takeLogBudget(requested, limits.get().max_log_bytes, &log_bytes_written);
+    if (allowed > 0) {
+        std.debug.print("{s}", .{line[0..allowed]});
+    }
+    if (allowed < requested and !log_truncated_noticed.swap(true, .acq_rel)) {
+        std.debug.print("\n[console] log limit exceeded; further output suppressed\n", .{});
+    }
+}
 
 fn nowMs() i64 {
     var ts: std.c.timespec = undefined;
@@ -115,21 +142,31 @@ fn nowMs() i64 {
     return @as(i64, ts.sec) * std.time.ms_per_s + @divTrunc(ts.nsec, std.time.ns_per_ms);
 }
 
-/// Borrowed label slice — valid until freeCString (callers copy when storing).
-fn labelArg(ctx: ?*c.Context, argc: c_int, argv: [*c]c.Value) ?[]const u8 {
-    if (argc < 1) return "default";
+const Label = struct {
+    ctx: ?*c.Context,
+    cstr: ?[*c]const u8,
+    slice: []const u8,
+
+    fn deinit(self: Label) void {
+        if (self.cstr) |p| c.freeCString(self.ctx, p);
+    }
+};
+
+fn acquireLabel(ctx: ?*c.Context, argc: c_int, argv: [*c]c.Value) ?Label {
+    if (argc < 1) return .{ .ctx = ctx, .cstr = null, .slice = "default" };
     const cstr = c.toCString(ctx, argv[0]) orelse return null;
-    defer c.freeCString(ctx, cstr);
-    return std.mem.span(cstr);
+    return .{ .ctx = ctx, .cstr = cstr, .slice = std.mem.span(cstr) };
 }
 
 fn consoleTimeCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
-    const label = labelArg(ctx, argc, argv) orelse return c.JS_EXCEPTION;
-    const gop = timers.getOrPut(label) catch return c.JS_EXCEPTION;
+    const label = acquireLabel(ctx, argc, argv) orelse return c.JS_EXCEPTION;
+    defer label.deinit();
+    const map = timerMap();
+    const gop = map.getOrPut(label.slice) catch return c.JS_EXCEPTION;
     if (!gop.found_existing) {
-        gop.key_ptr.* = std.heap.smp_allocator.dupe(u8, label) catch {
-            _ = timers.remove(label);
+        gop.key_ptr.* = std.heap.smp_allocator.dupe(u8, label.slice) catch {
+            _ = map.remove(label.slice);
             return c.JS_EXCEPTION;
         };
     }
@@ -139,23 +176,33 @@ fn consoleTimeCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [
 
 fn consoleTimeLogCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
-    const label = labelArg(ctx, argc, argv) orelse return c.JS_EXCEPTION;
-    const start = timers.get(label) orelse {
-        std.debug.print("warning: unknown timer '{s}'\n", .{label});
+    const label = acquireLabel(ctx, argc, argv) orelse return c.JS_EXCEPTION;
+    defer label.deinit();
+    const map = timerMap();
+    var buf: [LINE_MAX]u8 = undefined;
+    const start = map.get(label.slice) orelse {
+        const msg = std.fmt.bufPrint(&buf, "warning: unknown timer '{s}'\n", .{label.slice}) catch "warning: unknown timer\n";
+        writeLogLine(msg);
         return c.JS_UNDEFINED;
     };
-    std.debug.print("{s}: {d}ms\n", .{ label, nowMs() - start });
+    const msg = std.fmt.bufPrint(&buf, "{s}: {d}ms\n", .{ label.slice, nowMs() - start }) catch "timer overflow\n";
+    writeLogLine(msg);
     return c.JS_UNDEFINED;
 }
 
 fn consoleTimeEndCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     _ = this_val;
-    const label = labelArg(ctx, argc, argv) orelse return c.JS_EXCEPTION;
-    if (timers.fetchRemove(label)) |kv| {
+    const label = acquireLabel(ctx, argc, argv) orelse return c.JS_EXCEPTION;
+    defer label.deinit();
+    const map = timerMap();
+    var buf: [LINE_MAX]u8 = undefined;
+    if (map.fetchRemove(label.slice)) |kv| {
         defer std.heap.smp_allocator.free(kv.key);
-        std.debug.print("{s}: {d}ms\n", .{ label, nowMs() - kv.value });
+        const msg = std.fmt.bufPrint(&buf, "{s}: {d}ms\n", .{ label.slice, nowMs() - kv.value }) catch "timer overflow\n";
+        writeLogLine(msg);
     } else {
-        std.debug.print("warning: unknown timer '{s}'\n", .{label});
+        const msg = std.fmt.bufPrint(&buf, "warning: unknown timer '{s}'\n", .{label.slice}) catch "warning: unknown timer\n";
+        writeLogLine(msg);
     }
     return c.JS_UNDEFINED;
 }
@@ -212,4 +259,29 @@ test "takeLogBudget enforces cap without overflow" {
     try std.testing.expectEqual(@as(usize, 12), takeLogBudget(20, 32, &written));
     try std.testing.expectEqual(@as(usize, 0), takeLogBudget(10, 32, &written));
     try std.testing.expectEqual(@as(usize, 32), written.load(.acquire));
+}
+
+test "console.time/timeLog/timeEnd handle dynamic and default labels cleanly" {
+    const rt = c.newRuntime() orelse return error.OutOfMemory;
+    defer c.freeRuntime(rt);
+    const ctx = c.newContext(rt) orelse return error.OutOfMemory;
+    defer c.freeContext(ctx);
+    setup(ctx);
+    defer deinitThread();
+
+    const script =
+        \\console.time("lbl");
+        \\console.time("lbl");
+        \\console.timeLog("lbl");
+        \\console.timeEnd("lbl");
+        \\console.timeLog("missing");
+        \\console.timeEnd("missing");
+        \\console.time();
+        \\console.timeEnd();
+        \\true;
+    ;
+    const res = c.eval(ctx, script.ptr, script.len, "<console-time-test>", c.EVAL_TYPE_GLOBAL);
+    defer c.freeValue(ctx, res);
+    try std.testing.expect(c.isException(res) == 0);
+    try std.testing.expect(c.toBool(ctx, res) == 1);
 }

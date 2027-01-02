@@ -631,18 +631,36 @@ fn currentCwd() ![]const u8 {
     return cwd_buf[0..cwd_len];
 }
 
-pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "--env-file") or
+pub fn isWatchFlagWithValue(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--ca") or
+        std.mem.eql(u8, arg, "--env-file") or
         std.mem.eql(u8, arg, "--max-heap") or
         std.mem.eql(u8, arg, "--max-stack") or
         std.mem.eql(u8, arg, "--worker-heap") or
         std.mem.eql(u8, arg, "--cpu-budget") or
         std.mem.eql(u8, arg, "--wall-timeout") or
         std.mem.eql(u8, arg, "--max-log-bytes") or
-        std.mem.eql(u8, arg, "--max-connections") or
+        std.mem.eql(u8, arg, "--max-connections");
+}
+
+pub fn isWatchStandaloneFlag(arg: []const u8) bool {
+    return isPermissionFlag(arg) or
+        std.mem.eql(u8, arg, "--simple-sandbox") or
+        std.mem.startsWith(u8, arg, "--max-heap=") or
+        std.mem.startsWith(u8, arg, "--max-stack=") or
+        std.mem.startsWith(u8, arg, "--worker-heap=") or
+        std.mem.startsWith(u8, arg, "--cpu-budget=") or
+        std.mem.startsWith(u8, arg, "--wall-timeout=") or
+        std.mem.startsWith(u8, arg, "--env-file=") or
+        std.mem.startsWith(u8, arg, "--max-log-bytes=") or
+        std.mem.startsWith(u8, arg, "--max-connections=") or
+        std.mem.startsWith(u8, arg, "--ca=");
+}
+
+pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
+    return isWatchFlagWithValue(arg) or
         std.mem.eql(u8, arg, "--port") or
         std.mem.eql(u8, arg, "--embed") or
-        std.mem.eql(u8, arg, "--ca") or
         std.mem.eql(u8, arg, "--cert") or
         std.mem.eql(u8, arg, "--key") or
         std.mem.eql(u8, arg, "-o") or
@@ -651,24 +669,11 @@ pub fn isRuntimeFlagWithValue(arg: []const u8) bool {
         std.mem.eql(u8, arg, "--eval");
 }
 
-fn isSubcommandToken(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "run") or
-        std.mem.eql(u8, arg, "start") or
-        std.mem.eql(u8, arg, "sever") or
-        std.mem.eql(u8, arg, "compile") or
-        std.mem.eql(u8, arg, "test") or
-        std.mem.eql(u8, arg, "imprint") or
-        std.mem.eql(u8, arg, "install") or
-        std.mem.eql(u8, arg, "uninstall") or
-        std.mem.eql(u8, arg, "init") or
-        std.mem.eql(u8, arg, "doctor") or
-        std.mem.eql(u8, arg, "repl");
-}
-
-/// Returns the end index of runtime flags before `--` or the first positional script argument.
+/// Returns the end index of runtime flags before `--`.
+/// Positional script arguments do not terminate scanning so trailing
+/// `--allow-*`, `--deny-*`, limit, and sandbox flags are always honored.
 pub fn runtimeArgsEnd(args: []const []const u8) usize {
     var i: usize = 1; // skip argv[0]
-    var saw_subcmd = false;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (std.mem.eql(u8, a, "--")) return i;
@@ -678,11 +683,6 @@ pub fn runtimeArgsEnd(args: []const []const u8) usize {
             }
             continue;
         }
-        if (!saw_subcmd and isSubcommandToken(a)) {
-            saw_subcmd = true;
-            continue;
-        }
-        return i;
     }
     return args.len;
 }
@@ -1620,11 +1620,14 @@ test "Config.isAllowed and Config.revoke across all categories" {
     try std.testing.expect(isPrivateIpv6(.{ 0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
     try std.testing.expect(isPrivateIpv6(.{ 0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }));
 
-    // Issue #7: runtimeArgsEnd stops at `--` and first script positional arg
-    try std.testing.expectEqual(@as(usize, 2), runtimeArgsEnd(&.{ "ff", "--allow-read=/tmp", "app.js", "--allow-all" }));
-    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "run", "--allow-net", "app.js", "--allow-all" }));
-    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "--max-heap", "64MB", "app.js", "--allow-all" }));
+    // runtimeArgsEnd scans all args before `--` and skips flag operand values (e.g. -e).
+    try std.testing.expectEqual(@as(usize, 4), runtimeArgsEnd(&.{ "ff", "--allow-read=/tmp", "app.js", "--deny-read=/etc" }));
+    try std.testing.expectEqual(@as(usize, 5), runtimeArgsEnd(&.{ "ff", "run", "--allow-net", "app.js", "--deny-private-net" }));
+    try std.testing.expectEqual(@as(usize, 4), runtimeArgsEnd(&.{ "ff", "--max-heap", "64MB", "app.js", "--", "--allow-all" }));
     try std.testing.expectEqual(@as(usize, 2), runtimeArgsEnd(&.{ "ff", "--allow-read", "--", "--allow-all" }));
+    try std.testing.expectEqual(@as(usize, 4), runtimeArgsEnd(&.{ "ff", "-e", "--", "--deny-net" }));
+    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "app.js", "--simple-sandbox" }));
+    try std.testing.expectEqual(@as(usize, 4), runtimeArgsEnd(&.{ "ff", "test", "myfilter", "--allow-net" }));
 
     // IPv4-mapped IPv6 unwraps to IPv4 for --deny-net and checkResolvedIp
     const v4_deny_cfg = try Config.parse(arena.allocator(), &.{ "--allow-net", "--deny-net=127.0.0.1" });
@@ -1646,7 +1649,18 @@ test "Config.isAllowed and Config.revoke across all categories" {
 
     // start, sever, --ca, --cert, --key must not terminate flag scanning early
     try std.testing.expectEqual(@as(usize, 5), runtimeArgsEnd(&.{ "ff", "--allow-all", "start", "--deny-read=/etc", "--deny-private-net" }));
-    try std.testing.expectEqual(@as(usize, 3), runtimeArgsEnd(&.{ "ff", "sever", "--deny-write=/tmp", "pkg" }));
-    try std.testing.expectEqual(@as(usize, 5), runtimeArgsEnd(&.{ "ff", "--allow-net", "--ca", "/tmp/ca.pem", "--deny-net=127.0.0.1", "app.js" }));
+    try std.testing.expectEqual(@as(usize, 4), runtimeArgsEnd(&.{ "ff", "sever", "--deny-write=/tmp", "pkg" }));
+    try std.testing.expectEqual(@as(usize, 6), runtimeArgsEnd(&.{ "ff", "--allow-net", "--ca", "/tmp/ca.pem", "--deny-net=127.0.0.1", "app.js" }));
     try std.testing.expectEqual(@as(usize, 7), runtimeArgsEnd(&.{ "ff", "--cert", "c.pem", "--key", "k.pem", "start", "--deny-read=/etc" }));
+
+    // Watch flag classifiers include runtime limits/sandbox/ca and exclude -e/--eval
+    try std.testing.expect(isWatchFlagWithValue("--ca"));
+    try std.testing.expect(isWatchFlagWithValue("--max-heap"));
+    try std.testing.expect(isWatchFlagWithValue("--wall-timeout"));
+    try std.testing.expect(!isWatchFlagWithValue("-e"));
+    try std.testing.expect(!isWatchFlagWithValue("--eval"));
+    try std.testing.expect(isWatchStandaloneFlag("--simple-sandbox"));
+    try std.testing.expect(isWatchStandaloneFlag("--max-heap=16MB"));
+    try std.testing.expect(isWatchStandaloneFlag("--allow-net"));
+    try std.testing.expect(!isWatchStandaloneFlag("-e"));
 }

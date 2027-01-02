@@ -14,6 +14,7 @@ const async_fetch = @import("../net/async_fetch.zig");
 const http_native = @import("../net/http_native.zig");
 const pg_client = @import("../net/pg_client.zig");
 const child_process = @import("child_process.zig");
+const sandbox_api = @import("sandbox_api.zig");
 
 const Io = std.Io;
 
@@ -347,6 +348,7 @@ fn exitCallback(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
         const clamped: i64 = @max(0, @min(pres, 255));
         code = @intCast(clamped);
     }
+    sandbox_api.killAllActive();
     std.process.exit(code);
 }
 

@@ -9,6 +9,8 @@ const permissions = @import("security/permissions.zig");
 const sandbox = @import("security/sandbox.zig");
 const child_process_api = @import("api/child_process.zig");
 const process_api = @import("api/process.zig");
+const sandbox_api = @import("api/sandbox_api.zig");
+const console_api = @import("api/console.zig");
 const stdio = @import("api/stdio.zig");
 const limits = @import("util/limits.zig");
 const interrupt = @import("engine/interrupt.zig");
@@ -61,18 +63,38 @@ fn parseCommand(arg: []const u8) Command {
     return .file;
 }
 fn shutdownRuntime(runtime: *engine.Runtime) void {
+    sandbox_api.killAllActive();
+    console_api.deinitThread();
     engine.deinitNetwork();
     runtime.deinitEventLoop();
     runtime.deinit();
 }
 fn parseCaFlag(init: std.process.Init) void {
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(std.heap.page_allocator);
     var it = init.minimal.args.iterate();
-    while (it.next()) |a| {
+    while (it.next()) |a| list.append(std.heap.page_allocator, a) catch return;
+    const end = permissions.runtimeArgsEnd(list.items);
+    var i: usize = 1;
+    while (i < end) : (i += 1) {
+        const a = list.items[i];
         if (std.mem.eql(u8, a, "--ca")) {
-            tls.ca_file = it.next() orelse {
+            if (i + 1 >= end) {
                 cli.failWithHint("--ca requires a path", .{}, "usage: ff <file> --ca <path>", .{});
-            };
+            }
+            tls.ca_file = list.items[i + 1];
             return;
+        }
+        if (std.mem.startsWith(u8, a, "--ca=")) {
+            const val = a["--ca=".len..];
+            if (val.len == 0) {
+                cli.failWithHint("--ca requires a path", .{}, "usage: ff <file> --ca <path>", .{});
+            }
+            tls.ca_file = val;
+            return;
+        }
+        if (permissions.isRuntimeFlagWithValue(a) and i + 1 < end) {
+            i += 1;
         }
     }
 }
@@ -384,16 +406,24 @@ fn run(init: std.process.Init) !void {
         .fmt => try fmt_cmd.run(init.io, init),
         .watch => {
             var target: ?[]const u8 = null;
+            var after_dd = false;
             var forward = std.ArrayList([]const u8).empty;
             defer forward.deinit(std.heap.page_allocator);
             while (args_iter.next()) |a| {
-                if (std.mem.eql(u8, a, "--ca")) {
+                if (after_dd) {
+                    try forward.append(std.heap.page_allocator, a);
+                    continue;
+                }
+                if (std.mem.eql(u8, a, "--")) {
+                    after_dd = true;
+                    try forward.append(std.heap.page_allocator, a);
+                } else if (permissions.isWatchFlagWithValue(a)) {
                     const v = args_iter.next() orelse {
-                        cli.failWithHint("--ca requires a path", .{}, "usage: ff --watch <file|start> --ca <path>", .{});
+                        cli.failWithHint("{s} requires a value", .{a}, "usage: ff --watch <file|start> {s} <value>", .{a});
                     };
                     try forward.append(std.heap.page_allocator, a);
                     try forward.append(std.heap.page_allocator, v);
-                } else if (permissions.isPermissionFlag(a)) {
+                } else if (permissions.isWatchStandaloneFlag(a)) {
                     try forward.append(std.heap.page_allocator, a);
                 } else if (target == null) {
                     target = a;

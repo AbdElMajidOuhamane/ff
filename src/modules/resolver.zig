@@ -72,7 +72,9 @@ fn resolveBare(allocator: Allocator, importer_dir: []const u8, specifier: []cons
         const cand = try std.fmt.allocPrint(allocator, "{s}/node_modules/{s}", .{ dir, pkg });
         defer allocator.free(cand);
         if (first == null) first = try allocator.dupe(u8, cand);
-        if (try resolvePackageDir(allocator, cand, rest)) |hit| return hit;
+        if (perm.global().checkModuleRead(perm.getEntryDir(), cand) == .allowed) {
+            if (try resolvePackageDir(allocator, cand, rest)) |hit| return hit;
+        }
         if (std.mem.lastIndexOfScalar(u8, dir, '/')) |i| {
             const parent = try allocator.dupe(u8, dir[0..i]);
             allocator.free(dir);
@@ -133,6 +135,9 @@ fn verifiedJoin(allocator: Allocator, pkgdir: []const u8, target: []const u8) ![
     const clean = if (std.mem.startsWith(u8, target, "./")) target[2..] else target;
     const cand = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pkgdir, clean });
     defer allocator.free(cand);
+    if (perm.global().checkModuleRead(perm.getEntryDir(), cand) == .denied) {
+        return try allocator.dupe(u8, cand);
+    }
     if (!pathExists(allocator, cand)) {
         std.debug.print("could not load module filename '{s}'\n", .{cand});
         return error.ModuleNotFound;

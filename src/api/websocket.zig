@@ -1,6 +1,7 @@
 const c = @import("../c.zig").c;
 const http_native = @import("../net/http_native.zig");
 const ws = @import("../net/ws_native.zig");
+const deny = @import("../security/deny.zig");
 const std = @import("std");
 
 pub var ws_class_id: c.ClassID = 0;
@@ -92,6 +93,10 @@ fn socketSend(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
     const cstr = c.toCStringLen(ctx, &ulen, arg) orelse return c.JS_EXCEPTION;
     defer c.freeCString(ctx, cstr);
     const id = liveSlot(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (!http_native.isListenAllowed()) {
+        http_native.wsRevokeClose(id);
+        return deny.throw(ctx, "WebSocket.send", .net, http_native.listenHostSlice());
+    }
     const slice = cstr[0..ulen];
     if (std.unicode.utf8ValidateSlice(slice)) {
         http_native.wsSendTextSlice(id, slice);
@@ -129,6 +134,10 @@ fn backingBytes(ctx: ?*c.Context, arg: c.Value) ?[]const u8 {
 
 fn socketSendBinary(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
     const id = liveSlot(ctx, this_val) orelse return c.JS_UNDEFINED;
+    if (!http_native.isListenAllowed()) {
+        http_native.wsRevokeClose(id);
+        return deny.throw(ctx, "WebSocket.sendBinary", .net, http_native.listenHostSlice());
+    }
     if (argc < 1) return c.JS_UNDEFINED;
     const bytes = backingBytes(ctx, argv[0]) orelse return c.JS_UNDEFINED;
     http_native.wsSendBinary(id, bytes);

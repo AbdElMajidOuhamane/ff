@@ -144,6 +144,7 @@ process.stdout.write(JSON.stringify({ data, deniedRead, deniedWrite }));
   await test("scoped allowEnv passes safe var and blocks dangerous keys", async () => {
     const res = await runSelf(
       [
+        "--allow-run",
         "--allow-env=SANDBOX_SAFE_VAR",
         "-e",
         `
@@ -176,6 +177,7 @@ sbx.run('process.stdout.write(JSON.stringify({ safe: process.env.SANDBOX_SAFE_VA
   // 7. Strict privilege attenuation when parent is narrower
   await test("strict attenuation enforced against narrower parent", async () => {
     const res = await runSelf([
+      "--allow-run",
       `--allow-read=${tmpBase}`,
       "-e",
       `
@@ -316,6 +318,7 @@ process.stdout.write(JSON.stringify({ readDenied, netDenied, writeDenied }));
   // 13. permissions.revoke invalidates subsequent sandbox run
   await test("permissions.revoke blocks subsequent sandbox run", async () => {
     const res = await runSelf([
+      "--allow-run",
       `--allow-read=${tmpBase}`,
       "-e",
       `
@@ -368,6 +371,7 @@ try {
   // 16. Comma-containing parent deny path fails closed
   await test("comma-containing deny path fails closed", async () => {
     const res = await runSelf([
+      "--allow-run",
       `--allow-read=${tmpBase}`,
       "-e",
       `
@@ -430,6 +434,45 @@ import("./secret.js").then(
     const r = await sbx.run("--allow-all");
     assert(r.exitCode !== 0, "invalid JS should fail");
     await sbx.close();
+  });
+
+  // 20. ff.Sandbox requires --allow-run
+  await test("ff.Sandbox denied without --allow-run", async () => {
+    const res = await runSelf([
+      "-e",
+      `
+try {
+  new ff.Sandbox();
+  process.stdout.write("ALLOWED");
+} catch (e) {
+  process.stdout.write("DENIED:" + (e && e.name ? e.name : e));
+}
+`,
+    ]);
+    assert(res.code === 0, `child failed: ${res.stderr}`);
+    assert(res.stdout.startsWith("DENIED:"), `expected denial without --allow-run, got ${JSON.stringify(res.stdout)}`);
+  });
+
+  // 21. process.exit kills active sandbox child (no orphan left behind)
+  await test("process.exit kills active sandbox child", async () => {
+    const marker = `FF_SBX_ORPHAN_${process.pid}_${Date.now()}`;
+    const res = await runSelf([
+      "--allow-run",
+      "-e",
+      `
+const s = new ff.Sandbox({ timeoutMs: 60000 });
+s.run(${JSON.stringify(`const ${marker} = 1; while (true) {}`)});
+setTimeout(() => process.exit(0), 150);
+`,
+    ]);
+    assert(res.code === 0, `parent failed: ${res.stderr}`);
+    await new Promise((r) => setTimeout(r, 150));
+    const chk = child_process.spawn("sh", ["-c", `ps ax -o command | grep -F ${marker} | grep -v grep | wc -l`], {
+      stdio: "pipe",
+    });
+    await chk.wait();
+    const count = parseInt(decode(chk.stdout).trim(), 10);
+    assert(count === 0, `expected 0 orphaned sandbox children, found ${count}`);
   });
 
   fs.rm(tmpBase, { recursive: true });

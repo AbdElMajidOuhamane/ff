@@ -42,17 +42,45 @@ fn throwKvErr(ctx: ?*c.Context, err: anyerror) c.Value {
     };
 }
 
-fn getStoreOpaque(ctx: ?*c.Context, this_val: c.Value) ?*KvStore {
+const KvWrap = struct {
+    store: KvStore,
+    is_memory: bool = true,
+    canon_buf: [perm.max_path]u8 = undefined,
+    canon_len: usize = 0,
+
+    fn canonPath(self: *const KvWrap) []const u8 {
+        return self.canon_buf[0..self.canon_len];
+    }
+};
+
+fn getWrapOpaque(ctx: ?*c.Context, this_val: c.Value) ?*KvWrap {
     const ptr = c.getOpaque2(ctx, this_val, kv_class_id) orelse return null;
     return @ptrCast(@alignCast(ptr));
+}
+
+fn checkKvPerm(ctx: ?*c.Context, wrap: *const KvWrap, need_write: bool) bool {
+    if (wrap.is_memory) return true;
+    const p = wrap.canonPath();
+    if (need_write) {
+        if (perm.global().checkPathCanon(.write, p) == .denied) {
+            _ = deny.throw(ctx, "KV", .write, p);
+            return false;
+        }
+    } else {
+        if (perm.global().checkPathCanon(.read, p) == .denied) {
+            _ = deny.throw(ctx, "KV", .read, p);
+            return false;
+        }
+    }
+    return true;
 }
 
 fn kvFinalizer(rt: ?*c.Runtime, val: c.Value) callconv(.c) void {
     _ = rt;
     const ptr = c.getOpaque(val, kv_class_id) orelse return;
-    const store: *KvStore = @ptrCast(@alignCast(ptr));
-    store.deinit();
-    gpa.destroy(store);
+    const wrap: *KvWrap = @ptrCast(@alignCast(ptr));
+    wrap.store.deinit();
+    gpa.destroy(wrap);
 }
 
 // Extract TypedArray / ArrayBuffer slice if `v` is binary.
@@ -260,29 +288,39 @@ fn jsKvOpen(ctx: ?*c.Context, _: c.Value, argc: c_int, argv: [*c]c.Value) callco
         break :blk canon;
     };
 
-    const store = gpa.create(KvStore) catch return c.throwOutOfMemory(ctx);
-    store.* = (if (is_memory)
-        KvStore.openMemory(gpa, opts)
-    else
-        KvStore.openFileCanonAt(gpa, open_path, opts, nowMs())) catch |err| {
-        gpa.destroy(store);
-        return throwKvErr(ctx, err);
+    const wrap = gpa.create(KvWrap) catch return c.throwOutOfMemory(ctx);
+    wrap.* = .{
+        .store = (if (is_memory)
+            KvStore.openMemory(gpa, opts)
+        else
+            KvStore.openFileCanonAt(gpa, open_path, opts, nowMs())) catch |err| {
+            gpa.destroy(wrap);
+            return throwKvErr(ctx, err);
+        },
+        .is_memory = is_memory,
     };
+    if (!is_memory) {
+        const n = @min(open_path.len, wrap.canon_buf.len);
+        @memcpy(wrap.canon_buf[0..n], open_path[0..n]);
+        wrap.canon_len = n;
+    }
 
     const obj = c.newObjectClass(ctx, kv_class_id);
     if (c.isException(obj) != 0) {
-        store.deinit();
-        gpa.destroy(store);
+        wrap.store.deinit();
+        gpa.destroy(wrap);
         return obj;
     }
-    c.setOpaque(obj, store);
+    c.setOpaque(obj, wrap);
     return obj;
 }
 
 // ── Prototype Methods ────────────────────────────────────────────────────
 
 fn jsKvGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, false)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.get(key) requires a string key");
 
     var klen: usize = 0;
@@ -294,7 +332,9 @@ fn jsKvGet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) 
 }
 
 fn jsKvGetEntry(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, false)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.getEntry(key) requires a string key");
 
     var klen: usize = 0;
@@ -306,7 +346,9 @@ fn jsKvGetEntry(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Va
 }
 
 fn jsKvSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 2 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.set(key, value, options?) requires a string key and value");
 
     var klen: usize = 0;
@@ -330,7 +372,9 @@ fn jsKvSet(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) 
 }
 
 fn jsKvHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, false)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.has(key) requires a string key");
 
     var klen: usize = 0;
@@ -342,7 +386,9 @@ fn jsKvHas(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) 
 }
 
 fn jsKvDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.delete(key) requires a string key");
 
     var klen: usize = 0;
@@ -354,7 +400,9 @@ fn jsKvDelete(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Valu
 }
 
 fn jsKvIncr(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isString(argv[0]) == 0) return c.throwTypeError(ctx, "KV.incr(key, delta?, options?) requires a string key");
 
     var klen: usize = 0;
@@ -379,7 +427,9 @@ fn jsKvIncr(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 }
 
 fn jsKvList(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, false)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
 
     var opts: ListOptions = .{};
     var keys_only = false;
@@ -462,7 +512,9 @@ fn jsKvList(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value)
 }
 
 fn jsKvBatch(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     if (argc < 1 or c.isArray(ctx, argv[0]) == 0) return c.throwTypeError(ctx, "KV.batch(ops) requires an array");
 
     const len_v = c.getPropertyStr(ctx, argv[0], "length");
@@ -558,7 +610,9 @@ fn jsKvBatch(ctx: ?*c.Context, this_val: c.Value, argc: c_int, argv: [*c]c.Value
 }
 
 fn jsKvCompact(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     const cs = store.compactAt(nowMs()) catch |err| return throwKvErr(ctx, err);
 
     const out = c.newObject(ctx);
@@ -570,7 +624,9 @@ fn jsKvCompact(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) ca
 }
 
 fn jsKvStats(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, false)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     const st = store.stats();
 
     const out = c.newObject(ctx);
@@ -585,14 +641,16 @@ fn jsKvStats(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) call
 }
 
 fn jsKvClear(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    if (!checkKvPerm(ctx, wrap, true)) return c.JS_EXCEPTION;
+    const store = &wrap.store;
     store.clearAt() catch |err| return throwKvErr(ctx, err);
     return c.JS_UNDEFINED;
 }
 
 fn jsKvClose(ctx: ?*c.Context, this_val: c.Value, _: c_int, _: [*c]c.Value) callconv(.c) c.Value {
-    const store = getStoreOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
-    store.close();
+    const wrap = getWrapOpaque(ctx, this_val) orelse return c.JS_EXCEPTION;
+    wrap.store.close();
     return c.JS_UNDEFINED;
 }
 

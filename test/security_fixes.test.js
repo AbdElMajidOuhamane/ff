@@ -1528,4 +1528,449 @@ u.close();
   check("unbound UDP recvfrom rejected under unrelated --allow-net scope", o8.includes("DENIED:"));
 }
 
+// v0.6.1 wave 2 regressions
+{
+  const dec = new TextDecoder();
+  const ffBin = process.argv[0].startsWith("/") ? process.argv[0] : process.cwd() + "/" + process.argv[0];
+  const base = `/tmp/ff_sec_v061b_${process.pid}_${Date.now()}`;
+  try { fs.rm(base, true); } catch (_) {}
+  fs.mkdir(base, true);
+
+  // Issue #1: trailing --deny-read after script honored; --allow-all after -- ignored
+  {
+    const s = `${base}/flag_check.js`;
+    fs.writeFile(
+      s,
+      `try { fs.readFile(${JSON.stringify(s)}); console.log("READ_OK"); } catch (e) { console.log("READ_DENIED:" + e.name); }`,
+    );
+    const c1 = child_process.spawn(ffBin, [`--allow-read=${base}`, s, `--deny-read=${base}`]);
+    await c1.wait();
+    const out1 = dec.decode(c1.stdout || new Uint8Array(0)) + dec.decode(c1.stderr || new Uint8Array(0));
+    check("trailing --deny-read after script overrides earlier --allow-read", out1.includes("READ_DENIED:"));
+
+    const c2 = child_process.spawn(ffBin, [s, "--", "--allow-all"]);
+    await c2.wait();
+    const out2 = dec.decode(c2.stdout || new Uint8Array(0)) + dec.decode(c2.stderr || new Uint8Array(0));
+    check("--allow-all after -- is ignored", out2.includes("READ_DENIED:"));
+  }
+
+  // Issue #4: permissions.revoke() stops live HTTP server, WebSocket, Database, KV, Queue
+  {
+    const cWs = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1",
+      "-e",
+      `
+(async () => {
+  const srv = http.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    websocket: { message(ws, msg) { ws.send("echo:" + msg); } },
+  }, () => new Response("ok"));
+  const ws = new WebSocket("ws://127.0.0.1:" + srv.port + "/");
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error("timeout")), 2000); });
+  permissions.revoke({ name: "net" });
+  let sendDenied = false;
+  try { ws.send("after-revoke"); } catch (e) { sendDenied = true; }
+  srv.close();
+  console.log("WS_SEND_DENIED=" + sendDenied);
+})();
+`,
+    ]);
+    await cWs.wait();
+    const oWs = dec.decode(cWs.stdout || new Uint8Array(0)) + dec.decode(cWs.stderr || new Uint8Array(0));
+    check("WebSocket.send throws after permissions.revoke(net)", oWs.includes("WS_SEND_DENIED=true"));
+
+    // Separate live HTTP revocation probe using parent fetch before child exits
+    const portFile = `${base}/srv.port`;
+    const srvChild = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1",
+      `--allow-write=${base}`,
+      "-e",
+      `
+const srv = http.serve({ port: 0, hostname: "127.0.0.1" }, () => new Response("STILL_SERVING"));
+fs.writeFile(${JSON.stringify(portFile)}, String(srv.port));
+permissions.revoke({ name: "net" });
+setTimeout(() => srv.close(), 1500);
+`,
+    ]);
+    let port = 0;
+    for (let i = 0; i < 40; i++) {
+      if (fs.exists(portFile)) {
+        port = parseInt(fs.readFile(portFile).trim(), 10);
+        if (port > 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    let httpServed = false;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/`);
+      const txt = await resp.text();
+      httpServed = txt.includes("STILL_SERVING");
+    } catch (_) {}
+    await srvChild.wait();
+    check("http.serve rejects requests after permissions.revoke(net)", port > 0 && !httpServed);
+
+    const cData = child_process.spawn(ffBin, [
+      `--allow-read=${base}`,
+      `--allow-write=${base}`,
+      "-e",
+      `
+const db = Database.open(${JSON.stringify(base + "/r.db")});
+db.execNoArgs("CREATE TABLE t(x INT); INSERT INTO t VALUES (1);");
+const kv = KV.open(${JSON.stringify(base + "/r.kv")});
+kv.set("k", "v");
+const q = Queue.open(${JSON.stringify(base + "/r.q")});
+permissions.revoke({ name: "write" });
+let dbW = false, kvW = false, qW = false;
+try { db.exec("INSERT INTO t VALUES (2)"); } catch (_) { dbW = true; }
+try { kv.set("k2", "v2"); } catch (_) { kvW = true; }
+try { q.enqueue("j", { a: 1 }); } catch (_) { qW = true; }
+permissions.revoke({ name: "read" });
+let dbR = false, kvR = false, qR = false;
+try { db.row("SELECT x FROM t"); } catch (_) { dbR = true; }
+try { kv.get("k"); } catch (_) { kvR = true; }
+try { q.stats(); } catch (_) { qR = true; }
+db.close(); kv.close(); q.close();
+console.log("DATA_REVOKED=" + (dbW && kvW && qW && dbR && kvR && qR));
+`,
+    ]);
+    await cData.wait();
+    const oData = dec.decode(cData.stdout || new Uint8Array(0)) + dec.decode(cData.stderr || new Uint8Array(0));
+    check("Database/KV/Queue enforce revoke(write) and revoke(read)", oData.includes("DATA_REVOKED=true"));
+  }
+
+  // Issue #5: ff sever refuses symlinked node_modules and ff.json.tmp; ff init refuses main.js symlink
+  {
+    const repo = `${base}/repo`;
+    const victimDir = `${base}/victim_nm`;
+    const victimFile = `${base}/victim.txt`;
+    fs.mkdir(repo, true);
+    fs.mkdir(`${victimDir}/lodash`, true);
+    fs.writeFile(`${victimDir}/lodash/keep.txt`, "keep");
+    fs.writeFile(victimFile, "ORIGINAL");
+    fs.writeFile(`${repo}/ff.json`, JSON.stringify({ name: "t", version: "1.0.0", dependencies: { lodash: "1.0.0" } }));
+    const ln1 = child_process.spawn("ln", ["-s", victimDir, `${repo}/node_modules`]);
+    await ln1.wait();
+    const ln2 = child_process.spawn("ln", ["-s", victimFile, `${repo}/ff.json.tmp`]);
+    await ln2.wait();
+    const sev = child_process.spawn(ffBin, ["sever", "lodash"], { cwd: repo });
+    await sev.wait();
+    check(
+      "ff sever refuses symlinked node_modules and ff.json.tmp overwrite",
+      fs.exists(`${victimDir}/lodash/keep.txt`) && fs.readFile(victimFile) === "ORIGINAL",
+    );
+
+    const initDir = `${base}/init_sym`;
+    fs.mkdir(initDir, true);
+    const initVictim = `${base}/init_victim.txt`;
+    fs.writeFile(initVictim, "SAFE");
+    const ln3 = child_process.spawn("ln", ["-s", initVictim, `${initDir}/main.js`]);
+    await ln3.wait();
+    const ic = child_process.spawn(ffBin, ["init", "-y"], { cwd: initDir });
+    await ic.wait();
+    check("ff init refuses to write through symlinked main.js", fs.readFile(initVictim) === "SAFE");
+  }
+
+  // Issue #6: extensionless import outside --allow-read does not leak .ts vs .js
+  {
+    const appDir = `${base}/oracle_app`;
+    const extDir = `${base}/oracle_ext`;
+    fs.mkdir(appDir, true);
+    fs.mkdir(extDir, true);
+    fs.writeFile(`${extDir}/secret.ts`, "export const x = 1;\n");
+    const entry = `${appDir}/entry.js`;
+    fs.writeFile(
+      entry,
+      `import(${JSON.stringify(extDir + "/secret")}).then(() => console.log("OK"), (e) => console.log("ERR:" + e.message));`,
+    );
+    const oc = child_process.spawn(ffBin, [`--allow-read=${appDir}`, entry]);
+    await oc.wait();
+    const oo = dec.decode(oc.stdout || new Uint8Array(0)) + dec.decode(oc.stderr || new Uint8Array(0));
+    check(
+      "module import denial does not reveal .ts/.js extension outside --allow-read",
+      oo.includes("PermissionDenied") && !oo.includes("secret.ts") && !oo.includes("secret.js"),
+    );
+  }
+
+  // Issue #7: console.time/timeLog/timeEnd dynamic label + --max-log-bytes
+  {
+    const tc = child_process.spawn(ffBin, [
+      "--max-log-bytes=40",
+      "-e",
+      `
+for (let i = 0; i < 5; i++) {
+  const lbl = "timer_" + i + "_" + "x".repeat(20);
+  console.time(lbl);
+  console.timeLog(lbl);
+  console.timeEnd(lbl);
+}
+console.log("DONE");
+`,
+    ]);
+    await tc.wait();
+    const to = dec.decode(tc.stdout || new Uint8Array(0)) + dec.decode(tc.stderr || new Uint8Array(0));
+    check("console.time* enforces --max-log-bytes without crashing", to.includes("log limit exceeded"));
+  }
+
+  // Issue #8: new Worker(fifo) fails immediately instead of hanging
+  {
+    const fifo = `${base}/worker.fifo`;
+    const mk = child_process.spawn("mkfifo", [fifo]);
+    await mk.wait();
+    const wc = child_process.spawn(ffBin, [
+      `--allow-read=${base}`,
+      "-e",
+      `
+const w = new Worker(${JSON.stringify(fifo)});
+let gotErr = false;
+w.onerror = () => { gotErr = true; console.log("FIFO_ERR=true"); };
+setTimeout(() => { if (!gotErr) console.log("FIFO_TIMEOUT"); w.terminate(); }, 600);
+`,
+    ]);
+    await wc.wait();
+    const wo = dec.decode(wc.stdout || new Uint8Array(0)) + dec.decode(wc.stderr || new Uint8Array(0));
+    check("new Worker(fifo) fails cleanly without blocking", wo.includes("FIFO_ERR=true"));
+  }
+
+  // Issue #9: ff fmt inserts -- before filenames
+  {
+    const fakeBin = `${base}/fake_bin`;
+    const fmtDir = `${base}/fmt_dir`;
+    const argsLog = `${base}/npx_args.txt`;
+    fs.mkdir(fakeBin, true);
+    fs.mkdir(fmtDir, true);
+    fs.writeFile(`${fakeBin}/npx`, `#!/bin/sh\nprintf '%s\\n' "$@" > ${argsLog}\n`);
+    const chm = child_process.spawn("chmod", ["+x", `${fakeBin}/npx`]);
+    await chm.wait();
+    const fmc = child_process.spawn(ffBin, ["fmt", "--check", "--config=.prettierrc.json", "app.js"], {
+      cwd: fmtDir,
+      env: { PATH: `${fakeBin}:/usr/bin:/bin` },
+    });
+    await fmc.wait();
+    const logged = fs.exists(argsLog) ? fs.readFile(argsLog) : "";
+    check(
+      "ff fmt inserts -- separator before filenames",
+      logged.includes("--check\n--\n--config=.prettierrc.json\napp.js"),
+    );
+  }
+
+  // Wave 3 regressions:
+  // 1. new Worker("./worker.js") inside entry_dir works without --allow-read, while --deny-read still blocks
+  {
+    const wDir = `${base}/worker_entry`;
+    fs.mkdir(wDir, true);
+    fs.writeFile(`${wDir}/worker.js`, `self.onmessage = (e) => self.postMessage("pong:" + e.data);`);
+    fs.writeFile(
+      `${wDir}/app.js`,
+      `const w = new Worker("./worker.js"); w.onmessage = (e) => { console.log("GOT:" + e.data); w.terminate(); }; w.onerror = (e) => { console.log("ERR:" + e.message); w.terminate(); }; w.postMessage("hi");`,
+    );
+    const wc1 = child_process.spawn(ffBin, ["app.js"], { cwd: wDir });
+    await wc1.wait();
+    const wo1 = dec.decode(wc1.stdout || new Uint8Array(0)) + dec.decode(wc1.stderr || new Uint8Array(0));
+    check("new Worker('./worker.js') inside entry_dir allowed without --allow-read", wo1.includes("GOT:pong:hi"));
+
+    const wc2 = child_process.spawn(ffBin, [`--deny-read=${wDir}/worker.js`, "app.js"], { cwd: wDir });
+    await wc2.wait();
+    const wo2 = dec.decode(wc2.stdout || new Uint8Array(0)) + dec.decode(wc2.stderr || new Uint8Array(0));
+    check("new Worker('./worker.js') blocked by --deny-read", wo2.includes("PermissionDenied"));
+  }
+
+  // 2. ff sever with valid v1 ff.lock refuses symlinked node_modules (stray.txt preserved)
+  {
+    const repoLock = `${base}/repo_lock`;
+    const victimLock = `${base}/victim_lock`;
+    fs.mkdir(repoLock, true);
+    fs.mkdir(`${victimLock}/dirpkg`, true);
+    fs.writeFile(`${victimLock}/stray.txt`, "keep-stray");
+    fs.writeFile(`${repoLock}/ff.json`, JSON.stringify({ name: "t", version: "1.0.0", dependencies: { dirpkg: "1.0.0" } }));
+    fs.writeFile(
+      `${repoLock}/ff.lock`,
+      JSON.stringify({ name: "t", version: "1.0.0", lockfileVersion: 1, packages: { "node_modules/dirpkg": { version: "1.0.0" } } }),
+    );
+    const ln = child_process.spawn("ln", ["-s", victimLock, `${repoLock}/node_modules`]);
+    await ln.wait();
+    const sev = child_process.spawn(ffBin, ["sever", "dirpkg"], { cwd: repoLock });
+    await sev.wait();
+    check("ff sever with valid ff.lock refuses symlinked node_modules", fs.exists(`${victimLock}/stray.txt`));
+  }
+
+  // 3. http.serve({ port: 0, hostname: "127.0.0.1" }) works under --allow-net=127.0.0.1:0
+  {
+    const pFile = `${base}/ephemeral.port`;
+    const ec = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1:0",
+      `--allow-write=${base}`,
+      "-e",
+      `const srv = http.serve({ port: 0, hostname: "127.0.0.1" }, () => new Response("EPHEMERAL_OK")); fs.writeFile(${JSON.stringify(pFile)}, String(srv.port)); setTimeout(() => srv.close(), 1500);`,
+    ]);
+    let port = 0;
+    for (let i = 0; i < 40; i++) {
+      if (fs.exists(pFile)) {
+        port = parseInt(fs.readFile(pFile).trim(), 10);
+        if (port > 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    let body = "";
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/`);
+      body = await resp.text();
+    } catch (_) {}
+    await ec.wait();
+    check("http.serve port 0 works under --allow-net=127.0.0.1:0", body === "EPHEMERAL_OK");
+  }
+
+  // 4. permissions.revoke(net) stops existing WebSocket server connection from echoing
+  {
+    const wsc = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1",
+      "-e",
+      `
+(async () => {
+  let echoed = false;
+  const srv = http.serve(
+    {
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: {
+        message(sock, msg) {
+          if (msg === "revoke") { permissions.revoke({ name: "net" }); return; }
+          sock.send("echo:" + msg);
+        },
+      },
+    },
+    () => new Response("ok"),
+  );
+  const ws = new WebSocket("ws://127.0.0.1:" + srv.port + "/");
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error("ws timeout")), 2000); });
+  ws.onmessage = () => { echoed = true; };
+  ws.send("revoke");
+  await new Promise((r) => setTimeout(r, 50));
+  try { ws.send("after-revoke"); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 80));
+  try { ws.close(); } catch (_) {}
+  srv.close();
+  console.log("WS_SRV_ECHOED=" + echoed);
+})();
+`,
+    ]);
+    await wsc.wait();
+    const wso = dec.decode(wsc.stdout || new Uint8Array(0)) + dec.decode(wsc.stderr || new Uint8Array(0));
+    check("WebSocket server stops echoing after permissions.revoke(net)", wso.includes("WS_SRV_ECHOED=false"));
+  }
+
+  // 5. Redis.connect() throws PermissionDenied after permissions.revoke(net)
+  {
+    const rc = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1:6399",
+      "-e",
+      `const r = new Redis("redis://127.0.0.1:6399"); permissions.revoke({ name: "net" }); try { r.connect(); console.log("CONNECTED"); } catch (e) { console.log("DENIED:" + e.name); } r.close();`,
+    ]);
+    await rc.wait();
+    const ro = dec.decode(rc.stdout || new Uint8Array(0)) + dec.decode(rc.stderr || new Uint8Array(0));
+    check("Redis.connect() denies after permissions.revoke(net)", ro.includes("DENIED:PermissionDenied"));
+  }
+
+  // 6. Parked async HTTP handler does not send response after permissions.revoke(net)
+  {
+    const pFile = `${base}/parked.port`;
+    const pc = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1",
+      `--allow-write=${base}`,
+      "-e",
+      `const srv = http.serve({ port: 0, hostname: "127.0.0.1" }, () => new Promise((res) => setTimeout(() => { permissions.revoke({ name: "net" }); res(new Response("PARKED_AFTER_REVOKE")); }, 50))); fs.writeFile(${JSON.stringify(pFile)}, String(srv.port)); setTimeout(() => srv.close(), 1500);`,
+    ]);
+    let port = 0;
+    for (let i = 0; i < 40; i++) {
+      if (fs.exists(pFile)) {
+        port = parseInt(fs.readFile(pFile).trim(), 10);
+        if (port > 0) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    let leaked = false;
+    try {
+      const resp = await fetch(`http://127.0.0.1:${port}/`);
+      const txt = await resp.text();
+      leaked = txt.includes("PARKED_AFTER_REVOKE");
+    } catch (_) {}
+    await pc.wait();
+    check("parked async HTTP handler blocked after permissions.revoke(net)", port > 0 && !leaked);
+  }
+
+  // Wave 4 regressions:
+  // 1. Retained server-side WebSocket send/sendBinary throws PermissionDenied after revoke(net)
+  {
+    const wsc = child_process.spawn(ffBin, [
+      "--allow-net=127.0.0.1",
+      "-e",
+      `
+(async () => {
+  let saved = null;
+  let cliGot = false;
+  const srv = http.serve(
+    {
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: {
+        open(sock) { saved = sock; },
+      },
+    },
+    () => new Response("ok"),
+  );
+  const ws = new WebSocket("ws://127.0.0.1:" + srv.port + "/");
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; setTimeout(() => rej(new Error("ws timeout")), 2000); });
+  ws.onmessage = () => { cliGot = true; };
+  await new Promise((r) => setTimeout(r, 30));
+  permissions.revoke({ name: "net" });
+  let sendDenied = false;
+  let binDenied = false;
+  try { saved.send("DIRECT_AFTER_REVOKE"); } catch (e) { sendDenied = e.name === "PermissionDenied"; }
+  try { saved.sendBinary(new Uint8Array([1, 2, 3])); } catch (e) { binDenied = e.name === "PermissionDenied"; }
+  await new Promise((r) => setTimeout(r, 60));
+  try { ws.close(); } catch (_) {}
+  srv.close();
+  console.log(JSON.stringify({ sendDenied, binDenied, cliGot }));
+})();
+`,
+    ]);
+    await wsc.wait();
+    const wso = dec.decode(wsc.stdout || new Uint8Array(0)) + dec.decode(wsc.stderr || new Uint8Array(0));
+    check(
+      "retained server WebSocket send/sendBinary blocked after revoke(net)",
+      wso.includes('"sendDenied":true') && wso.includes('"binDenied":true') && wso.includes('"cliGot":false'),
+    );
+  }
+
+  // 2. verifiedJoin() does not probe symlink target existence outside --allow-read
+  {
+    const appDir = `${base}/vj_app`;
+    const outDir = `${base}/vj_out`;
+    fs.mkdir(`${appDir}/node_modules/sympkg`, true);
+    fs.mkdir(outDir, true);
+    fs.writeFile(`${outDir}/exists.js`, "export const x = 1;\n");
+    fs.writeFile(`${appDir}/node_modules/sympkg/package.json`, JSON.stringify({ name: "sympkg", main: "./secret.js" }));
+    fs.writeFile(`${appDir}/app.js`, `import("sympkg").then(() => console.log("OK"), (e) => console.log("ERR:" + e.message));`);
+
+    const lnE = child_process.spawn("ln", ["-sf", `${outDir}/exists.js`, `${appDir}/node_modules/sympkg/secret.js`]);
+    await lnE.wait();
+    const cE = child_process.spawn(ffBin, [`--allow-read=${appDir}`, "app.js"], { cwd: appDir });
+    await cE.wait();
+    const oE = dec.decode(cE.stdout || new Uint8Array(0)) + dec.decode(cE.stderr || new Uint8Array(0));
+
+    const lnM = child_process.spawn("ln", ["-sf", `${outDir}/missing.js`, `${appDir}/node_modules/sympkg/secret.js`]);
+    await lnM.wait();
+    const cM = child_process.spawn(ffBin, [`--allow-read=${appDir}`, "app.js"], { cwd: appDir });
+    await cM.wait();
+    const oM = dec.decode(cM.stdout || new Uint8Array(0)) + dec.decode(cM.stderr || new Uint8Array(0));
+
+    check(
+      "verifiedJoin() gives PermissionDenied uniformly for existing and missing outside symlinks",
+      oE.includes("PermissionDenied") && oM.includes("PermissionDenied"),
+    );
+  }
+
+  try { fs.rm(base, true); } catch (_) {}
+}
+
 done();

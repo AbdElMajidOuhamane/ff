@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;
 const cli = @import("../util/cli.zig");
+const safe_open = @import("../security/safe_open.zig");
 
 // ff sever [pkg[@ver] ...] [--force]
 //   with names: remove named packages + pnpm-style prune of everything not
@@ -82,8 +83,7 @@ fn severMany(io: Io, gpa: Alloc, names: []const []const u8) !void {
     }
     const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
     defer gpa.free(out);
-    try dir.writeFile(io, .{ .sub_path = "ff.json.tmp", .data = out });
-    try Io.Dir.cwd().rename("ff.json.tmp", Io.Dir.cwd(), "ff.json", io);
+    try safe_open.atomicWriteNoFollow("ff.json.tmp", "ff.json", out);
     // Prune: named packages + everything unreachable afterwards.
     try pruneTree(io, gpa, &root, names);
     cli.ok("done", .{});
@@ -196,27 +196,34 @@ fn pruneTree(io: Io, gpa: Alloc, root: *std.json.Value, removed: []const []const
     }
     // Delete everything not reachable (explicit removals land here too,
     // since they are absent from reachable — one code path, no special case).
-    var nm = dir.openDir(io, "node_modules", .{ .iterate = true }) catch {
-        // Nothing installed at all — still rewrite the lock below for hygiene.
-        try rewriteLock(io, gpa, &lock.value, reachable.items);
-        return;
+    const nm_fd = safe_open.openRelDirNoFollow("node_modules") catch |err| switch (err) {
+        error.FileNotFound => {
+            // Nothing installed at all — still rewrite the lock below for hygiene.
+            try rewriteLock(io, gpa, &lock.value, reachable.items);
+            return;
+        },
+        else => {
+            cli.warn("refusing to prune node_modules: {s}", .{@errorName(err)});
+            return;
+        },
     };
+    const nm = Io.Dir{ .handle = nm_fd };
     defer nm.close(io);
     var iter = nm.iterate();
     while (iter.next(io) catch null) |e| {
         if (e.name.len > 0 and e.name[0] == '@' and e.kind == .directory) {
-            pruneScope(io, gpa, e.name, reachable.items);
+            pruneScope(io, gpa, nm_fd, e.name, reachable.items);
             continue;
         }
         if (e.kind != .directory) {
             // Stray file at top level (we never write any) — pnpm-strict removes it.
             if (!containsName(reachable.items, e.name)) {
-                const p = std.fmt.allocPrint(gpa, "node_modules/{s}", .{e.name}) catch continue;
-                defer gpa.free(p);
-                dir.deleteFile(io, p) catch {
-                    cli.warn("could not remove stray file {s}", .{p});
+                const name_z = gpa.dupeSentinel(u8, e.name, 0) catch continue;
+                defer gpa.free(name_z);
+                if (std.c.unlinkat(nm_fd, name_z.ptr, 0) != 0) {
+                    cli.warn("could not remove stray file node_modules/{s}", .{e.name});
                     continue;
-                };
+                }
                 cli.bullet("removed stray {s}", .{e.name});
             }
             continue;
@@ -264,28 +271,15 @@ fn isValidPkgName(name: []const u8) bool {
 // removeEntry deletes node_modules/<name>; explicit ones print "severed",
 // orphans print "pruned". Failures warn and continue — removal proceeds.
 fn removeEntry(io: Io, name: []const u8, explicit: bool) void {
+    _ = io;
     if (!isValidPkgName(name)) {
         cli.warn("invalid package name, skipped {s}", .{name});
         return;
     }
-    const dir = Io.Dir.cwd();
-    var buf: [4096]u8 = undefined;
-    const path = std.fmt.bufPrint(&buf, "node_modules/{s}", .{name}) catch {
-        cli.warn("name too long, skipped {s}", .{name});
+    safe_open.removeNodeModuleNoFollow(name) catch |err| {
+        cli.warn("could not remove node_modules/{s}: {s}", .{ name, @errorName(err) });
         return;
     };
-    dir.deleteTree(io, path) catch {
-        dir.deleteFile(io, path) catch {
-            cli.warn("could not remove {s}", .{path});
-            return;
-        };
-    };
-    // Best-effort empty-scope cleanup: "@scope/pkg" gone -> drop "@scope" if empty.
-    if (std.mem.indexOfScalar(u8, name, '/')) |i| {
-        if (name[0] == '@') {
-            dir.deleteDir(io, path[0 .. "node_modules/".len + i]) catch {};
-        }
-    }
     if (explicit) {
         cli.bullet("severed {s}", .{name});
     } else {
@@ -293,11 +287,9 @@ fn removeEntry(io: Io, name: []const u8, explicit: bool) void {
     }
 }
 
-fn pruneScope(io: Io, gpa: Alloc, scope: []const u8, reachable: []const []u8) void {
-    const dir = Io.Dir.cwd();
-    const scope_path = std.fmt.allocPrint(gpa, "node_modules/{s}", .{scope}) catch return;
-    defer gpa.free(scope_path);
-    var d = dir.openDir(io, scope_path, .{ .iterate = true }) catch return;
+fn pruneScope(io: Io, gpa: Alloc, nm_fd: std.posix.fd_t, scope: []const u8, reachable: []const []u8) void {
+    const scope_fd = safe_open.openSubdirNoFollow(nm_fd, scope) catch return;
+    const d = Io.Dir{ .handle = scope_fd };
     defer d.close(io);
     var iter = d.iterate();
     while (iter.next(io) catch null) |e| {
@@ -306,12 +298,14 @@ fn pruneScope(io: Io, gpa: Alloc, scope: []const u8, reachable: []const []u8) vo
         defer gpa.free(full);
         if (!containsName(reachable, full)) removeEntry(io, full, false);
     }
-    dir.deleteDir(io, scope_path) catch {}; // survives iff non-empty
+    const scope_z = gpa.dupeSentinel(u8, scope, 0) catch return;
+    defer gpa.free(scope_z);
+    _ = std.c.unlinkat(nm_fd, scope_z.ptr, std.c.AT.REMOVEDIR); // survives iff non-empty
 }
 
 // Lock rewrite keeps name/version/lockfileVersion and only reachable entries.
 fn rewriteLock(io: Io, gpa: Alloc, lock_val: *std.json.Value, reachable: []const []u8) !void {
-    const dir = Io.Dir.cwd();
+    _ = io;
     var root: std.json.Value = .{ .object = .{} };
     defer root.object.deinit(gpa);
     const old_pkgs = if (lock_val.object.get("packages")) |p| (if (p == .object) &p.object else null) else null;
@@ -334,8 +328,7 @@ fn rewriteLock(io: Io, gpa: Alloc, lock_val: *std.json.Value, reachable: []const
     try root.object.put(gpa, try gpa.dupe(u8, "packages"), .{ .object = pkgs });
     const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
     defer gpa.free(out);
-    try dir.writeFile(io, .{ .sub_path = "ff.lock.tmp", .data = out });
-    try Io.Dir.cwd().rename("ff.lock.tmp", Io.Dir.cwd(), "ff.lock", io);
+    try safe_open.atomicWriteNoFollow("ff.lock.tmp", "ff.lock", out);
 }
 
 fn severAll(io: Io, gpa: Alloc, force: bool) !void {
@@ -412,8 +405,7 @@ fn severAll(io: Io, gpa: Alloc, force: bool) !void {
         }
         const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
         defer gpa.free(out);
-        try dir.writeFile(io, .{ .sub_path = "ff.json.tmp", .data = out });
-        try Io.Dir.cwd().rename("ff.json.tmp", Io.Dir.cwd(), "ff.json", io);
+        try safe_open.atomicWriteNoFollow("ff.json.tmp", "ff.json", out);
     } else |_| {}
     // Lock: fresh empty v2 skeleton (name/version preserved when readable).
     {
@@ -443,8 +435,7 @@ fn severAll(io: Io, gpa: Alloc, force: bool) !void {
         try root.object.put(gpa, try gpa.dupe(u8, "packages"), .{ .object = .{} });
         const out = try std.json.Stringify.valueAlloc(gpa, root, .{ .whitespace = .indent_2 });
         defer gpa.free(out);
-        try dir.writeFile(io, .{ .sub_path = "ff.lock.tmp", .data = out });
-        try Io.Dir.cwd().rename("ff.lock.tmp", Io.Dir.cwd(), "ff.lock", io);
+        try safe_open.atomicWriteNoFollow("ff.lock.tmp", "ff.lock", out);
     }
     for (installed.items) |n| cli.bullet("severed {s}", .{n});
     if (dep_count > 0) cli.bullet("cleared {d} dependencies", .{dep_count});

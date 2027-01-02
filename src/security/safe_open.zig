@@ -567,7 +567,10 @@ pub fn readFileCanon(alloc: std.mem.Allocator, canon_path: []const u8, max_bytes
 pub fn writeFileCanon(canon_path: []const u8, data: []const u8) !void {
     const fd = try openPinnedWrite(canon_path);
     defer closeFd(fd);
+    try writeAllToFd(fd, data);
+}
 
+fn writeAllToFd(fd: std.posix.fd_t, data: []const u8) !void {
     var written: usize = 0;
     while (written < data.len) {
         const rc = std.c.write(fd, data.ptr + written, data.len - written);
@@ -577,6 +580,312 @@ pub fn writeFileCanon(canon_path: []const u8, data: []const u8) !void {
         }
         if (rc == 0) return error.Unexpected;
         written += @intCast(rc);
+    }
+}
+
+fn openParentNoFollow(path: []const u8) !PinnedParent {
+    if (path.len == 0) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+
+    const is_abs = path[0] == '/';
+    var dir_fd = if (is_abs)
+        try openRootDir()
+    else
+        try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            ".",
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+    errdefer closeFd(dir_fd);
+
+    var rest = if (is_abs) path[1..] else path;
+    while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    if (rest.len == 0) return error.InvalidPath;
+
+    if (comptime builtin.os.tag == .macos) {
+        if (is_abs) {
+            const prefixes = [_][]const u8{ "tmp/", "var/", "etc/" };
+            for (prefixes) |pfx| {
+                if (std.mem.startsWith(u8, rest, pfx)) {
+                    const priv_fd = try std.posix.openatZ(dir_fd, "private", TRAVERSE_DIR_FLAGS, 0);
+                    closeFd(dir_fd);
+                    dir_fd = priv_fd;
+                    break;
+                }
+            }
+        }
+    }
+
+    var steps: usize = 0;
+    while (rest.len > 0) : (steps += 1) {
+        if (steps >= MAX_COMPONENTS) return error.NameTooLong;
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+        if (comp.len == 0 or comp.len > MAX_COMPONENT_LEN or std.mem.eql(u8, comp, "..")) {
+            return error.InvalidPath;
+        }
+        if (std.mem.eql(u8, comp, ".")) {
+            if (slash) |idx| {
+                rest = rest[idx + 1 ..];
+                continue;
+            }
+            return error.InvalidPath;
+        }
+        if (slash == null) {
+            var parent: PinnedParent = .{
+                .dir_fd = dir_fd,
+                .leaf_buf = undefined,
+                .leaf_len = comp.len,
+            };
+            @memcpy(parent.leaf_buf[0..comp.len], comp);
+            parent.leaf_buf[comp.len] = 0;
+            return parent;
+        }
+
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+        const next_fd = try std.posix.openatZ(dir_fd, zname, TRAVERSE_DIR_FLAGS, 0);
+        closeFd(dir_fd);
+        dir_fd = next_fd;
+        rest = rest[slash.? + 1 ..];
+        while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+        if (rest.len == 0) return error.InvalidPath;
+    }
+    return error.InvalidPath;
+}
+
+/// Write `data` to a relative or absolute `path` refusing symlinks on every
+/// parent component and on the final leaf.
+pub fn writeFileNoFollow(path: []const u8, data: []const u8, mode: std.posix.mode_t) !void {
+    var parent = try openParentNoFollow(path);
+    defer parent.close();
+
+    const open_mode: std.posix.mode_t = if (mode != 0) mode else 0o644;
+    const fd = try std.posix.openatZ(
+        parent.dir_fd,
+        parent.leafZ(),
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+        open_mode,
+    );
+    defer closeFd(fd);
+
+    const kind = fdFileKind(fd);
+    if (kind == .dir) return error.IsDir;
+    if (kind == .fifo_or_sock) return error.NotRegularFile;
+    if (mode != 0) {
+        _ = std.c.fchmod(fd, mode);
+    }
+    try writeAllToFd(fd, data);
+}
+
+/// Atomically write `data` to `final_name` in cwd via `tmp_name`, unlinking
+/// any stale/symlinked temp file and opening with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+pub fn atomicWriteNoFollow(tmp_name: [*:0]const u8, final_name: [*:0]const u8, data: []const u8) !void {
+    const dir_fd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        ".",
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        0,
+    );
+    defer closeFd(dir_fd);
+
+    const ul_rc = std.c.unlinkat(dir_fd, tmp_name, 0);
+    if (ul_rc != 0) {
+        const e = std.posix.errno(ul_rc);
+        if (e != .NOENT) return errnoToFsError(e);
+    }
+
+    const fd = try std.posix.openatZ(
+        dir_fd,
+        tmp_name,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
+        0o644,
+    );
+    {
+        defer closeFd(fd);
+        writeAllToFd(fd, data) catch |err| {
+            _ = std.c.unlinkat(dir_fd, tmp_name, 0);
+            return err;
+        };
+    }
+
+    const rn_rc = std.c.renameat(dir_fd, tmp_name, dir_fd, final_name);
+    if (rn_rc != 0) {
+        _ = std.c.unlinkat(dir_fd, tmp_name, 0);
+        return errnoToFsError(std.posix.errno(rn_rc));
+    }
+}
+
+/// Remove `node_modules/<name>` without following symlinks at `node_modules`,
+/// optional `@scope`, or inside the package tree.
+pub fn removeNodeModuleNoFollow(name: []const u8) !void {
+    const nm_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "node_modules", TRAVERSE_DIR_FLAGS, 0);
+    defer closeFd(nm_fd);
+
+    var parent_fd = nm_fd;
+    var owned_scope = false;
+    defer if (owned_scope) closeFd(parent_fd);
+
+    var leaf: []const u8 = name;
+    var scope_z: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+    var has_scope = false;
+    if (std.mem.indexOfScalar(u8, name, '/')) |i| {
+        const scope = name[0..i];
+        leaf = name[i + 1 ..];
+        if (scope.len == 0 or scope.len > MAX_COMPONENT_LEN) return error.InvalidPath;
+        @memcpy(scope_z[0..scope.len], scope);
+        scope_z[scope.len] = 0;
+        const sz: [*:0]const u8 = @ptrCast(scope_z[0..scope.len :0]);
+        parent_fd = try std.posix.openatZ(nm_fd, sz, TRAVERSE_DIR_FLAGS, 0);
+        owned_scope = true;
+        has_scope = scope[0] == '@';
+    }
+    if (leaf.len == 0 or leaf.len > MAX_COMPONENT_LEN) return error.InvalidPath;
+    var leaf_z: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+    @memcpy(leaf_z[0..leaf.len], leaf);
+    leaf_z[leaf.len] = 0;
+    const lz: [*:0]const u8 = @ptrCast(leaf_z[0..leaf.len :0]);
+
+    const ul_rc = std.c.unlinkat(parent_fd, lz, 0);
+    if (ul_rc != 0) {
+        const e = std.posix.errno(ul_rc);
+        if (e != .ISDIR and e != .PERM) return errnoToFsError(e);
+        const pkg_fd = try std.posix.openatZ(
+            parent_fd,
+            lz,
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
+            0,
+        );
+        {
+            defer closeFd(pkg_fd);
+            try deleteDirContentsPinned(pkg_fd, 0);
+        }
+        const rm_rc = std.c.unlinkat(parent_fd, lz, std.c.AT.REMOVEDIR);
+        if (rm_rc != 0) return errnoToFsError(std.posix.errno(rm_rc));
+    }
+
+    if (has_scope) {
+        const sz: [*:0]const u8 = @ptrCast(scope_z[0..std.mem.indexOfScalar(u8, name, '/').? :0]);
+        _ = std.c.unlinkat(nm_fd, sz, std.c.AT.REMOVEDIR);
+    }
+}
+
+/// Open a relative directory path from cwd using `O_NOFOLLOW` on every component.
+pub fn openRelDirNoFollow(path: []const u8) !std.posix.fd_t {
+    if (path.len == 0 or path[0] == '/') return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+
+    var dir_fd = try std.posix.openatZ(
+        std.posix.AT.FDCWD,
+        ".",
+        .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+        0,
+    );
+    errdefer closeFd(dir_fd);
+
+    var rest = path;
+    var steps: usize = 0;
+    while (rest.len > 0) : (steps += 1) {
+        if (steps >= MAX_COMPONENTS) return error.NameTooLong;
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+        if (comp.len == 0 or comp.len > MAX_COMPONENT_LEN or
+            std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, ".."))
+        {
+            return error.InvalidPath;
+        }
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+        const next_fd = try std.posix.openatZ(dir_fd, zname, TRAVERSE_DIR_FLAGS, 0);
+        closeFd(dir_fd);
+        dir_fd = next_fd;
+        if (slash) |idx| {
+            rest = rest[idx + 1 ..];
+            while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+        } else break;
+    }
+    return dir_fd;
+}
+
+/// Create a relative directory path from cwd using `mkdirat` + `O_NOFOLLOW` traversal,
+/// refusing symlinks on every existing component.
+pub fn mkdirsRelNoFollow(path: []const u8) !void {
+    if (path.len == 0 or path[0] == '/') return error.InvalidPath;
+    return mkdirsNoFollow(path);
+}
+
+/// Create a relative or absolute directory path using `mkdirat` + `O_NOFOLLOW` traversal,
+/// refusing symlinks on every existing component (mapping macOS `/tmp`, `/var`, `/etc`).
+pub fn mkdirsNoFollow(path: []const u8) !void {
+    if (path.len == 0) return error.InvalidPath;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+
+    const is_abs = path[0] == '/';
+    var dir_fd = if (is_abs)
+        try openRootDir()
+    else
+        try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            ".",
+            .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true },
+            0,
+        );
+    defer closeFd(dir_fd);
+
+    var rest = if (is_abs) path[1..] else path;
+    while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    if (rest.len == 0) return;
+
+    if (comptime builtin.os.tag == .macos) {
+        if (is_abs) {
+            const prefixes = [_][]const u8{ "tmp/", "var/", "etc/" };
+            for (prefixes) |pfx| {
+                if (std.mem.startsWith(u8, rest, pfx)) {
+                    const priv_fd = try std.posix.openatZ(dir_fd, "private", TRAVERSE_DIR_FLAGS, 0);
+                    closeFd(dir_fd);
+                    dir_fd = priv_fd;
+                    break;
+                }
+            }
+        }
+    }
+
+    var steps: usize = 0;
+    while (rest.len > 0) : (steps += 1) {
+        if (steps >= MAX_COMPONENTS) return error.NameTooLong;
+        const slash = std.mem.indexOfScalar(u8, rest, '/');
+        const comp = if (slash) |idx| rest[0..idx] else rest;
+        if (comp.len == 0 or comp.len > MAX_COMPONENT_LEN or
+            std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, ".."))
+        {
+            return error.InvalidPath;
+        }
+        var zbuf: [MAX_COMPONENT_LEN + 1]u8 = undefined;
+        @memcpy(zbuf[0..comp.len], comp);
+        zbuf[comp.len] = 0;
+        const zname: [*:0]const u8 = @ptrCast(zbuf[0..comp.len :0]);
+        const next_fd = std.posix.openatZ(dir_fd, zname, TRAVERSE_DIR_FLAGS, 0) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                const rc = std.c.mkdirat(dir_fd, zname, 0o777);
+                if (rc != 0) {
+                    const e = std.posix.errno(rc);
+                    if (e != .EXIST) return errnoToFsError(e);
+                }
+                break :blk try std.posix.openatZ(dir_fd, zname, TRAVERSE_DIR_FLAGS, 0);
+            },
+            else => return err,
+        };
+        closeFd(dir_fd);
+        dir_fd = next_fd;
+        if (slash) |idx| {
+            rest = rest[idx + 1 ..];
+            while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+        } else break;
     }
 }
 
@@ -818,4 +1127,94 @@ test "safe_open: readFileCanon and writeFileCanon refuse FIFOs without blocking"
     try std.testing.expectError(error.NotRegularFile, readFileCanon(std.testing.allocator, fifo_canon, 1024));
     const wr_res = writeFileCanon(fifo_canon, "hi");
     try std.testing.expect(if (wr_res) |_| false else |_| true);
+}
+
+test "safe_open: writeFileNoFollow, atomicWriteNoFollow, and removeNodeModuleNoFollow" {
+    const base = "/tmp/ff_safe_open_nofollow_write_test";
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    // writeFileNoFollow: invalid paths rejected, regular files created with modes, symlink refused.
+    try std.testing.expectError(error.InvalidPath, writeFileNoFollow("", "x", 0o644));
+    try std.testing.expectError(error.InvalidPath, writeFileNoFollow("a\x00b", "x", 0o644));
+    try std.testing.expectError(error.InvalidPath, writeFileNoFollow("..", "x", 0o644));
+    try std.testing.expectError(error.InvalidPath, writeFileNoFollow(".", "x", 0o644));
+    try std.testing.expectError(error.InvalidPath, writeFileNoFollow(base ++ "/", "x", 0o644));
+
+    const out_644 = base ++ "/out.txt";
+    try writeFileNoFollow(out_644, "hello", 0o644);
+    const out_755 = base ++ "/out.bin";
+    try writeFileNoFollow(out_755, "bin", 0o755);
+
+    const read_back = try std.Io.Dir.cwd().readFileAlloc(io, out_644, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(read_back);
+    try std.testing.expectEqualStrings("hello", read_back);
+
+    const sym_leaf = base ++ "/sym.txt";
+    try std.Io.Dir.cwd().symLink(io, out_644, sym_leaf, .{});
+    try std.testing.expectError(error.SymLinkLoop, writeFileNoFollow(sym_leaf, "bad", 0o644));
+    const after_sym = try std.Io.Dir.cwd().readFileAlloc(io, out_644, std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(after_sym);
+    try std.testing.expectEqualStrings("hello", after_sym);
+
+    // Save & restore cwd for atomicWriteNoFollow and removeNodeModuleNoFollow.
+    var orig_cwd_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const orig_len = try std.process.currentPath(io, &orig_cwd_buf);
+    const orig_cwd = orig_cwd_buf[0..orig_len];
+    try std.process.setCurrentPath(io, base);
+    defer {
+        std.process.setCurrentPath(io, orig_cwd) catch {};
+        perm.refreshCwd();
+    }
+
+    // atomicWriteNoFollow unlinks pre-existing tmp symlink instead of overwriting victim.
+    try writeFileNoFollow("victim.txt", "KEEP", 0o644);
+    try std.Io.Dir.cwd().symLink(io, "victim.txt", "ff.json.tmp", .{});
+    try atomicWriteNoFollow("ff.json.tmp", "ff.json", "{\"ok\":true}");
+    const victim_after = try std.Io.Dir.cwd().readFileAlloc(io, "victim.txt", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(victim_after);
+    try std.testing.expectEqualStrings("KEEP", victim_after);
+    const json_after = try std.Io.Dir.cwd().readFileAlloc(io, "ff.json", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(json_after);
+    try std.testing.expectEqualStrings("{\"ok\":true}", json_after);
+
+    // removeNodeModuleNoFollow removes regular and scoped packages, cleans empty @scope.
+    try std.Io.Dir.cwd().createDirPath(io, "node_modules/pkg");
+    try writeFileNoFollow("node_modules/pkg/index.js", "1", 0o644);
+    try removeNodeModuleNoFollow("pkg");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(io, "node_modules/pkg", .{}));
+
+    try std.Io.Dir.cwd().createDirPath(io, "node_modules/@s/p");
+    try writeFileNoFollow("node_modules/@s/p/index.js", "1", 0o644);
+    try removeNodeModuleNoFollow("@s/p");
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(io, "node_modules/@s", .{}));
+
+    // Symlinked node_modules must be refused without deleting target directory.
+    try std.Io.Dir.cwd().deleteTree(io, "node_modules");
+    try std.Io.Dir.cwd().createDirPath(io, "real_nm/keep");
+    try writeFileNoFollow("real_nm/keep/file.txt", "safe", 0o644);
+    try std.Io.Dir.cwd().symLink(io, "real_nm", "node_modules", .{});
+    const nm_res = removeNodeModuleNoFollow("keep");
+    try std.testing.expect(if (nm_res) |_| false else |err| (err == error.SymLinkLoop or err == error.NotDir));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, "real_nm/keep/file.txt", std.testing.allocator, .limited(64));
+    defer std.testing.allocator.free(kept);
+    try std.testing.expectEqualStrings("safe", kept);
+
+    // openRelDirNoFollow and mkdirsRelNoFollow refuse symlinks and invalid paths.
+    try std.testing.expectError(error.InvalidPath, openRelDirNoFollow(""));
+    try std.testing.expectError(error.InvalidPath, openRelDirNoFollow("/tmp"));
+    try std.testing.expectError(error.InvalidPath, mkdirsRelNoFollow(""));
+    try std.testing.expectError(error.InvalidPath, mkdirsRelNoFollow("../bad"));
+    const nm_sym = openRelDirNoFollow("node_modules");
+    try std.testing.expect(if (nm_sym) |fd| blk: {
+        closeFd(fd);
+        break :blk false;
+    } else |err| (err == error.SymLinkLoop or err == error.NotDir));
+    const mk_sym = mkdirsRelNoFollow("node_modules/sub");
+    try std.testing.expect(if (mk_sym) |_| false else |err| (err == error.SymLinkLoop or err == error.NotDir));
+    try mkdirsRelNoFollow("created/nested");
+    const ok_fd = try openRelDirNoFollow("created/nested");
+    closeFd(ok_fd);
 }
