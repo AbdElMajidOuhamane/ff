@@ -280,14 +280,29 @@ Measured in isolated microVMs comparing cold-start boot and sustained high-concu
 
 ---
 
+## Ecosystem: Stateful Actors with Eggs
+
+[**`eggs`**](https://eggs.fairyfly.dev) is an open-source (**MPL-2.0**) single-binary Zig + `libxev` stateful actor daemon built specifically for Fairyfly. Because `ff` boots in milliseconds with tight memory and deny-by-default permissions, `eggs` runs each active entity ID (user workspace, chat room, workflow, or AI agent) in its own sandboxed `ff` OS process with a private SQLite database (`egg.db`) — hibernating idle actors down to **0 MiB RAM** and waking them on the next request or alarm.
+
+- **One-line install** (standalone binary with `ff` and bootstrappers embedded, no telemetry):
+  ```sh
+  curl -fsSL https://eggs.fairyfly.dev/install.sh | sh
+  ```
+- **Per-ID isolation & persistence:** deny-by-default `--allow-*` flags, resource caps, Linux Landlock/seccomp-bpf, WAL-mode SQLite per actor (`ctx.db`), plus optional `--zygote-pool` and `--isolation=pool`.
+- **Realtime, alarms & multi-node sync:** WebSocket tunneling (with optional `--ws-hibernate-ms`), durable `ctx.setAlarm` / `onAlarm` wake-ups, optional S3-compatible object storage (60 s TTL CAS leases, snapshots + WAL deltas, cluster-wide `alarm.json`, keep-alive peer forwarding), and rolling `eggs deploy`.
+
+Read the guide in [docs/how-to/eggs.md](docs/how-to/eggs.md), browse [eggs.fairyfly.dev](https://eggs.fairyfly.dev), or view the source at [github.com/AbdElMajidOuhamane/eggs](https://github.com/AbdElMajidOuhamane/eggs).
+
+---
+
 ## Documentation
 
-The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 67 pages, organized by the [Diátaxis framework](https://documentation.ai/blog/diataxis-framework)):
+The full guide set lives at **[fairyfly.dev](https://www.fairyfly.dev/docs)** (and locally in [`docs/`](docs/index.md) — 68 pages, organized by the [Diátaxis framework](https://documentation.ai/blog/diataxis-framework)):
 
 | Quadrant | What it covers |
 |---|---|
 | [Tutorials](https://www.fairyfly.dev/docs/tutorials/quickstart) | Installation and 5-minute quickstart |
-| [How-to Guides](https://www.fairyfly.dev/docs/how-to/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, TypeScript, testing, deploy |
+| [How-to Guides](https://www.fairyfly.dev/docs/how-to/http-server) | HTTP server, fetch, WebSocket, TLS, HTTP/2, workers, timers, packages, bytecode, TypeScript, testing, deploy, [eggs (stateful actors)](docs/how-to/eggs.md) |
 | [Reference](https://www.fairyfly.dev/docs/reference/api/overview) | Every global API, CLI commands, environment variables, hard limitations, compatibility, examples |
 | [Explanation](https://www.fairyfly.dev/docs/explanation/introduction) | Introduction, permissions, event loop, concurrency, errors, architecture |
 

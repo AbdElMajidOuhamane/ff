@@ -54,6 +54,7 @@ Goal-oriented recipes for solving specific real-world tasks.
 | [TypeScript](/docs/how-to/typescript) | Native `.ts`/`.mts`/`.cts` execution, type stripping, and `ff compile` |
 | [Testing](/docs/how-to/testing) | `ff test` + `test/run.sh` with the `check`/`done` pattern |
 | [Deploy](/docs/how-to/deploy) | Build, Docker, `ff start`, smoke-test, production TLS |
+| [Eggs (Stateful Actors)](/docs/how-to/eggs) | Isolated stateful actors powered by Fairyfly — per-ID OS processes, private SQLite, hibernation, alarms, and multi-node S3 sync |
 
 ## Reference
 
