@@ -120,8 +120,10 @@ Rules:
 --allow-run                       # every program
 ```
 
-- A bare name matches the **basename** of `argv[0]`. `--allow-run=git` also
-  permits `./git` and `/tmp/git`; use an absolute scope when that matters.
+- A bare name matches the **basename** of `argv[0]` only when resolved via
+  `PATH` or inside trusted system bin directories (`/bin`, `/usr/bin`,
+  `/usr/local/bin`, `/opt/homebrew/bin`). Untrusted relative or temp paths
+  like `./git` or `/tmp/git` are denied.
 - An absolute scope matches that path or a directory subtree.
 - `exec` and `execSync` always run `/bin/sh -c`. They need `/bin/sh` in scope,
   and granting `/bin/sh` permits any command string. `spawn` checks only
