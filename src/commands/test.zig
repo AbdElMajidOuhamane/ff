@@ -3,6 +3,7 @@ const cli = @import("../util/cli.zig");
 const engine = @import("../engine/engine.zig");
 const microtasks = @import("../event/microtasks.zig"); // NEW
 const stdio = @import("../api/stdio.zig");
+const permissions = @import("../security/permissions.zig");
 
 // ff test [filter] — run test/*.test.js through the runtime.
 // Same convention as test/run.sh: eval returns true = pass.
@@ -16,8 +17,11 @@ pub fn run(io: std.Io, init: std.process.Init) !void {
     _ = it.next(); // ff
     _ = it.next(); // test
     while (it.next()) |a| {
-        // --allow-ffi and other flags are consumed by main.zig, not filters.
-        if (std.mem.startsWith(u8, a, "--")) continue;
+        // Runtime flags (and their operand values) are consumed by main.zig, not filters.
+        if (std.mem.startsWith(u8, a, "-")) {
+            if (permissions.isRuntimeFlagWithValue(a)) _ = it.next();
+            continue;
+        }
         filter = a;
         break;
     }
